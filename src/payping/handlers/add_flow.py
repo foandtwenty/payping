@@ -187,8 +187,8 @@ async def cmd_add(
     if space.is_group:
         username = await get_bot_username(bot)
         await message.answer(
-            "➕ <b>Добавление платежа в этот чат</b>\n\n"
-            "Открой карточку в личке или добавь платёж прямо здесь.\n"
+            "<b>Добавление платежа в этот чат</b>\n"
+            "<i>Открой карточку в личке или отправь одной строкой прямо здесь</i>\n\n"
             "<code>/add Spotify 7.49$ 18</code>",
             reply_markup=group_add_launch_kb(
                 space, username, message.message_thread_id if message.is_topic_message else None
@@ -214,7 +214,7 @@ async def cb_add_start(
         username = await get_bot_username(bot)
         await safe_edit_or_send(
             call,
-            "➕ Нажми кнопку ниже, чтобы добавить платёж в этот чат через личку.",
+            "<b>Добавление платежа</b>\n<i>Нажми кнопку ниже, чтобы заполнить карточку в личке без лишних сообщений в группе.</i>",
             reply_markup=group_add_launch_kb(
                 space,
                 username,
@@ -423,17 +423,20 @@ async def cb_add_save(
         dm_space = await db.get_space(call.message.chat.id)
         username = await get_bot_username(bot)
         receipt = (
-            f"✅ Платёж <b>{esc(sub.name)}</b> добавлен в чат "
+            f"✓ Платёж <b>{esc(sub.name)}</b> добавлен в чат "
             f"«<b>{esc(add_space.title or 'Группа')}</b>»."
         )
         period_s = PERIOD_SHORT_LABELS.get(sub.billing_period, sub.billing_period)
-        group_msg = (
-            f"➕ Новый платёж от <b>{esc(user_name)}</b>:\n"
-            f"<b>{esc(sub.name)}</b> — <b>{esc(format_money(sub.amount_minor, sub.currency))}</b>/{esc(period_s)} "
-            f"· ближайшая оплата {format_date_ru(sub.next_billing_date, today, full=True)}"
-        )
+        group_rows = [
+            f"<b>{esc(sub.name)}</b> — <b>{esc(format_money(sub.amount_minor, sub.currency))}</b>/{esc(period_s)}",
+            f"Оплата  ·  {format_date_ru(sub.next_billing_date, today, full=True)}",
+        ]
         if sub.payment_method:
-            group_msg += f"\n💳 {esc(sub.payment_method)}"
+            group_rows.append(f"Способ оплаты  ·  {esc(sub.payment_method)}")
+        group_msg = (
+            f"<b>Новый платёж</b>  ·  <i>{esc(user_name)}</i>\n\n"
+            "<blockquote>" + "\n".join(group_rows) + "</blockquote>"
+        )
         try:
             await bot.send_message(
                 chat_id=add_space.chat_id,
@@ -461,6 +464,6 @@ async def cb_add_save(
     else:
         await safe_edit_or_send(
             call,
-            "✅ <b>Платёж сохранён!</b>\n\n" + format_subscription_card(sub, today),
+            "<i>✓ Платёж сохранён</i>\n\n" + format_subscription_card(sub, today),
             reply_markup=subscription_card_kb(sub),
         )

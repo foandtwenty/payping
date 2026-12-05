@@ -74,7 +74,8 @@ async def cb_tz_menu(call: CallbackQuery, db: Database, bot: Bot) -> None:
         return
     await safe_edit_or_send(
         call,
-        f"🌍 <b>Часовой пояс</b>\nСейчас: <b>{esc(timezone_label(space.timezone))}</b>\n\nВыбери из списка или введи свой:",
+        f"<b>Часовой пояс</b>\n<i>По этому времени приходят напоминания</i>\n\n"
+        f"<blockquote>Сейчас  ·  <b>{esc(timezone_label(space.timezone))}</b></blockquote>",
         reply_markup=timezone_kb(),
     )
     await call.answer()
@@ -114,8 +115,7 @@ async def cb_tz_custom(call: CallbackQuery, state: FSMContext, db: Database, bot
     await input_prompt(
         call,
         state,
-        "🌍 Напиши город или смещение UTC, например:\n"
-        "<code>UTC+3</code>, <code>Алматы</code> или <code>Europe/Berlin</code>.",
+        "<b>Часовой пояс</b>\n<i>Напиши город или смещение UTC: <code>UTC+3</code>, <code>Алматы</code> или <code>Europe/Berlin</code></i>",
         cancel_markup=edit_cancel_kb("nav:settings"),
     )
     await call.answer()
@@ -150,7 +150,7 @@ async def msg_tz_custom(
         await render_panel(
             message,
             panel_id,
-            "✅ Часовой пояс обновлён!\n\n" + format_settings_text(updated),
+            "<i>✓ Часовой пояс обновлён</i>\n\n" + format_settings_text(updated),
             reply_markup=settings_kb(updated, username, is_forum=bool(message.chat.is_forum)),
         )
 
@@ -166,8 +166,9 @@ async def cb_time_menu(call: CallbackQuery, db: Database, bot: Bot) -> None:
         return
     await safe_edit_or_send(
         call,
-        f"⏰ <b>Время напоминаний</b>\nСейчас: <b>{space.reminder_hour:02d}:{space.reminder_minute:02d}</b> "
-        f"({esc(timezone_label(space.timezone))})\n\nВыбери удобный час:",
+        f"<b>Время напоминаний</b>\n<i>Выбери удобный час или задай точное время</i>\n\n"
+        f"<blockquote>Сейчас  ·  <b>{space.reminder_hour:02d}:{space.reminder_minute:02d}</b> "
+        f"({esc(timezone_label(space.timezone))})</blockquote>",
         reply_markup=reminder_hour_kb(space.reminder_hour, space.reminder_minute),
     )
     await call.answer()
@@ -186,7 +187,7 @@ async def cb_time_custom(call: CallbackQuery, state: FSMContext, db: Database, b
     await input_prompt(
         call,
         state,
-        "⏰ Напиши удобное время в формате <code>09:30</code> или просто час <code>7</code> (от 0 до 23).",
+        "<b>Время напоминаний</b>\n<i>Введи время в формате <code>09:30</code> или просто час <code>7</code></i>",
         cancel_markup=edit_cancel_kb("nav:settings"),
     )
     await call.answer()
@@ -222,7 +223,7 @@ async def msg_time_custom(
         await render_panel(
             message,
             panel_id,
-            "✅ Время напоминаний обновлено!\n\n" + format_settings_text(updated),
+            "<i>✓ Время напоминаний обновлено</i>\n\n" + format_settings_text(updated),
             reply_markup=settings_kb(updated, username, is_forum=bool(message.chat.is_forum)),
         )
 
@@ -262,8 +263,8 @@ async def cb_currency_menu(call: CallbackQuery, db: Database, bot: Bot) -> None:
         return
     await safe_edit_or_send(
         call,
-        "💱 <b>Основная валюта</b>\n"
-        "В неё будут пересчитываться общие расходы в /total, и она подставляется по умолчанию при быстром вводе:",
+        f"<b>Основная валюта</b>\n<i>В неё пересчитывается сводка в «Расходах»</i>\n\n"
+        f"<blockquote>Сейчас  ·  <b>{esc(space.base_currency)}</b></blockquote>",
         reply_markup=base_currency_kb(space.base_currency),
     )
     await call.answer()

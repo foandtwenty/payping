@@ -1,0 +1,176 @@
+from __future__ import annotations
+
+from datetime import UTC, date, datetime
+
+from payping.formatting import (
+    DueReminderItem,
+    format_draft_card,
+    format_help_text,
+    format_home_text,
+    format_list_text,
+    format_reminder_digest,
+    format_settings_text,
+    format_snooze_reminder,
+    format_subscription_card,
+    format_totals_pages,
+)
+from payping.keyboards import (
+    add_card_kb,
+    base_currency_kb,
+    delete_confirm_kb,
+    edit_currency_kb,
+    group_add_launch_kb,
+    main_menu_kb,
+    period_kb,
+    quick_hint_kb,
+    remind_days_kb,
+    reminder_actions_kb,
+    reminder_hour_kb,
+    settings_kb,
+    subscription_card_kb,
+    subscription_manage_kb,
+    subscriptions_list_kb,
+    timezone_kb,
+    totals_kb,
+)
+from payping.models import BillingPeriod, FxRatesSnapshot, Space, Subscription
+from payping.rates import compute_totals
+
+ALLOWED_SYMBOLS = {"✓", "○", "●", "‹", "›", "→", "·", "—", "…", "₽", "$", "€", "₸", "₺", "£", "₴", "₾", "֏", "¥"}
+
+
+def _has_colored_emoji(text: str) -> bool:
+    for ch in text:
+        if ch in ALLOWED_SYMBOLS:
+            continue
+        code = ord(ch)
+        if code >= 0x1F000 or (0x2600 <= code <= 0x27BF):
+            return True
+    return False
+
+
+def _sample_space(chat_type: str = "private") -> Space:
+    return Space(
+        chat_id=1 if chat_type == "private" else -100,
+        chat_type=chat_type,
+        title="Семья" if chat_type != "private" else "User",
+        thread_id=12 if chat_type != "private" else None,
+        timezone="Europe/Moscow",
+        reminder_hour=10,
+        reminder_minute=0,
+        base_currency="RUB",
+        group_edit_policy="all",
+        is_active=True,
+        invite_token="abcdef01",
+        created_at="2026-12-01T00:00:00+00:00",
+        updated_at="2026-12-01T00:00:00+00:00",
+    )
+
+
+def _sample_sub(sub_id: int = 1, name: str = "ChatGPT") -> Subscription:
+    return Subscription(
+        id=sub_id,
+        chat_id=1,
+        created_by_user_id=1,
+        created_by_name="User",
+        name=name,
+        amount_minor=2000,
+        currency="USD",
+        billing_period=BillingPeriod.MONTHLY,
+        next_billing_date=date(2026, 12, 16),
+        anchor_day=16,
+        remind_days=[2, 0],
+        payment_method="Основная карта",
+        note="Автосписание",
+        promo_end_date=date(2027, 2, 16),
+        promo_after_amount_minor=3000,
+        is_paused=False,
+        created_at="2026-12-01T00:00:00+00:00",
+        updated_at="2026-12-01T00:00:00+00:00",
+    )
+
+
+def test_all_keyboards_have_no_colored_emojis_and_safe_button_widths() -> None:
+    dm = _sample_space("private")
+    grp = _sample_space("supergroup")
+    sub1 = _sample_sub(1, "ChatGPT")
+    sub2 = _sample_sub(2, "Spotify Duo Ultra Long")
+    keyboards = [
+        main_menu_kb(dm, "pay_ping_bot", active_count=6),
+        main_menu_kb(grp, "pay_ping_bot", active_count=3),
+        quick_hint_kb(),
+        group_add_launch_kb(grp, "pay_ping_bot"),
+        period_kb("add:per", "add:show:review"),
+        add_card_kb("review", None, BillingPeriod.MONTHLY, [2, 0]),
+        add_card_kb("review", "date", BillingPeriod.MONTHLY, [2, 0]),
+        add_card_kb("review", "amount", BillingPeriod.MONTHLY, [2, 0]),
+        add_card_kb("options", None, BillingPeriod.MONTHLY, [2, 0]),
+        add_card_kb("reminders", None, BillingPeriod.MONTHLY, [7, 2, 0]),
+        remind_days_kb([2, 0], toggle_prefix="add:rem:t", custom_cb="x", done_cb="y"),
+        subscriptions_list_kb([sub1, sub2], dm, 0, 6, "pay_ping_bot"),
+        subscription_card_kb(sub1),
+        subscription_manage_kb(sub1),
+        delete_confirm_kb(1),
+        reminder_actions_kb([sub1]),
+        reminder_actions_kb([sub1, sub2]),
+        totals_kb(0, 2),
+        settings_kb(dm, "pay_ping_bot"),
+        settings_kb(grp, "pay_ping_bot", is_forum=True),
+        timezone_kb(),
+        reminder_hour_kb(10, 0),
+        base_currency_kb("RUB"),
+        edit_currency_kb(1, 2000),
+    ]
+
+    for kb in keyboards:
+        for row in kb.inline_keyboard:
+            cols = len(row)
+            assert cols <= 4
+            for btn in row:
+                assert not _has_colored_emoji(btn.text), f"Colored emoji in button: {btn.text!r}"
+                if cols == 2:
+                    limit = 11 if btn.url else 15
+                    assert len(btn.text) <= limit, f"Button too wide for 2 cols: {btn.text!r}"
+                elif cols == 3:
+                    assert len(btn.text) <= 10, f"Button too wide for 3 cols: {btn.text!r}"
+                elif cols == 4:
+                    assert len(btn.text) <= 6, f"Button too wide for 4 cols: {btn.text!r}"
+
+
+def test_all_screens_are_monochrome_and_balanced_html() -> None:
+    today = date(2026, 12, 5)
+    dm = _sample_space("private")
+    grp = _sample_space("supergroup")
+    sub = _sample_sub()
+    fx = FxRatesSnapshot("USD", {"USD": 1.0, "RUB": 100.0}, datetime(2026, 12, 5, tzinfo=UTC))
+    report = compute_totals([sub], "RUB", today, fx)
+    draft = {
+        "name": "ChatGPT",
+        "amount_minor": 2000,
+        "currency": "USD",
+        "billing_period": BillingPeriod.MONTHLY,
+        "next_billing_date": "2026-12-16",
+        "remind_days": [2, 0],
+        "mode": "review",
+    }
+
+    screens = [
+        format_home_text(dm, [], today, "PayPing"),
+        format_home_text(dm, [sub], today, "PayPing"),
+        format_home_text(grp, [], today, "PayPing"),
+        format_list_text([sub], today, dm, 0, 6),
+        format_subscription_card(sub, today),
+        format_draft_card(draft, today),
+        *format_totals_pages(report, dm),
+        format_settings_text(dm),
+        format_settings_text(grp),
+        format_help_text("PayPing", is_group=False),
+        format_help_text("PayPing", is_group=True),
+        format_reminder_digest([DueReminderItem(sub, 0, "billing"), DueReminderItem(sub, 3, "promo")], today),
+        format_snooze_reminder(sub, today),
+    ]
+    for screen in screens:
+        assert not _has_colored_emoji(screen), f"Colored emoji found in screen:\n{screen}"
+        assert screen.count("<blockquote>") == screen.count("</blockquote>")
+        assert screen.count("<b>") == screen.count("</b>")
+        assert screen.count("<i>") == screen.count("</i>")

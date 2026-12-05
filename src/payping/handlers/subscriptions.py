@@ -148,7 +148,7 @@ async def cb_mark_paid(call: CallbackQuery, db: Database, bot: Bot) -> None:
     if updated is None:
         await call.answer("Платёж уже изменился. Открой его через /list.", show_alert=True)
         return
-    text = "✅ Оплата отмечена.\n\n" + format_subscription_card(updated, space_today(space))
+    text = "<i>✓ Оплата отмечена</i>\n\n" + format_subscription_card(updated, space_today(space))
     if source == "paid_rem":
         # Other payments in a shared digest retain their actions.
         await call.message.answer(text, reply_markup=subscription_card_kb(updated))
@@ -188,7 +188,7 @@ async def cb_snooze(call: CallbackQuery, db: Database, bot: Bot) -> None:
     if not await db.add_snooze(sub.id, space.chat_id, fire_at, sub.next_billing_date):
         await call.answer("Платёж уже изменился. Открой его через /list.", show_alert=True)
         return
-    await call.answer(f"⏰ Напомню {label}!", show_alert=True)
+    await call.answer(f"Напомню {label}", show_alert=True)
 
 
 @router.callback_query(F.data.startswith("sub:pause:"))
@@ -267,7 +267,7 @@ async def cb_delete_prompt(call: CallbackQuery, db: Database, bot: Bot) -> None:
         return
     await safe_edit_or_send(
         call,
-        f"🗑 Удалить платёж <b>{esc(sub.name)}</b>?\nЭто действие нельзя отменить.",
+        f"<b>Удалить платёж?</b>\n\n<blockquote><b>{esc(sub.name)}</b>\nЭто действие нельзя отменить.</blockquote>",
         reply_markup=delete_confirm_kb(sub.id),
     )
     await call.answer()
@@ -325,7 +325,7 @@ async def cb_edit_field(
     if field == "period":
         await safe_edit_or_send(
             call,
-            f"🔄 Выбери новый период для <b>{esc(sub.name)}</b>:",
+            f"<b>Период · {esc(sub.name)}</b>\n<i>Выбери, как часто списывается платёж</i>",
             reply_markup=period_kb(f"sub:eper:{sub.id}", f"sub:manage:{sub.id}"),
         )
         await call.answer()
@@ -334,8 +334,8 @@ async def cb_edit_field(
     if field == "remind":
         await safe_edit_or_send(
             call,
-            f"🔔 Напоминания для <b>{esc(sub.name)}</b>\n"
-            f"Сейчас: <b>{format_remind_days_ru(sub.remind_days)}</b>",
+            f"<b>Напоминания · {esc(sub.name)}</b>\n"
+            f"<i>Сейчас: {format_remind_days_ru(sub.remind_days)}</i>",
             reply_markup=remind_days_kb(
                 sub.remind_days,
                 toggle_prefix=f"sub:erem:{sub.id}",
@@ -347,26 +347,26 @@ async def cb_edit_field(
         return
 
     prompts = {
-        "name": (EditSubStates.name, f"✏️ Новое название для «<b>{esc(sub.name)}</b>» (до 80 символов):"),
+        "name": (EditSubStates.name, f"<b>Название</b>\n<i>Введи новое название для «{esc(sub.name)}» (до 80 символов)</i>"),
         "amount": (
             EditSubStates.amount,
-            f"💰 Новая сумма для <b>{esc(sub.name)}</b>\nНапример: <code>20 $</code>, <code>990 ₸</code> или <code>650</code>.",
+            f"<b>Сумма · {esc(sub.name)}</b>\n<i>Например: <code>20 $</code>, <code>990 ₸</code> или <code>650</code></i>",
         ),
         "date": (
             EditSubStates.date,
-            f"📅 Новая дата оплаты для <b>{esc(sub.name)}</b>\nНапример: <code>16</code>, <code>16.12</code> или <code>19.11.2027</code>.",
+            f"<b>Дата оплаты · {esc(sub.name)}</b>\n<i>Например: <code>16</code>, <code>16.12</code> или <code>19.11.2027</code></i>",
         ),
         "method": (
             EditSubStates.method,
-            f"💳 Способ оплаты для <b>{esc(sub.name)}</b>\nНапиши карту или отправь <code>-</code>, чтобы очистить.",
+            f"<b>Способ оплаты · {esc(sub.name)}</b>\n<i>Напиши карту или отправь <code>-</code>, чтобы очистить</i>",
         ),
         "note": (
             EditSubStates.note,
-            f"📝 Заметка для <b>{esc(sub.name)}</b>\nНапиши текст или отправь <code>-</code>, чтобы очистить.",
+            f"<b>Заметка · {esc(sub.name)}</b>\n<i>Напиши текст или отправь <code>-</code>, чтобы очистить</i>",
         ),
         "promo": (
             EditSubStates.promo_date,
-            f"🏷 Дата окончания промо-цены для <b>{esc(sub.name)}</b>\nНапример: <code>16.02.2027</code> или <code>-</code>, чтобы убрать.",
+            f"<b>Промо-цена · {esc(sub.name)}</b>\n<i>Дата окончания, например <code>16.02.2027</code>, или <code>-</code> чтобы убрать</i>",
         ),
     }
     if field not in prompts:
@@ -447,8 +447,8 @@ async def cb_edit_remind_toggle(call: CallbackQuery, db: Database, bot: Bot) -> 
         return
     await safe_edit_or_send(
         call,
-        f"🔔 Напоминания для <b>{esc(updated.name)}</b>\n"
-        f"Сейчас: <b>{format_remind_days_ru(updated.remind_days)}</b>",
+        f"<b>Напоминания · {esc(updated.name)}</b>\n"
+        f"<i>Сейчас: {format_remind_days_ru(updated.remind_days)}</i>",
         reply_markup=remind_days_kb(
             updated.remind_days,
             toggle_prefix=f"sub:erem:{updated.id}",
@@ -485,7 +485,7 @@ async def cb_edit_remind_custom(
     await input_prompt(
         call,
         state,
-        "✏️ Напиши дни напоминаний через запятую (например, <code>10, 2, 0</code>).",
+        "<b>Свой интервал</b>\n<i>Введи дни напоминаний через запятую, например <code>10, 2, 0</code></i>",
         cancel_markup=edit_cancel_kb(f"sub:edit:{sub.id}:remind"),
     )
     await call.answer()
@@ -506,7 +506,7 @@ async def _finish_edit(
     await render_panel(
         message,
         panel_id,
-        "✅ Изменения сохранены.\n\n" + format_subscription_card(updated, space_today(space)),
+        "<i>✓ Изменения сохранены</i>\n\n" + format_subscription_card(updated, space_today(space)),
         reply_markup=subscription_card_kb(updated),
     )
 
@@ -599,10 +599,10 @@ async def cb_edit_currency_apply(
         await call.answer("Платёж уже изменился. Открой его через /list.", show_alert=True)
         return
     await safe_edit_or_send(
-            call,
-            "✅ Сумма обновлена!\n\n" + format_subscription_card(updated, space_today(space)),
-            reply_markup=subscription_card_kb(updated),
-        )
+        call,
+        "<i>✓ Сумма обновлена</i>\n\n" + format_subscription_card(updated, space_today(space)),
+        reply_markup=subscription_card_kb(updated),
+    )
     await call.answer("Обновлено")
 
 
