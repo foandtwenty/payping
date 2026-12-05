@@ -1,0 +1,10 @@
+[Unit]
+Description=Install a verified PayPing release
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/payping-update
+TimeoutStartSec=10min
+UMask=0022
