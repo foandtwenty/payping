@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from aiogram import Bot
-from aiogram.methods import AnswerCallbackQuery, EditMessageText, SendMessage
+from aiogram.methods import AnswerCallbackQuery, DeleteMessage, EditMessageText, SendMessage
 from aiogram.types import CallbackQuery, Chat, ForceReply, Message, Update, User
 
 from payping.handlers.guards import valid_callback
@@ -23,6 +23,7 @@ class Dialog:
         self.group = Chat(id=-300, type="supergroup", title="Дом <3", is_forum=True)
         self.messages = []
         self.answers = []
+        self.deleted = []
         self.ids = count(1000)
         self.fx = FxRatesService(db)
         self.fx.get_rates = AsyncMock(side_effect=AssertionError("unexpected FX request"))
@@ -45,6 +46,9 @@ class Dialog:
     async def transport(self, bot, method, **kwargs):
         if isinstance(method, AnswerCallbackQuery):
             self.answers.append(method)
+            return True
+        if isinstance(method, DeleteMessage):
+            self.deleted.append(method.message_id)
             return True
         assert isinstance(method, (SendMessage, EditMessageText)), type(method)
         chat = self.dm if method.chat_id == self.dm.id else self.group
@@ -110,8 +114,7 @@ async def test_quick_add_stale_save_paid_pause_delete(dialog):
     paused = await d.tap(manage, pause)
     await d.tap(manage, pause)
     assert (await d.db.get_subscription(sub.id)).is_paused
-    manage = await d.tap(paused, f"sub:manage:{sub.id}")
-    confirm = await d.tap(manage, f"sub:del:{sub.id}")
+    confirm = await d.tap(paused, f"sub:del:{sub.id}")
     await d.tap(confirm, f"sub:del_ok:{sub.id}")
     assert await d.db.list_subscriptions(d.dm.id) == []
 
@@ -239,9 +242,9 @@ async def test_edit_currency_stale_panel_and_cancel(dialog):
     await d.tap(manage, f"sub:edit:{sub.id}:amount")
     old = await d.say("15")
     fresh = await d.say("25")
-    await d.tap(old, f"sub:ecur:{sub.id}:USD")
+    await d.tap(old, f"sub:ecur:{sub.id}:1500:USD")
     assert await d.db.get_subscription(sub.id) == sub
-    card = await d.tap(fresh, f"sub:ecur:{sub.id}:USD")
+    card = await d.tap(fresh, f"sub:ecur:{sub.id}:2500:USD")
     updated = await d.db.get_subscription(sub.id)
     assert (updated.amount_minor, updated.currency) == (2500, "USD")
     manage = await d.tap(card, f"sub:manage:{sub.id}")
@@ -260,7 +263,7 @@ async def test_group_scope_and_admin_controls(dialog):
     await d.tap(listing.model_copy(update={"chat": d.group}), f"sub:view:{sub.id}")
     assert d.answers[-1].show_alert
     for key in ("del", "pause", "paid", "edit", "manage"):
-        screen = card if key in {"paid", "manage"} else manage
+        screen = card if key in {"del", "paid", "manage"} else manage
         other_chat_card = screen.model_copy(update={"chat": d.group})
         button = next(
             b.callback_data
@@ -409,7 +412,8 @@ async def test_one_line_from_menu_updates_original_card_and_saves_in_one_tap(dia
     assert _buttons(draft)[:1] == ["add:save"]
     saved = await d.tap(draft, "add:save")
     assert saved.message_id == home.message_id
-    assert len(_buttons(saved)) == 3
+    assert len(_buttons(saved)) == 5
+    assert len(d.deleted) == 1
     (sub,) = await d.db.list_subscriptions(d.dm.id)
     assert (sub.amount_minor, sub.currency, sub.anchor_day, sub.billing_period) == (
         2000,
@@ -487,8 +491,7 @@ async def test_custom_reminders_remain_on_card_after_period_change(dialog):
     await d.tap(reminders, "add:show:remind_text")
     reminders = await d.say("21, 0")
     reminders = await d.tap(reminders, "add:rem:t:0")
-    options = await d.tap(reminders, "add:show:options")
-    draft = await d.tap(options, "add:show:review")
+    draft = await d.tap(reminders, "add:show:review")
     period = await d.tap(draft, "add:show:period")
     draft = await d.tap(period, "add:per:yearly")
     assert draft.message_id == panel.message_id
@@ -516,3 +519,38 @@ async def test_group_announcement_failure_is_shown_on_private_card(dialog):
     assert receipt.message_id == panel.message_id and receipt.chat.id == d.dm.id
     assert "Платёж уже есть в /list группы" in receipt.text
     assert len(await d.db.list_subscriptions(d.group.id)) == 1
+
+
+async def test_direct_private_quick_add_and_single_card_edit(dialog):
+    d = dialog
+    draft = await d.say("Spotify Duo 7.49$ 18")
+    assert "<b>Spotify Duo</b>" in draft.text
+    assert "add:save" in _buttons(draft)
+    assert len(d.deleted) == 1
+    card = await d.tap(draft, "add:save")
+    (sub,) = await d.db.list_subscriptions(d.dm.id)
+    assert sub.amount_minor == 749 and sub.currency == "USD"
+
+    # Single-card edit in DM updates the same message without sending new ones.
+    manage = await d.tap(card, f"sub:manage:{sub.id}")
+    prompt = await d.tap(manage, f"sub:edit:{sub.id}:amount")
+    assert prompt.message_id == card.message_id
+    updated_card = await d.say("9.99$")
+    assert updated_card.message_id == card.message_id
+    assert (await d.db.get_subscription(sub.id)).amount_minor == 999
+    assert sum(isinstance(c.args[1], SendMessage) for c in d.bot.session.await_args_list) == 1
+
+
+async def test_custom_reminder_time_and_plain_text_hint(dialog):
+    d = dialog
+    hint = await d.say("привет")
+    assert "ChatGPT 20$ 16" in hint.text
+    settings = await d.say("/settings")
+    time_panel = await d.tap(settings, "set:time")
+    assert len(_buttons(time_panel)) == 11  # 9 presets + custom + back
+    prompt = await d.tap(time_panel, "set:time_custom")
+    assert prompt.message_id == settings.message_id
+    updated = await d.say("09:30")
+    assert updated.message_id == settings.message_id
+    space = await d.db.get_space(d.dm.id)
+    assert (space.reminder_hour, space.reminder_minute) == (9, 30)

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 022
 
 [[ $EUID -eq 0 ]] || { echo "Run as root" >&2; exit 1; }
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
@@ -29,6 +30,7 @@ if [[ ! -x "$tools/tools/bin/uv" ]]; then
     "$python" -m venv "$tools/tools"
     "$tools/tools/bin/pip" install --disable-pip-version-check uv==0.13.9
 fi
+chmod -R a+rX "$tools/tools"
 if [[ ! -f "$state/github_ed25519" ]]; then
     ssh-keygen -q -t ed25519 -N '' -C payping-production -f "$state/github_ed25519"
 fi
@@ -53,6 +55,7 @@ cat > /etc/systemd/system/payping.service.d/10-release.conf <<'UNIT'
 ExecStart=
 ExecStart=/opt/payping/current/.venv/bin/python -m payping
 UNIT
+chmod 0644 /etc/systemd/system/payping.service.d/10-release.conf
 systemctl daemon-reload
 
 export GIT_SSH_COMMAND="ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$state/github_known_hosts -o ConnectTimeout=10 -i $state/github_ed25519"

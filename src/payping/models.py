@@ -55,18 +55,15 @@ CURRENCIES: dict[str, str] = {
 POPULAR_CURRENCIES: tuple[str, ...] = ("RUB", "USD", "EUR", "KZT", "BYN", "RSD", "TRY", "GBP")
 
 TIMEZONE_PRESETS: tuple[tuple[str, str], ...] = (
-    ("Москва (UTC+3)", "Europe/Moscow"),
-    ("Минск (UTC+3)", "Europe/Minsk"),
-    ("Алматы / Астана (UTC+5)", "Asia/Almaty"),
-    ("Белград / Берлин", "Europe/Belgrade"),
-    ("Тбилиси / Ереван (UTC+4)", "Asia/Tbilisi"),
-    ("Дубай (UTC+4)", "Asia/Dubai"),
-    ("Екатеринбург (UTC+5)", "Asia/Yekaterinburg"),
-    ("Новосибирск (UTC+7)", "Asia/Novosibirsk"),
-    ("Владивосток (UTC+10)", "Asia/Vladivostok"),
-    ("Лондон", "Europe/London"),
-    ("Нью-Йорк", "America/New_York"),
+    ("Москва (+3)", "Europe/Moscow"),
+    ("Минск (+3)", "Europe/Minsk"),
+    ("Алматы (+5)", "Asia/Almaty"),
+    ("Белград (+1)", "Europe/Belgrade"),
+    ("Тбилиси (+4)", "Asia/Tbilisi"),
+    ("Дубай (+4)", "Asia/Dubai"),
 )
+
+REMINDER_HOUR_PRESETS: tuple[int, ...] = (8, 9, 10, 11, 12, 15, 18, 20, 21)
 
 
 def currency_symbol(code: str) -> str:

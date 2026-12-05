@@ -63,6 +63,7 @@ if [[ ! -f "$release/.ready" ]]; then
         --no-editable --python "$runtime_python"
     runuser -u payping-build -- "$release/.venv/bin/python" -c \
         'from payping.__main__ import main; assert callable(main)'
+    chmod -R a+rX "$release"
     chown -hR root:root "$release"
     touch "$release/.ready"
 fi

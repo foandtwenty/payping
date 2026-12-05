@@ -17,11 +17,14 @@ from payping.handlers.helpers import (
     ensure_chat_space,
     get_bot_username,
     input_prompt,
+    render_panel,
     safe_edit_or_send,
     space_today,
+    try_delete_user_message,
 )
 from payping.keyboards import (
     delete_confirm_kb,
+    edit_cancel_kb,
     edit_currency_kb,
     period_kb,
     remind_days_kb,
@@ -217,7 +220,10 @@ async def cb_pause(call: CallbackQuery, db: Database, bot: Bot, state: FSMContex
             resume_once=True,
         )
         await input_prompt(
-            call, state, "Когда напомнить о разовом платеже? Напиши новую дату или /cancel."
+            call,
+            state,
+            "Когда напомнить о разовом платеже? Напиши новую дату.",
+            cancel_markup=edit_cancel_kb(f"sub:view:{sub.id}"),
         )
         await call.answer()
         return
@@ -341,43 +347,26 @@ async def cb_edit_field(
         return
 
     prompts = {
-        "name": (EditSubStates.name, f"Как назвать платёж «{esc(sub.name)}»? Напиши до 80 символов или /cancel."),
+        "name": (EditSubStates.name, f"✏️ Новое название для «<b>{esc(sub.name)}</b>» (до 80 символов):"),
         "amount": (
             EditSubStates.amount,
-            (
-                f"💰 Напиши новую сумму для <b>{esc(sub.name)}</b> "
-                "(например, <code>20 $</code> или <code>990 ₸</code>).\nДля отмены — /cancel."
-            ),
+            f"💰 Новая сумма для <b>{esc(sub.name)}</b>\nНапример: <code>20 $</code>, <code>990 ₸</code> или <code>650</code>.",
         ),
         "date": (
             EditSubStates.date,
-            (
-                f"📅 Напиши новую дату ближайшей оплаты для <b>{esc(sub.name)}</b> "
-                "(например, <code>16</code>, <code>16.12</code>, <code>19.11.2027</code>).\n"
-                "Для отмены — /cancel."
-            ),
+            f"📅 Новая дата оплаты для <b>{esc(sub.name)}</b>\nНапример: <code>16</code>, <code>16.12</code> или <code>19.11.2027</code>.",
         ),
         "method": (
             EditSubStates.method,
-            (
-                f"💳 Напиши способ оплаты для <b>{esc(sub.name)}</b> "
-                "(или <code>-</code>, чтобы очистить).\nДля отмены — /cancel."
-            ),
+            f"💳 Способ оплаты для <b>{esc(sub.name)}</b>\nНапиши карту или отправь <code>-</code>, чтобы очистить.",
         ),
         "note": (
             EditSubStates.note,
-            (
-                f"📝 Напиши новую заметку для <b>{esc(sub.name)}</b> "
-                "(или <code>-</code>, чтобы очистить).\nДля отмены — /cancel."
-            ),
+            f"📝 Заметка для <b>{esc(sub.name)}</b>\nНапиши текст или отправь <code>-</code>, чтобы очистить.",
         ),
         "promo": (
             EditSubStates.promo_date,
-            (
-                f"🏷 Напиши дату окончания промо-цены для <b>{esc(sub.name)}</b> "
-                "(например, <code>16.02.2027</code>), или <code>-</code>, чтобы убрать промо.\n"
-                "Для отмены — /cancel."
-            ),
+            f"🏷 Дата окончания промо-цены для <b>{esc(sub.name)}</b>\nНапример: <code>16.02.2027</code> или <code>-</code>, чтобы убрать.",
         ),
     }
     if field not in prompts:
@@ -385,7 +374,12 @@ async def cb_edit_field(
         return
     target_state, prompt_text = prompts[field]
     await state.set_state(target_state)
-    await input_prompt(call, state, prompt_text)
+    await input_prompt(
+        call,
+        state,
+        prompt_text,
+        cancel_markup=edit_cancel_kb(f"sub:manage:{sub.id}"),
+    )
     await call.answer()
 
 
@@ -488,8 +482,11 @@ async def cb_edit_remind_custom(
     await state.update_data(
         edit_sub_id=sub.id, edit_chat_id=space.chat_id, edit_version=sub.updated_at
     )
-    await input_prompt(call, state,
-        "✏️ Напиши дни напоминаний через запятую (например, <code>10, 2, 0</code>). Отмена — /cancel.",
+    await input_prompt(
+        call,
+        state,
+        "✏️ Напиши дни напоминаний через запятую (например, <code>10, 2, 0</code>).",
+        cancel_markup=edit_cancel_kb(f"sub:edit:{sub.id}:remind"),
     )
     await call.answer()
 
@@ -497,13 +494,18 @@ async def cb_edit_remind_custom(
 async def _finish_edit(
     message: Message, state: FSMContext, db: Database, sub: Subscription, **changes: Any
 ) -> None:
+    data = await state.get_data()
+    panel_id = data.get("panel_id") if message.chat.type == "private" else None
     await state.clear()
+    await try_delete_user_message(message)
     updated = await db.update_subscription(sub.id, expected=sub, **changes)
     if updated is None:
-        await message.answer("Платёж уже изменился. Открой его через /list.")
+        await render_panel(message, panel_id, "Платёж уже изменился. Открой его через /list.")
         return
     space = await ensure_chat_space(db, message)
-    await message.answer(
+    await render_panel(
+        message,
+        panel_id,
         "✅ Изменения сохранены.\n\n" + format_subscription_card(updated, space_today(space)),
         reply_markup=subscription_card_kb(updated),
     )
@@ -515,8 +517,12 @@ async def msg_edit_remind_custom(
 ) -> None:
     parsed = parse_remind_days(message.text or "")
     if parsed is None:
+        await try_delete_user_message(message)
         await input_prompt(
-            message, state, "Введи до 6 целых чисел от 0 до 365, например <code>7, 2, 0</code>."
+            message,
+            state,
+            "Введи до 6 целых чисел от 0 до 365, например <code>7, 2, 0</code>.",
+            cancel_markup=edit_cancel_kb(f"sub:edit:{edit_sub.id}:remind"),
         )
         return
     await _finish_edit(message, state, db, edit_sub, remind_days=parsed)
@@ -528,15 +534,26 @@ async def msg_edit_amount(
 ) -> None:
     parsed = parse_amount_and_currency(message.text or "")
     if parsed is None:
-        await input_prompt(message, state, "Напиши сумму, например <code>20 $</code>, <code>990 ₸</code> или <code>650</code>.")
+        await try_delete_user_message(message)
+        await input_prompt(
+            message,
+            state,
+            "Напиши сумму, например <code>20 $</code>, <code>990 ₸</code> или <code>650</code>.",
+            cancel_markup=edit_cancel_kb(f"sub:manage:{edit_sub.id}"),
+        )
         return
     minor, currency = parsed
     if currency is None:
-        panel = await message.answer(
+        await try_delete_user_message(message)
+        data = await state.get_data()
+        panel_id = data.get("panel_id") if message.chat.type == "private" else None
+        new_id = await render_panel(
+            message,
+            panel_id,
             f"Выбери валюту для новой суммы (сейчас {esc(edit_sub.currency)}):",
             reply_markup=edit_currency_kb(edit_sub.id, minor),
         )
-        await state.update_data(panel_id=panel.message_id, pending_amount_minor=minor, last_input=monotonic())
+        await state.update_data(panel_id=new_id, pending_amount_minor=minor, last_input=monotonic())
         return
     await _finish_edit(message, state, db, edit_sub, amount_minor=minor, currency=currency)
 
@@ -552,14 +569,17 @@ async def cb_edit_currency_apply(
         await call.answer()
         return
     parts = (call.data or "").split(":")
-    if len(parts) != 4 or not parts[2].isdigit():
+    if len(parts) != 5 or not parts[2].isdigit() or not parts[3].isdigit():
         await call.answer()
         return
-    sub_id, currency = int(parts[2]), parts[3]
+    sub_id, expected_minor, currency = int(parts[2]), int(parts[3]), parts[4]
     data = await state.get_data()
     minor = data.get("pending_amount_minor")
     space = await ensure_chat_space(db, call.message)
     sub = await _load_owned_sub(db, space.chat_id, sub_id)
+    if minor is not None and int(minor) != expected_minor:
+        await call.answer("Эта кнопка устарела. Выбери валюту под последней суммой.", show_alert=True)
+        return
     if (
         sub is None
         or minor is None
@@ -593,16 +613,24 @@ async def msg_edit_date(
     space = await ensure_chat_space(db, message)
     parsed = parse_date_input(message.text or "", space_today(space))
     if parsed is None:
-        await input_prompt(message, state, "Напиши дату, например <code>16</code>, <code>16.12</code> или <code>19.11.2027</code>.")
+        await try_delete_user_message(message)
+        await input_prompt(
+            message,
+            state,
+            "Напиши дату, например <code>16</code>, <code>16.12</code> или <code>19.11.2027</code>.",
+            cancel_markup=edit_cancel_kb(f"sub:manage:{edit_sub.id}"),
+        )
         return
     picked, anchor = parsed
     changes = {"next_billing_date": picked, "anchor_day": anchor}
     if (await state.get_data()).get("resume_once"):
         if picked < space_today(space) or await db.was_paid(edit_sub.id, picked):
+            await try_delete_user_message(message)
             await input_prompt(
                 message,
                 state,
                 "Выбери сегодняшнюю или будущую дату, за которую ещё не отмечена оплата.",
+                cancel_markup=edit_cancel_kb(f"sub:view:{edit_sub.id}"),
             )
             return
         changes["is_paused"] = False
@@ -622,10 +650,22 @@ async def msg_edit_text(
     }[await state.get_state()]
     value = (message.text or "").strip()
     if field == "name" and not value:
-        await input_prompt(message, state, "Напиши название платежа.")
+        await try_delete_user_message(message)
+        await input_prompt(
+            message,
+            state,
+            "Напиши название платежа.",
+            cancel_markup=edit_cancel_kb(f"sub:manage:{edit_sub.id}"),
+        )
         return
     if len(value) > limit:
-        await input_prompt(message, state, f"Сократи текст до {limit} символов.")
+        await try_delete_user_message(message)
+        await input_prompt(
+            message,
+            state,
+            f"Сократи текст до {limit} символов.",
+            cancel_markup=edit_cancel_kb(f"sub:manage:{edit_sub.id}"),
+        )
         return
     await _finish_edit(message, state, db, edit_sub, **{field: "" if field != "name" and value == "-" else value})
 
@@ -641,8 +681,15 @@ async def msg_edit_promo_date(
     space = await ensure_chat_space(db, message)
     parsed = parse_date_input(raw, space_today(space))
     if parsed is None:
-        await input_prompt(message, state, "Напиши дату, например <code>16.02.2027</code>, или <code>-</code>.")
+        await try_delete_user_message(message)
+        await input_prompt(
+            message,
+            state,
+            "Напиши дату, например <code>16.02.2027</code>, или <code>-</code>.",
+            cancel_markup=edit_cancel_kb(f"sub:manage:{edit_sub.id}"),
+        )
         return
+    await try_delete_user_message(message)
     promo_dt, _ = parsed
     await state.update_data(promo_end_date=promo_dt.isoformat())
     await state.set_state(EditSubStates.promo_after)
@@ -651,6 +698,7 @@ async def msg_edit_promo_date(
         state,
         f"Сколько будет стоить после {format_date_ru(promo_dt, full=True)}? "
         f"Напиши сумму в {esc(edit_sub.currency)} или <code>-</code>, чтобы пропустить.",
+        cancel_markup=edit_cancel_kb(f"sub:manage:{edit_sub.id}"),
     )
 
 
@@ -663,7 +711,13 @@ async def msg_edit_promo_after(
     if raw != "-":
         parsed = parse_amount_and_currency(raw)
         if parsed is None or parsed[1] not in {None, edit_sub.currency}:
-            await input_prompt(message, state, f"Введи сумму в {esc(edit_sub.currency)} или <code>-</code>.")
+            await try_delete_user_message(message)
+            await input_prompt(
+                message,
+                state,
+                f"Введи сумму в {esc(edit_sub.currency)} или <code>-</code>.",
+                cancel_markup=edit_cancel_kb(f"sub:manage:{edit_sub.id}"),
+            )
             return
         after_minor = parsed[0]
     data = await state.get_data()

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+
 from aiogram import Bot, F, Router
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
@@ -13,16 +15,26 @@ from payping.handlers.helpers import (
     ensure_chat_space,
     get_bot_username,
     input_prompt,
+    render_panel,
     safe_edit_or_send,
+    try_delete_user_message,
 )
-from payping.keyboards import base_currency_kb, reminder_hour_kb, settings_kb, timezone_kb
+from payping.keyboards import (
+    base_currency_kb,
+    edit_cancel_kb,
+    reminder_hour_kb,
+    settings_kb,
+    timezone_kb,
+)
 from payping.permissions import can_edit_space, is_group_admin
 
 router = Router(name="settings")
+_TIME_RE = re.compile(r"^(\d{1,2})(?::(\d{2}))?$")
 
 
 class SettingsStates(StatesGroup):
     custom_timezone = State()
+    custom_time = State()
 
 
 @router.message(Command("settings"))
@@ -99,10 +111,12 @@ async def cb_tz_custom(call: CallbackQuery, state: FSMContext, db: Database, bot
         await call.answer("Нет прав менять настройки чата.", show_alert=True)
         return
     await state.set_state(SettingsStates.custom_timezone)
-    await input_prompt(call, state,
+    await input_prompt(
+        call,
+        state,
         "🌍 Напиши город или смещение UTC, например:\n"
-        "<code>UTC+3</code>, <code>UTC+5</code>, <code>Белград</code> или <code>Europe/Berlin</code>.\n"
-        "Отмена — /cancel.",
+        "<code>UTC+3</code>, <code>Алматы</code> или <code>Europe/Berlin</code>.",
+        cancel_markup=edit_cancel_kb("nav:settings"),
     )
     await call.answer()
 
@@ -116,17 +130,26 @@ async def msg_tz_custom(
 ) -> None:
     parsed = parse_timezone_input(message.text or "")
     if parsed is None:
-        await input_prompt(message, state,
+        await try_delete_user_message(message)
+        await input_prompt(
+            message,
+            state,
             "Не нашёл такой часовой пояс. Попробуй <code>UTC+3</code>, <code>Алматы</code> "
-            "или IANA-формат <code>Europe/Belgrade</code>."
+            "или IANA-формат <code>Europe/Belgrade</code>.",
+            cancel_markup=edit_cancel_kb("nav:settings"),
         )
         return
+    data = await state.get_data()
+    panel_id = data.get("panel_id") if message.chat.type == "private" else None
     await state.clear()
+    await try_delete_user_message(message)
     space = await ensure_chat_space(db, message)
     updated = await db.update_space(space.chat_id, timezone=parsed)
     username = await get_bot_username(bot)
     if updated:
-        await message.answer(
+        await render_panel(
+            message,
+            panel_id,
             "✅ Часовой пояс обновлён!\n\n" + format_settings_text(updated),
             reply_markup=settings_kb(updated, username, is_forum=bool(message.chat.is_forum)),
         )
@@ -145,9 +168,63 @@ async def cb_time_menu(call: CallbackQuery, db: Database, bot: Bot) -> None:
         call,
         f"⏰ <b>Время напоминаний</b>\nСейчас: <b>{space.reminder_hour:02d}:{space.reminder_minute:02d}</b> "
         f"({esc(timezone_label(space.timezone))})\n\nВыбери удобный час:",
-        reply_markup=reminder_hour_kb(space.reminder_hour),
+        reply_markup=reminder_hour_kb(space.reminder_hour, space.reminder_minute),
     )
     await call.answer()
+
+
+@router.callback_query(F.data == "set:time_custom")
+async def cb_time_custom(call: CallbackQuery, state: FSMContext, db: Database, bot: Bot) -> None:
+    if not isinstance(call.message, Message):
+        await call.answer()
+        return
+    space = await ensure_chat_space(db, call.message)
+    if not await can_edit_space(bot, space, call.from_user.id):
+        await call.answer("Нет прав менять настройки чата.", show_alert=True)
+        return
+    await state.set_state(SettingsStates.custom_time)
+    await input_prompt(
+        call,
+        state,
+        "⏰ Напиши удобное время в формате <code>09:30</code> или просто час <code>7</code> (от 0 до 23).",
+        cancel_markup=edit_cancel_kb("nav:settings"),
+    )
+    await call.answer()
+
+
+@router.message(SettingsStates.custom_time, F.text, ~F.text.startswith("/"))
+async def msg_time_custom(
+    message: Message,
+    state: FSMContext,
+    db: Database,
+    bot: Bot,
+) -> None:
+    m = _TIME_RE.match((message.text or "").strip())
+    hour = int(m.group(1)) if m else -1
+    minute = int(m.group(2)) if (m and m.group(2) is not None) else 0
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        await try_delete_user_message(message)
+        await input_prompt(
+            message,
+            state,
+            "Не получилось прочитать время. Напиши, например, <code>09:30</code> или <code>19</code>.",
+            cancel_markup=edit_cancel_kb("nav:settings"),
+        )
+        return
+    data = await state.get_data()
+    panel_id = data.get("panel_id") if message.chat.type == "private" else None
+    await state.clear()
+    await try_delete_user_message(message)
+    space = await ensure_chat_space(db, message)
+    updated = await db.update_space(space.chat_id, reminder_hour=hour, reminder_minute=minute)
+    username = await get_bot_username(bot)
+    if updated:
+        await render_panel(
+            message,
+            panel_id,
+            "✅ Время напоминаний обновлено!\n\n" + format_settings_text(updated),
+            reply_markup=settings_kb(updated, username, is_forum=bool(message.chat.is_forum)),
+        )
 
 
 @router.callback_query(F.data.startswith("set:hour:"))

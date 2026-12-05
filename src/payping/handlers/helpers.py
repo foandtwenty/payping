@@ -4,7 +4,7 @@ from datetime import UTC, date, datetime
 from time import monotonic
 
 from aiogram import Bot
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, ForceReply, InlineKeyboardMarkup, Message, User
 
@@ -40,14 +40,22 @@ def display_user_name(user: User | None) -> str:
 
 async def ensure_chat_space(db: Database, message: Message) -> Space:
     chat = message.chat
-    title = chat.title or (
-        chat.full_name if chat.type == "private" else ""
-    )
+    title = chat.title or (chat.full_name if chat.type == "private" else "")
     return await db.ensure_space(
         chat_id=chat.id,
         chat_type=chat.type,
         title=title or "",
     )
+
+
+async def try_delete_user_message(message: Message) -> None:
+    """Keep private chats spotless by deleting intermediate user input once applied to a card."""
+    if message.chat.type != "private":
+        return
+    try:
+        await message.delete()
+    except TelegramAPIError:
+        return
 
 
 async def render_panel(
@@ -60,7 +68,10 @@ async def render_panel(
         assert message.bot is not None
         try:
             await message.bot.edit_message_text(
-                chat_id=message.chat.id, message_id=panel_id, text=text, reply_markup=reply_markup
+                chat_id=message.chat.id,
+                message_id=panel_id,
+                text=text,
+                reply_markup=reply_markup,
             )
             return panel_id
         except TelegramBadRequest as exc:
@@ -85,14 +96,26 @@ async def safe_edit_or_send(
         await render_panel(call.message, call.message.message_id, text, reply_markup)
 
 
-async def input_prompt(target: Message | CallbackQuery, state: FSMContext, text: str) -> None:
+async def input_prompt(
+    target: Message | CallbackQuery,
+    state: FSMContext,
+    text: str,
+    *,
+    cancel_markup: InlineKeyboardMarkup | None = None,
+) -> None:
     message = target.message if isinstance(target, CallbackQuery) else target
     if not isinstance(message, Message):
         return
+    data = await state.get_data()
     await state.update_data(last_input=monotonic())
     if message.chat.type == "private":
-        prompt = await message.answer(text)
-        await state.update_data(reply_id=prompt.message_id, panel_id=None)
+        panel_id = (
+            message.message_id
+            if isinstance(target, CallbackQuery)
+            else data.get("panel_id")
+        )
+        new_id = await render_panel(message, panel_id, text, cancel_markup)
+        await state.update_data(reply_id=new_id, panel_id=new_id)
         return
     user = target.from_user
     if user is None:

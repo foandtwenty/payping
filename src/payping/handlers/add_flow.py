@@ -24,11 +24,13 @@ from payping.handlers.helpers import (
     render_panel,
     safe_edit_or_send,
     space_today,
+    try_delete_user_message,
 )
 from payping.keyboards import (
     add_card_kb,
     group_add_launch_kb,
     main_menu_kb,
+    quick_hint_kb,
     subscription_card_kb,
 )
 from payping.models import (
@@ -247,6 +249,7 @@ async def cb_add_cancel(
             space,
             username,
             call.message.message_thread_id if call.message.is_topic_message else None,
+            active_count=sum(1 for s in subs if not s.is_paused),
         ),
     )
     await call.answer("Отменено")
@@ -264,9 +267,8 @@ async def cb_card_action(call: CallbackQuery, state: FSMContext, add_space: Spac
         days = data["remind_days"] if data.get("custom_reminders") else default_remind_days(period)
         await state.update_data(billing_period=period, remind_days=days, mode="review")
     elif action == "date":
-        picked = parse_date_input(
-            {"today": "сегодня", "tomorrow": "завтра"}[args[0]], space_today(add_space)
-        )
+        date_token = {"today": "сегодня", "tomorrow": "завтра", "d1": "1", "d15": "15"}[args[0]]
+        picked = parse_date_input(date_token, space_today(add_space))
         assert picked is not None
         await state.update_data(
             next_billing_date=picked[0].isoformat(), anchor_day=picked[1], mode="review"
@@ -286,6 +288,7 @@ async def cb_card_action(call: CallbackQuery, state: FSMContext, add_space: Spac
 async def msg_card_input(message: Message, state: FSMContext, add_space: Space) -> None:
     data = await state.get_data()
     field = _input_field(data)
+    await try_delete_user_message(message)
     if not message.text:
         await _render_card(
             message, state, add_space, error="Отправь текст или нажми кнопку под карточкой."
@@ -303,6 +306,24 @@ async def msg_card_input(message: Message, state: FSMContext, add_space: Space) 
     if changes:
         await state.update_data({"mode": "review", **changes})
     await _render_card(message, state, add_space, error=error)
+
+
+@router.message(StateFilter(None), F.chat.type == "private", F.text, ~F.text.startswith("/"))
+async def msg_private_quick_or_hint(
+    message: Message, state: FSMContext, db: Database
+) -> None:
+    space = await ensure_chat_space(db, message)
+    raw = (message.text or "").strip()
+    quick = parse_quick_add(raw, space_today(space), space.base_currency)
+    if quick is not None:
+        await try_delete_user_message(message)
+        await _start_card(message, state, space, quick=quick)
+        return
+    await message.answer(
+        "Чтобы быстро добавить платёж, напиши одной строкой:\n"
+        "<code>ChatGPT 20$ 16</code>  или  <code>Связь 750 25</code>",
+        reply_markup=quick_hint_kb(),
+    )
 
 
 def _parse_field(
@@ -423,10 +444,19 @@ async def cb_add_save(
         except TelegramAPIError as exc:
             receipt += "\nКарточку отправить не удалось. Платёж уже есть в /list группы."
             logger.warning("Failed to announce new sub in group %s: %s", add_space.chat_id, exc)
+        dm_subs = await db.list_subscriptions(dm_space.chat_id) if dm_space else []
         await safe_edit_or_send(
             call,
             receipt,
-            reply_markup=main_menu_kb(dm_space, username) if dm_space else None,
+            reply_markup=(
+                main_menu_kb(
+                    dm_space,
+                    username,
+                    active_count=sum(1 for s in dm_subs if not s.is_paused),
+                )
+                if dm_space
+                else None
+            ),
         )
     else:
         await safe_edit_or_send(

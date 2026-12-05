@@ -21,6 +21,7 @@ from payping.models import (
     currency_symbol,
     format_money,
 )
+from payping.rates import yearly_equivalent_minor
 
 
 def esc(text: str) -> str:
@@ -47,42 +48,57 @@ def format_home_text(
     paused = [s for s in subs if s.is_paused]
 
     if space.is_group:
-        header = (
-            f"🔔 <b>{esc(bot_name)}</b> · чат «{esc(space.title or 'Группа')}»\n"
-            f"<i>Общий трекер подписок и регулярных платежей. "
-            f"Добавляй платежи через личку или командой /add.</i>"
-        )
+        header = f"🔔 <b>{esc(bot_name)}</b> · «{esc(space.title or 'Группа')}»"
     else:
-        header = (
-            f"🔔 <b>{esc(bot_name)}</b> — трекер подписок и регулярных оплат\n"
-            f"<i>Подписки, связь, интернет, серверы, домены и любые платежи — "
-            f"в одном месте и с напоминаниями вовремя.</i>"
-        )
+        header = f"🔔 <b>{esc(bot_name)}</b>"
 
     lines = [header, ""]
 
     if not active and not paused:
-        lines.extend(
-            [
-                "👋 <b>Добро пожаловать! Вот что я умею:</b>",
-                "• 🔔 Напоминаю <b>заранее и в день оплаты</b> (с кнопками «Оплачено» и «Позже»)",
-                "• 💱 Считаю, <b>сколько уходит в месяц и в год</b> — с пересчётом в рубли по курсу",
-                "• 👨‍👩‍👧 Работаю и в <b>семейных чатах</b> (переписку не читаю)",
-                "",
-                "<b>Как добавить первый платёж:</b>",
-                "Нажми <b>«➕ Добавить платёж»</b> и отправь название, сумму и дату.",
-                "Или отправь команду <code>/add ChatGPT 20$ 16</code>",
-            ]
-        )
+        if space.is_group:
+            lines.extend(
+                [
+                    "Общий трекер подписок и регулярных оплат для этого чата.",
+                    "• Напоминаю заранее и в день списания",
+                    "• Считаю общие расходы в рублях или любой валюте",
+                    "• Переписку не читаю — отвечаю только на команды и кнопки",
+                    "",
+                    "Добавь первый платёж кнопкой ниже или командой:",
+                    "<code>/add Spotify 7.49$ 18</code>",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    "Напоминаю об оплате подписок, связи, интернета и любых регулярных платежей — и считаю, сколько уходит в месяц.",
+                    "",
+                    "<b>Как добавить платёж за 5 секунд:</b>",
+                    "Просто напиши прямо сюда одной строкой:",
+                    "<code>ChatGPT 20$ 16</code>  или  <code>Связь 750 25</code>",
+                    "",
+                    "<i>Или нажми «➕ Добавить платёж» — проведу по полям в одной карточке.</i>",
+                ]
+            )
     else:
-        lines.append(
-            f"📌 Активных платежей: <b>{len(active)}</b>"
-            + (f" · на паузе: {len(paused)}" if paused else "")
-        )
+        by_cur_yearly: dict[str, int] = {}
+        for sub in active:
+            if sub.is_recurring:
+                by_cur_yearly[sub.currency] = (
+                    by_cur_yearly.get(sub.currency, 0)
+                    + yearly_equivalent_minor(sub.amount_minor, sub.billing_period)
+                )
+        if by_cur_yearly:
+            by_cur_monthly = {cur: round(val / 12) for cur, val in by_cur_yearly.items()}
+            lines.append(f"💸 В месяц: <b>{_join_currency_map(by_cur_monthly)}</b>")
+        count_line = f"📌 Активных: <b>{len(active)}</b>"
+        if paused:
+            count_line += f" · на паузе: {len(paused)}"
+        lines.append(count_line)
+
         if active:
             lines.append("")
             lines.append("<b>Ближайшие оплаты:</b>")
-            for sub in active[:4]:
+            for sub in active[:3]:
                 d_left = days_until(sub.next_billing_date, today)
                 badge = "🔴" if d_left <= 0 else ("🟡" if d_left <= 3 else "•")
                 lines.append(
@@ -90,13 +106,13 @@ def format_home_text(
                     f"· {format_date_ru(sub.next_billing_date, today)} "
                     f"<i>({format_days_left_ru(d_left)})</i>"
                 )
-            if len(active) > 4:
-                lines.append(f"<i>…и ещё {len(active) - 4} в списке</i>")
+            if len(active) > 3:
+                lines.append(f"<i>…и ещё {len(active) - 3} в списке</i>")
 
     lines.append("")
     lines.append(
-        f"⏰ Напоминания: <b>{space.reminder_hour:02d}:{space.reminder_minute:02d}</b> "
-        f"({esc(timezone_label(space.timezone))})"
+        f"⏰ {space.reminder_hour:02d}:{space.reminder_minute:02d} · "
+        f"{esc(timezone_label(space.timezone))}"
     )
     return "\n".join(lines)
 
@@ -111,14 +127,14 @@ def format_list_text(
     title = (
         f"📋 <b>Платежи чата «{esc(space.title or 'Группа')}»</b>"
         if space.is_group
-        else "📋 <b>Мои подписки и платежи</b>"
+        else f"📋 <b>Мои платежи ({len(subs)})</b>" if subs else "📋 <b>Мои платежи</b>"
     )
     if not subs:
         return (
             f"{title}\n\n"
             "Список пока пуст.\n"
-            "Добавь первый платёж кнопкой ниже или командой:\n"
-            "<code>/add Spotify 7.49$ 18</code>"
+            "Нажми <b>«➕ Добавить»</b> или напиши прямо в чат:\n"
+            "<code>ChatGPT 20$ 16</code>"
         )
 
     total_pages = max(1, (len(subs) + page_size - 1) // page_size)
@@ -128,26 +144,26 @@ def format_list_text(
 
     lines = [title]
     if total_pages > 1:
-        lines[0] += f" <i>(стр. {page + 1}/{total_pages})</i>"
+        lines[0] += f" <i>· стр. {page + 1}/{total_pages}</i>"
     lines.append("")
 
     for idx, sub in enumerate(chunk, start=start + 1):
         money = _money_html(sub.amount_minor, sub.currency)
         period_s = PERIOD_SHORT_LABELS.get(sub.billing_period, sub.billing_period)
         if sub.is_paused:
-            lines.append(f"{idx}. ⏸ <b>{esc(sub.name)}</b> — {money}/{esc(period_s)} <i>(на паузе)</i>")
+            lines.append(f"{idx}. ⏸ <b>{esc(sub.name)}</b> — {money}/{esc(period_s)}")
         else:
             d_left = days_until(sub.next_billing_date, today)
-            icon = "🔴" if d_left <= 0 else ("🟡" if d_left <= 2 else "▫️")
+            icon = "🔴" if d_left <= 0 else ("🟡" if d_left <= 2 else "•")
+            dt_s = format_date_ru(sub.next_billing_date, today)
             extra = f" · {esc(sub.payment_method)}" if sub.payment_method else ""
             lines.append(
-                f"{idx}. {icon} <b>{esc(sub.name)}</b> — {money}/{esc(period_s)}\n"
-                f"     📅 {format_date_ru(sub.next_billing_date, today)} "
-                f"<i>({format_days_left_ru(d_left)})</i>{extra}"
+                f"{idx}. {icon} <b>{esc(sub.name)}</b> — {money}/{esc(period_s)} "
+                f"· {dt_s} <i>({format_days_left_ru(d_left)})</i>{extra}"
             )
 
     lines.append("")
-    lines.append("<i>Нажми на платёж ниже, чтобы изменить, отметить оплату или удалить.</i>")
+    lines.append("<i>Выбери платёж кнопкой ниже, чтобы отметить оплату, изменить или удалить.</i>")
     return "\n".join(lines)
 
 

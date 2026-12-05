@@ -46,7 +46,12 @@ def valid_callback(value: str) -> bool:
         if action == "erem":
             return len(args) == 1 and args[0].isdecimal() and int(args[0]) <= 365
         if action == "ecur":
-            return len(args) == 1 and args[0] in CURRENCIES
+            return (
+                len(args) == 2
+                and args[0].isdecimal()
+                and 0 < int(args[0]) <= 10_000_000_000
+                and args[1] in CURRENCIES
+            )
         if action == "edit":
             return len(args) == 1 and args[0] in {
                 "name",
@@ -94,6 +99,7 @@ def valid_callback(value: str) -> bool:
         "set:tz",
         "set:tz_custom",
         "set:time",
+        "set:time_custom",
         "set:cur",
         "set:policy:all",
         "set:policy:admins",
@@ -104,6 +110,8 @@ def valid_callback(value: str) -> bool:
         "add:save",
         "add:date:today",
         "add:date:tomorrow",
+        "add:date:d1",
+        "add:date:d15",
     }
 
 
