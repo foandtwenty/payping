@@ -13,7 +13,7 @@ from payping.formatting import esc, format_totals_pages
 from payping.handlers.helpers import ensure_chat_space, render_panel, safe_edit_or_send, space_today
 from payping.keyboards import totals_kb
 from payping.models import Space, format_money
-from payping.rates import FxRatesService, billing_occurrences, compute_totals, convert_minor
+from payping.rates import FxRatesService, compute_totals, convert_minor, scheduled_payments
 
 router = Router(name="totals")
 
@@ -41,18 +41,10 @@ async def _build_totals_pages(
     details = format_totals_pages(report, space, paid_this_month=paid)
     if not subs and not paid:
         return details
-    scheduled = sorted(
-        (
-            (due, sub.id, sub)
-            for sub in subs
-            if not sub.is_paused and not (sub.requires_confirmation and sub.next_billing_date < today)
-            for due in billing_occurrences(sub, today, next_month - timedelta(days=1))
-        ),
-        key=lambda item: (item[0], item[1]),
-    )
+    scheduled = scheduled_payments(subs, today, next_month - timedelta(days=1))
     amounts: dict[str, int] = defaultdict(int)
-    for _, _, sub in scheduled:
-        amounts[sub.currency] += sub.amount_minor
+    for due, sub in scheduled:
+        amounts[sub.currency] += sub.amount_on(due)
     rates = fx.rates if fx else {}
     converted = [
         convert_minor(amount, currency, space.base_currency, rates)
@@ -72,10 +64,10 @@ async def _build_totals_pages(
             marker = "≈ " if any(currency != space.base_currency for currency in amounts) else ""
             lines.append(f"<b>До конца месяца · {marker}{esc(format_money(amount, space.base_currency))}</b>")
         lines.append("")
-        for due, _, sub in scheduled[:5]:
+        for due, sub in scheduled[:5]:
             lines.append(
                 f"{format_date_ru(due, today)} · {esc(sub.name)} · "
-                f"{esc(format_money(sub.amount_minor, sub.currency))}"
+                f"{esc(format_money(sub.amount_on(due), sub.currency))}"
             )
         if len(scheduled) > 5:
             lines.append(f"<i>И ещё {len(scheduled) - 5}</i>")

@@ -275,6 +275,15 @@ class Subscription:
     manual_payment: bool = False
     archived_was_paused: bool = False
 
+    def amount_on(self, due: date) -> int:
+        if (
+            self.promo_end_date is not None
+            and due > self.promo_end_date
+            and self.promo_after_amount_minor is not None
+        ):
+            return self.promo_after_amount_minor
+        return self.amount_minor
+
     @property
     def requires_confirmation(self) -> bool:
         return self.manual_payment or not self.is_recurring

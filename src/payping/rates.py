@@ -162,6 +162,20 @@ def billing_occurrences(sub: Subscription, start: date, end: date) -> Iterator[d
         due = following
 
 
+def scheduled_payments(
+    subs: list[Subscription], today: date, end: date
+) -> list[tuple[date, Subscription]]:
+    return sorted(
+        (
+            (due, sub)
+            for sub in subs
+            if not sub.is_paused and not (sub.requires_confirmation and sub.next_billing_date < today)
+            for due in billing_occurrences(sub, today, end)
+        ),
+        key=lambda item: (item[0], item[1].id),
+    )
+
+
 def _accumulate_upcoming(
     sub: Subscription,
     today: date,
@@ -169,11 +183,10 @@ def _accumulate_upcoming(
     bucket: UpcomingBucket,
 ) -> None:
     end_date = today + timedelta(days=horizon_days - 1)
-    count = sum(1 for _ in billing_occurrences(sub, today, end_date))
-    if count:
-        bucket.count += count
+    for due in billing_occurrences(sub, today, end_date):
+        bucket.count += 1
         bucket.by_currency[sub.currency] = (
-            bucket.by_currency.get(sub.currency, 0) + sub.amount_minor * count
+            bucket.by_currency.get(sub.currency, 0) + sub.amount_on(due)
         )
 
 
@@ -206,7 +219,7 @@ def compute_totals(
             continue
 
         active_recurring_count += 1
-        y_minor = yearly_equivalent_minor(sub.amount_minor, sub.billing_period)
+        y_minor = yearly_equivalent_minor(sub.amount_on(today), sub.billing_period)
         yearly_by_currency[sub.currency] += y_minor
 
         method = parse_payment_method(sub.payment_method)

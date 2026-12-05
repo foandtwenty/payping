@@ -507,8 +507,8 @@ class Database:
         ) as cur:
             return [(row["id"], row["payment_method"]) for row in await cur.fetchall()]
 
-    async def clear_payment_method(
-        self, chat_id: int, label: str, expected: list[tuple[int, str]]
+    async def replace_payment_method(
+        self, chat_id: int, label: str, expected: list[tuple[int, str]], replacement: str = ""
     ) -> bool:
         async with self._transaction() as conn:
             current = [
@@ -520,9 +520,9 @@ class Database:
                 return False
             now = _now_iso()
             await conn.executemany(
-                "UPDATE subscriptions SET payment_method = '', updated_at = ? "
+                "UPDATE subscriptions SET payment_method = ?, updated_at = ? "
                 "WHERE chat_id = ? AND id = ?",
-                [(now, chat_id, sub_id) for sub_id, _ in current],
+                [(replacement, now, chat_id, sub_id) for sub_id, _ in current],
             )
             return True
 

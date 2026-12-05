@@ -77,7 +77,7 @@ def valid_callback(value: str) -> bool:
         return not args and action in {"manage", "details", "actions", "history", "del", "del_ok", "eremc"}
     if value.startswith("set:methods:"):
         return len(parts) == 3 and parts[2].isdecimal()
-    if value.startswith("set:method:"):
+    if value.startswith(("set:method:", "set:method_remove:", "set:method_rename:")):
         return len(parts) == 3 and _method_token(parts[2])
     if value.startswith("set:method_del:"):
         return len(parts) == 4 and all(_method_token(part) for part in parts[2:])
@@ -91,6 +91,8 @@ def valid_callback(value: str) -> bool:
             and len(parts[2]) == 12
             and all(char in "0123456789abcdef" for char in parts[2])
         )
+    if value.startswith("add:dupe:"):
+        return len(parts) == 3 and parts[2].isdecimal() and 0 < int(parts[2]) < 2**63
     if value.startswith("add:method:"):
         return len(parts) == 3 and _method_token(parts[2])
     if value.startswith("add:per:"):

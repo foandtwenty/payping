@@ -869,7 +869,8 @@ async def test_settings_remove_payment_method_from_active_and_archived_only_in_o
     settings = await d.say("/settings")
     methods = await d.tap(settings, "set:methods:0")
     (key,) = [value for value in _buttons(methods) if value.startswith("set:method:")]
-    confirm = await d.tap(methods, key)
+    card = await d.tap(methods, key)
+    confirm = await d.tap(card, key.replace("set:method:", "set:method_remove:"))
     assert "Связанных платежей: 2" in confirm.text
     delete = next(value for value in _buttons(confirm) if value.startswith("set:method_del:"))
     await d.db.update_subscription(archived.id, payment_method="VISA 4029")
@@ -878,7 +879,8 @@ async def test_settings_remove_payment_method_from_active_and_archived_only_in_o
     assert d.answers[-1].show_alert
 
     methods = await d.tap(await d.say("/settings"), "set:methods:0")
-    confirm = await d.tap(methods, key)
+    card = await d.tap(methods, key)
+    confirm = await d.tap(card, key.replace("set:method:", "set:method_remove:"))
     delete = next(value for value in _buttons(confirm) if value.startswith("set:method_del:"))
     result = await d.tap(confirm, delete)
     assert "Здесь появятся способы" in result.text
@@ -890,9 +892,95 @@ async def test_settings_remove_payment_method_from_active_and_archived_only_in_o
 
     group_settings = await d.say("/settings", chat=d.group)
     group_methods = await d.tap(group_settings, "set:methods:0")
-    confirm = await d.tap(group_methods, key)
+    card = await d.tap(group_methods, key)
+    confirm = await d.tap(card, key.replace("set:method:", "set:method_remove:"))
     delete = next(value for value in _buttons(confirm) if value.startswith("set:method_del:"))
     d.bot.get_chat_member.return_value = SimpleNamespace(status="member")
     await d.tap(confirm, delete)
     assert d.answers[-1].show_alert
     assert await d.db.get_subscription(group_sub.id) == group_sub
+
+
+async def test_promo_forecast_card_rename_and_duplicate_preview(dialog, monkeypatch):
+    from datetime import date
+
+    today = date(2026, 12, 5)
+    monkeypatch.setattr("payping.handlers.totals.space_today", lambda _: today)
+    monkeypatch.setattr("payping.handlers.settings.space_today", lambda _: today)
+    d = dialog
+    await d.tap(await d.say("/add VPN 100₽ 18.12.2026 | Visa"), "add:save")
+    (sub,) = await d.db.list_subscriptions(d.dm.id)
+    await d.db.update_subscription(
+        sub.id, promo_end_date=date(2026, 12, 15), promo_after_amount_minor=30000
+    )
+    forecast = await d.say("/total")
+    assert "До конца месяца · 300" in forecast.text
+    methods = await d.tap(await d.say("/settings"), "set:methods:0")
+    key = next(value for value in _buttons(methods) if value.startswith("set:method:"))
+    card = await d.tap(methods, key)
+    assert "До конца месяца · 300" in card.text
+    await d.tap(card, key.replace("set:method:", "set:method_rename:"))
+    await d.say("Основная")
+    updated = await d.db.get_subscription(sub.id)
+    assert updated.payment_method == "Основная"
+    assert updated.amount_on(date(2026, 12, 15)) == 10000
+
+    draft = await d.say("/add VPN 100₽ 18.12.2026")
+    assert "Похожий платёж уже есть" in draft.text
+    preview = await d.tap(draft, f"add:dupe:{sub.id}")
+    assert "Основная" in preview.text
+    draft = await d.tap(preview, "add:show:review")
+    await d.tap(draft, "add:save")
+    assert len(await d.db.list_subscriptions(d.dm.id)) == 2
+
+
+async def test_photo_creates_draft_and_requires_period(dialog, monkeypatch):
+    from aiogram.types import PhotoSize
+
+    d = dialog
+    d.bot.download = AsyncMock()
+    monkeypatch.setattr(
+        "payping.handlers.add_flow.recognize_photo",
+        AsyncMock(return_value="Яндекс Плюс\n1500 баллов\n4 490 ₽\nСпишется 18 января 2027 года"),
+    )
+    photo = d.message(d.dm, d.user, None, photo=[PhotoSize(
+        file_id="photo", file_unique_id="photo", width=600, height=800,
+    )])
+    await d.feed(message=photo)
+    draft = d.messages[-1]
+    assert "Яндекс Плюс" in draft.text and "4\u00a0490\u00a0₽" in draft.text
+    assert "выбери период" in draft.text
+    assert "add:save" not in _buttons(draft)
+    period = next(value for value in _buttons(draft) if value == "add:per:yearly")
+    draft = await d.tap(draft, period)
+    await d.tap(draft, "add:save")
+    (sub,) = await d.db.list_subscriptions(d.dm.id)
+    assert sub.next_billing_date.isoformat() == "2027-01-18"
+    assert sub.amount_minor == 449000 and sub.billing_period == "yearly"
+
+
+def test_screenshot_parser_handles_noisy_currency_and_invoice_history():
+    from datetime import date
+
+    from payping.screenshot import screenshot_fields
+
+    today = date(2026, 12, 5)
+    yandex = screenshot_fields(
+        "Яндекс Плюс © Заморозить Плюс\n1500 баллов\nМультиподписка\n4490 P\nСпишется 18 января 2027 года", today
+    )
+    assert yandex == {
+        "name": "Яндекс Плюс", "amount_minor": 449000, "currency": "RUB",
+        "next_billing_date": "2027-01-18", "anchor_day": 18,
+    }
+    vpn = screenshot_fields(
+        "Баланс\nНидерланды 990Р\nКаждые 180 дн. - следующее 21 декабря\nВ месяц 165 Р\nПополнить 625Р",
+        today, "StealthSurf VPN",
+    )
+    assert (vpn["amount_minor"], vpn["billing_period"]) == (99000, "every:180:days")
+    invoices = screenshot_fields(
+        "Мои счета\nСБП 700 руб. 07.10.26 оплачен _) 07.10.26 05.01.27 (+90 дн)\n"
+        "СБП 1300 руб. 09.10.25 оплачен ) 09.10.25 07.04.26 (+180 дн)",
+        today,
+    )
+    assert (invoices["amount_minor"], invoices["billing_period"]) == (70000, "every:90:days")
+    assert invoices["next_billing_date"] == "2027-01-05" and "name" not in invoices

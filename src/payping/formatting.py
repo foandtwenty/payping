@@ -173,7 +173,7 @@ def format_draft_card(draft: dict[str, Any], today: date) -> str:
         date_label = "—"
     amount = draft.get("amount_minor")
     money = _money_html(amount, draft["currency"]) if amount is not None else "—"
-    period_label = format_period_label(draft["billing_period"]).lower()
+    period_label = "выбери период" if draft.get("needs_period") else format_period_label(draft["billing_period"]).lower()
 
     lines = ["<b>Новый платёж</b>"]
     if draft.get("target_chat_title"):

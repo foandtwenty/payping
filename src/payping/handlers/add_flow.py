@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import asdict
 from datetime import date
+from io import BytesIO
 from time import time
 from typing import Any
 
@@ -11,7 +13,7 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandObject, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from payping.config import Settings
 from payping.dates import format_date_ru
@@ -40,6 +42,7 @@ from payping.keyboards import (
 from payping.models import (
     BillingPeriod,
     Space,
+    Subscription,
     default_remind_days,
     format_money,
     format_period_short,
@@ -57,9 +60,11 @@ from payping.parsing import (
 )
 from payping.permissions import can_edit_space
 from payping.rates import FxRatesService
+from payping.screenshot import MAX_PHOTO_BYTES, recognize_photo, screenshot_fields
 
 logger = logging.getLogger(__name__)
 router = Router(name="add_flow")
+_ocr_lock = asyncio.Lock()
 
 
 class AddSubStates(StatesGroup):
@@ -72,7 +77,17 @@ def _input_field(draft: dict[str, Any]) -> str | None:
     for field, key in (("name", "name"), ("amount", "amount_minor"), ("date", "next_billing_date")):
         if not draft.get(key):
             return field
-    return None
+    return "period" if draft.get("needs_period") else None
+
+
+def _matches_draft(sub: Subscription, draft: dict[str, Any]) -> bool:
+    return (
+        " ".join(sub.name.split()).casefold() == " ".join(draft["name"].split()).casefold()
+        and sub.amount_minor == draft["amount_minor"]
+        and sub.currency == draft["currency"]
+        and sub.billing_period == draft["billing_period"]
+        and sub.next_billing_date.isoformat() == draft["next_billing_date"]
+    )
 
 
 async def _render_card(
@@ -99,14 +114,29 @@ async def _render_card(
     }
     methods = await saved_payment_methods(db, space.chat_id) if field == "method" else {}
     hint = error or prompts.get(field or "", "")
+    if field == "name" and not draft.get("from_photo") and not error and not space.is_group:
+        hint += "\nМожно прислать скриншот подписки как фото."
     if methods and not error:
         hint = "Выбери способ оплаты ниже или напиши свой. Чтобы очистить, отправь <code>-</code>."
     if field in prompts and field != "period" and message.chat.type != "private":
         hint += "\nОтветь на эту карточку."
     text = format_draft_card(draft, space_today(space))
+    if draft.get("from_photo"):
+        text += "\n\n<i>Проверь данные со скриншота перед сохранением.</i>"
     if hint:
         text += f"\n\n{hint}"
-    markup = add_card_kb(draft["mode"], field, draft["billing_period"], draft["remind_days"])
+    mode = "period" if field == "period" else draft["mode"]
+    markup = add_card_kb(mode, field, draft["billing_period"], draft["remind_days"])
+    if draft["mode"] == "review" and field is None:
+        match = next(
+            (sub for sub in await db.list_subscriptions(space.chat_id) if _matches_draft(sub, draft)),
+            None,
+        )
+        if match:
+            text += "\n\n<i>Похожий платёж уже есть.</i>"
+            markup.inline_keyboard.insert(0, [
+                InlineKeyboardButton(text="Посмотреть похожий", callback_data=f"add:dupe:{match.id}")
+            ])
     if field == "method":
         markup = payment_methods_kb(methods, "add:method", "add:show:options")
     panel_id = await render_panel(
@@ -127,6 +157,7 @@ async def _start_card(
     *,
     source_topic: int | None = None,
     quick: QuickAddDraft | None = None,
+    screenshot: dict[str, Any] | None = None,
 ) -> None:
     await state.clear()
     await state.update_data(
@@ -140,6 +171,10 @@ async def _start_card(
     )
     if quick is not None:
         await _apply_quick(state, quick)
+    if screenshot:
+        if "billing_period" in screenshot:
+            screenshot["remind_days"] = default_remind_days(screenshot["billing_period"])
+        await state.update_data(screenshot, needs_period="billing_period" not in screenshot, from_photo=True)
     await _render_card(db, message, state, space)
     await state.set_state(AddSubStates.card)
 
@@ -292,6 +327,22 @@ async def cb_card_action(
     assert isinstance(call.message, Message) and call.data
     _, action, *args = call.data.split(":")
     data = await state.get_data()
+    if action == "dupe":
+        sub = await db.get_subscription(int(args[0]))
+        if sub is None or sub.chat_id != add_space.chat_id or sub.is_archived or not _matches_draft(sub, data):
+            await call.answer("Похожий платёж уже изменился.", show_alert=True)
+            await _render_card(db, call.message, state, add_space)
+            return
+        back = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="‹ К новому платежу", callback_data="add:show:review")
+        ]])
+        panel = await render_panel(
+            db, call.message, data["panel_id"],
+            format_subscription_card(sub, space_today(add_space)), back, owner_id=state.key.user_id,
+        )
+        await state.update_data(panel_id=panel, panel_buttons=["add:show:review"], last_input=time())
+        await call.answer()
+        return
     if action == "show":
         await state.update_data(mode=args[0])
     elif action == "method":
@@ -304,7 +355,7 @@ async def cb_card_action(
     elif action == "per":
         period = ":".join(args)
         days = data["remind_days"] if data.get("custom_reminders") else default_remind_days(period)
-        await state.update_data(billing_period=period, remind_days=days, mode="review")
+        await state.update_data(billing_period=period, remind_days=days, mode="review", needs_period=False)
     elif action == "date":
         date_token = {"today": "сегодня", "tomorrow": "завтра", "d1": "1", "d15": "15"}[args[0]]
         picked = parse_date_input(date_token, space_today(add_space))
@@ -321,6 +372,36 @@ async def cb_card_action(
         await state.update_data(remind_days=sorted(days, reverse=True), custom_reminders=True)
     await call.answer()
     await _render_card(db, call.message, state, add_space)
+
+
+@router.message(StateFilter(None, AddSubStates.card), F.chat.type == "private", F.photo)
+async def msg_screenshot(message: Message, state: FSMContext, db: Database, bot: Bot) -> None:
+    space = await ensure_chat_space(db, message)
+    data = await state.get_data()
+    if data.get("target_chat_id", space.chat_id) != space.chat_id:
+        await message.answer("Сначала закончи добавление в группу. Скриншот можно отправить для личного платежа.")
+        return
+    photo = message.photo[-1]
+    if (photo.file_size or 0) > MAX_PHOTO_BYTES or photo.height * photo.width > 8_000_000:
+        await message.answer("Пришли небольшой скриншот как фото.")
+        return
+    if _ocr_lock.locked():
+        await message.answer("Сейчас распознаю другой скриншот. Попробуй через несколько секунд.")
+        return
+    async with _ocr_lock:
+        try:
+            image = BytesIO()
+            await bot.download(photo.file_id, destination=image, timeout=10)
+            payload = image.getvalue()
+            text = await recognize_photo(payload) if len(payload) <= MAX_PHOTO_BYTES else ""
+        except (OSError, TimeoutError, TelegramAPIError):
+            text = ""
+    fields = screenshot_fields(text, space_today(space), message.caption or "")
+    if not fields:
+        await message.answer("Не удалось прочитать данные. Пришли более чёткий скриншот или добавь платёж через /add.")
+        return
+    await _start_card(db, message, state, space, screenshot=fields)
+    await try_delete_user_message(message)
 
 
 @router.message(AddSubStates.card, ~F.text | ~F.text.startswith("/"))
@@ -381,7 +462,7 @@ def _parse_field(
         if period is None:
             return {}, PERIOD_INPUT_HINT
         days = data["remind_days"] if data.get("custom_reminders") else default_remind_days(period)
-        return {"billing_period": period, "remind_days": days}, ""
+        return {"billing_period": period, "remind_days": days, "needs_period": False}, ""
     if field == "method":
         method = parse_payment_method(raw)
         if method is None:
