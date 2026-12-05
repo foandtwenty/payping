@@ -24,7 +24,13 @@ cp -r "$STAGE_DIR/src" "$APP_DIR/src"
 cp "$STAGE_DIR/pyproject.toml" "$APP_DIR/pyproject.toml"
 cp "$STAGE_DIR/README.md" "$APP_DIR/README.md"
 
-if [[ ! -d "$APP_DIR/.venv" ]]; then
+if ! python3 -m ensurepip --version >/dev/null 2>&1; then
+  DEBIAN_FRONTEND=noninteractive apt-get update -qq
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-venv
+fi
+
+if [[ ! -x "$APP_DIR/.venv/bin/pip" ]]; then
+  rm -rf "$APP_DIR/.venv"
   python3 -m venv "$APP_DIR/.venv"
 fi
 "$APP_DIR/.venv/bin/pip" install --upgrade --no-cache-dir "$APP_DIR"
