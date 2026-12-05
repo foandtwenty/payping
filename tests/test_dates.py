@@ -82,3 +82,14 @@ def test_long_overdue_weekly_and_russian_intervals():
     assert parse_timezone_input("МСК+2") == "Etc/GMT-5"
     for zone in ("/tmp", "../Europe", "UTC+17", "x" * 1000, "\0", "<b>"):
         assert parse_timezone_input(zone) is None
+
+
+def test_custom_periods_use_fixed_intervals_or_restore_calendar_anchor():
+    fixed = advance_billing_date(date(2026, 12, 21), "every:180:days", 21)
+    assert fixed == date(2027, 6, 19)
+    first = date(2027, 8, 31)
+    next_date = advance_billing_date(first, "every:6:months", 31)
+    assert next_date == date(2028, 2, 29)
+    assert advance_billing_date(next_date, "every:6:months", 31) == date(2028, 8, 31)
+    assert roll_forward_to_date(first, "every:6:months", 31, date(2028, 3, 1)) == date(2028, 8, 31)
+    assert roll_forward_to_date(date(2027, 1, 1), "every:3:days", 1, date(2027, 1, 5)) == date(2027, 1, 7)

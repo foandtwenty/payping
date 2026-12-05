@@ -195,3 +195,98 @@ async def test_in_memory_database_transactions_and_worker_lock():
             assert first and not second
     finally:
         await db.close()
+
+
+async def test_existing_database_migrates_and_keeps_old_payment(tmp_path):
+    import sqlite3
+
+    from payping.db import SCHEMA_SQL
+
+    path = tmp_path / "old.sqlite"
+    schema = "\n".join(
+        line
+        for line in SCHEMA_SQL.splitlines()
+        if not any(
+            f"    {column} INTEGER" in line
+            for column in ("is_archived", "manual_payment", "archived_was_paused")
+        )
+    )
+    with sqlite3.connect(path) as old:
+        old.executescript(schema)
+        old.execute("""
+            INSERT INTO spaces(chat_id,chat_type,invite_token,created_at,updated_at)
+            VALUES (1,'private','test','2026-01-01','2026-01-01')
+        """)
+        old.execute("""
+            INSERT INTO subscriptions(chat_id,created_by_user_id,name,amount_minor,
+                                      next_billing_date,anchor_day,created_at,updated_at)
+            VALUES (1,1,'Дом',100,'2026-12-01',1,'2026-01-01','2026-01-01')
+        """)
+    db = Database(path)
+    await db.connect()
+    try:
+        (sub,) = await db.list_subscriptions(1)
+        assert sub.name == "Дом"
+        assert not sub.is_archived and not sub.manual_payment
+    finally:
+        await db.close()
+
+
+async def test_dialog_storage_survives_reopen_and_prunes_expiry(tmp_path, monkeypatch):
+    from aiogram.fsm.storage.base import StorageKey
+
+    from payping.fsm_storage import DRAFT_TTL, SQLiteStorage
+
+    clock = [100]
+    monkeypatch.setattr("payping.fsm_storage.time", lambda: clock[0])
+    path = tmp_path / "drafts.sqlite"
+    key = StorageKey(bot_id=10, chat_id=-5, user_id=1, thread_id=2)
+    other_thread = StorageKey(bot_id=10, chat_id=-5, user_id=1, thread_id=9)
+    first = Database(path)
+    await first.connect()
+    storage = SQLiteStorage(first)
+    await storage.set_state(key, "AddSubStates:card")
+    await storage.set_data(key, {"name": "VPN", "panel_id": 42})
+    await first.close()
+
+    second = Database(path)
+    await second.connect()
+    try:
+        restored = SQLiteStorage(second)
+        assert await restored.get_state(key) == "AddSubStates:card"
+        assert await restored.get_data(key) == {"name": "VPN", "panel_id": 42}
+        assert await restored.get_data(other_thread) == {}
+        clock[0] += DRAFT_TTL
+        assert await restored.get_state(key) is None
+        await second.prune_dialogs(clock[0])
+        async with second.conn.execute("SELECT COUNT(*) FROM dialogs") as cursor:
+            assert (await cursor.fetchone())[0] == 0
+    finally:
+        await second.close()
+
+
+async def test_subscription_limit_is_atomic_across_two_writers(db):
+    import asyncio
+
+    from payping.db import SubscriptionLimitReached
+
+    await db.ensure_space(15, "private")
+
+    async def create(name):
+        return await db.create_subscription(
+            chat_id=15,
+            created_by_user_id=15,
+            created_by_name="А",
+            name=name,
+            amount_minor=100,
+            currency="RUB",
+            billing_period="monthly",
+            next_billing_date=date(2027, 1, 1),
+            anchor_day=1,
+            remind_days=[0],
+            max_subscriptions=1,
+        )
+
+    results = await asyncio.gather(create("Первый"), create("Второй"), return_exceptions=True)
+    assert sum(isinstance(result, SubscriptionLimitReached) for result in results) == 1
+    assert len(await db.list_subscriptions(15)) == 1

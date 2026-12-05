@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import secrets
 import sqlite3
@@ -8,6 +9,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
+from weakref import WeakValueDictionary
 
 import aiosqlite
 
@@ -52,6 +54,9 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     promo_end_date TEXT,
     promo_after_amount_minor INTEGER,
     is_paused INTEGER NOT NULL DEFAULT 0,
+    is_archived INTEGER NOT NULL DEFAULT 0,
+    manual_payment INTEGER NOT NULL DEFAULT 0,
+    archived_was_paused INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -87,6 +92,22 @@ BEGIN
     DELETE FROM snoozed_reminders WHERE subscription_id = NEW.id;
 END;
 
+CREATE TABLE IF NOT EXISTS screens (
+    chat_id INTEGER NOT NULL,
+    topic_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    owner_id INTEGER,
+    PRIMARY KEY (chat_id, topic_id)
+);
+
+CREATE TABLE IF NOT EXISTS dialogs (
+    storage_key TEXT PRIMARY KEY,
+    state TEXT,
+    data TEXT,
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_dialogs_expiry ON dialogs(expires_at);
+
 CREATE TABLE IF NOT EXISTS fx_rates (
     base TEXT PRIMARY KEY,
     rates_json TEXT NOT NULL,
@@ -106,6 +127,7 @@ CREATE TABLE IF NOT EXISTS payment_history (
     paid_at_utc TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_paid_occurrence ON payment_history(subscription_id, paid_for_date);
+CREATE INDEX IF NOT EXISTS idx_paid_chat_date ON payment_history(chat_id, paid_at_utc);
 """
 
 
@@ -151,14 +173,22 @@ def _row_to_sub(row: aiosqlite.Row) -> Subscription:
         ),
         promo_after_amount_minor=row["promo_after_amount_minor"],
         is_paused=bool(row["is_paused"]),
+        is_archived=bool(row["is_archived"]),
+        manual_payment=bool(row["manual_payment"]),
+        archived_was_paused=bool(row["archived_was_paused"]),
         created_at=row["created_at"],
         updated_at=row["updated_at"],
     )
 
 
+class SubscriptionLimitReached(Exception):
+    pass
+
+
 class Database:
     def __init__(self, path: Path) -> None:
         self._path = path
+        self._screen_locks: WeakValueDictionary[tuple[int, int], asyncio.Lock] = WeakValueDictionary()
         self._memory = str(path) == ":memory:"
         self._dsn = f"file:payping-{secrets.token_hex(12)}?mode=memory&cache=shared" if self._memory else str(path)
         self._conn: aiosqlite.Connection | None = None
@@ -168,6 +198,49 @@ class Database:
         self._conn = await aiosqlite.connect(self._dsn, uri=self._memory, isolation_level=None)
         self._conn.row_factory = aiosqlite.Row
         await self._conn.executescript(SCHEMA_SQL)
+        async with self._transaction() as conn:
+            async with conn.execute("PRAGMA table_info(subscriptions)") as cursor:
+                columns = {row["name"] for row in await cursor.fetchall()}
+            for column in ("is_archived", "manual_payment", "archived_was_paused"):
+                if column not in columns:
+                    await conn.execute(
+                        f"ALTER TABLE subscriptions ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
+                    )
+            await conn.execute("""
+                CREATE TRIGGER IF NOT EXISTS clear_archived_snoozes
+                AFTER UPDATE OF is_archived ON subscriptions WHEN NEW.is_archived = 1
+                BEGIN
+                    DELETE FROM snoozed_reminders WHERE subscription_id = NEW.id;
+                END
+            """)
+
+    def screen_lock(self, chat_id: int, topic_id: int) -> asyncio.Lock:
+        key = (chat_id, topic_id)
+        lock = self._screen_locks.get(key)
+        if lock is None:
+            lock = self._screen_locks[key] = asyncio.Lock()
+        return lock
+
+    async def get_screen(self, chat_id: int, topic_id: int) -> tuple[int, int | None] | None:
+        async with self.conn.execute(
+            "SELECT message_id, owner_id FROM screens WHERE chat_id=? AND topic_id=?",
+            (chat_id, topic_id),
+        ) as cursor:
+            row = await cursor.fetchone()
+            return (row["message_id"], row["owner_id"]) if row else None
+
+    async def save_screen(
+        self, chat_id: int, topic_id: int, message_id: int, owner_id: int | None
+    ) -> None:
+        await self.conn.execute(
+            """INSERT INTO screens(chat_id, topic_id, message_id, owner_id) VALUES (?,?,?,?)
+               ON CONFLICT(chat_id,topic_id) DO UPDATE SET
+                 message_id=excluded.message_id, owner_id=excluded.owner_id""",
+            (chat_id, topic_id, message_id, owner_id),
+        )
+
+    async def prune_dialogs(self, now: int) -> None:
+        await self.conn.execute("DELETE FROM dialogs WHERE expires_at<=?", (now,))
 
     async def close(self) -> None:
         if self._conn is not None:
@@ -361,6 +434,7 @@ class Database:
         note: str = "",
         promo_end_date: date | None = None,
         promo_after_amount_minor: int | None = None,
+        max_subscriptions: int | None = None,
     ) -> Subscription:
         now = _now_iso()
         remind_json = json.dumps(sorted(set(remind_days), reverse=True))
@@ -372,7 +446,9 @@ class Database:
                 payment_method, note, promo_end_date, promo_after_amount_minor,
                 is_paused, created_at, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?) RETURNING *
+            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?
+            WHERE ? IS NULL OR (SELECT COUNT(*) FROM subscriptions WHERE chat_id=?) < ?
+            RETURNING *
             """,
             (
                 chat_id,
@@ -391,10 +467,14 @@ class Database:
                 promo_after_amount_minor,
                 now,
                 now,
+                max_subscriptions,
+                chat_id,
+                max_subscriptions,
             ),
         ) as cur:
             row = await cur.fetchone()
-            assert row is not None
+            if row is None:
+                raise SubscriptionLimitReached
             return _row_to_sub(row)
 
     async def get_subscription(self, sub_id: int) -> Subscription | None:
@@ -404,14 +484,14 @@ class Database:
             row = await cur.fetchone()
             return _row_to_sub(row) if row else None
 
-    async def list_subscriptions(self, chat_id: int) -> list[Subscription]:
+    async def list_subscriptions(self, chat_id: int, *, archived: bool = False) -> list[Subscription]:
         async with self.conn.execute(
             """
             SELECT * FROM subscriptions
-            WHERE chat_id = ?
+            WHERE chat_id = ? AND is_archived = ?
             ORDER BY is_paused ASC, next_billing_date ASC, id ASC
             """,
-            (chat_id,),
+            (chat_id, int(archived)),
         ) as cur:
             rows = await cur.fetchall()
             return [_row_to_sub(r) for r in rows]
@@ -430,6 +510,9 @@ class Database:
             "promo_end_date",
             "promo_after_amount_minor",
             "is_paused",
+            "is_archived",
+            "manual_payment",
+            "archived_was_paused",
         }
         updates: dict[str, Any] = {}
         for k, v in fields.items():
@@ -441,7 +524,7 @@ class Database:
                 updates[k] = json.dumps(sorted(set(v), reverse=True))
             elif k == "currency" and isinstance(v, str):
                 updates[k] = v.upper()
-            elif k == "is_paused" and isinstance(v, bool):
+            elif k in {"is_paused", "is_archived", "manual_payment", "archived_was_paused"} and isinstance(v, bool):
                 updates[k] = int(v)
             else:
                 updates[k] = v
@@ -461,10 +544,10 @@ class Database:
             row = await cur.fetchone()
             return _row_to_sub(row) if row else None
 
-    async def delete_subscription(self, sub_id: int, chat_id: int) -> bool:
+    async def delete_subscription(self, sub_id: int, chat_id: int, *, archived_only: bool = False) -> bool:
         cur = await self.conn.execute(
-            "DELETE FROM subscriptions WHERE id = ? AND chat_id = ?",
-            (sub_id, chat_id),
+            "DELETE FROM subscriptions WHERE id = ? AND chat_id = ? AND (NOT ? OR is_archived=1)",
+            (sub_id, chat_id, archived_only),
         )
         return cur.rowcount > 0
 
@@ -518,7 +601,7 @@ class Database:
         async with self._transaction() as conn:
             async with conn.execute(
                 """SELECT next_billing_date FROM subscriptions
-                   WHERE id=? AND chat_id=? AND is_paused=0""",
+                   WHERE id=? AND chat_id=? AND is_paused=0 AND is_archived=0""",
                 (subscription_id, chat_id),
             ) as cur:
                 row = await cur.fetchone()
@@ -580,7 +663,7 @@ class Database:
     async def pending_snooze_subscription(self, snooze: SnoozedReminder) -> Subscription | None:
         async with self.conn.execute(
             """SELECT s.* FROM subscriptions s JOIN snoozed_reminders r ON r.subscription_id=s.id
-               WHERE r.id=? AND r.fired=0 AND s.chat_id=r.chat_id AND r.chat_id=? AND s.is_paused=0""",
+               WHERE r.id=? AND r.fired=0 AND s.chat_id=r.chat_id AND r.chat_id=? AND s.is_paused=0 AND s.is_archived=0""",
             (snooze.id, snooze.chat_id),
         ) as cur:
             row = await cur.fetchone()
@@ -601,16 +684,17 @@ class Database:
 
     async def pay_subscription(self, sub: Subscription, user_id: int) -> Subscription | None:
         next_date = advance_billing_date(sub.next_billing_date, sub.billing_period, sub.anchor_day)
+        paid_at = _now_iso()
         async with self._transaction() as conn:
             async with conn.execute(
                 """UPDATE subscriptions SET next_billing_date=?, is_paused=?, updated_at=?
-                   WHERE id=? AND chat_id=? AND next_billing_date=? AND is_paused=0 AND updated_at=?
+                   WHERE id=? AND chat_id=? AND next_billing_date=? AND is_paused=0 AND is_archived=0 AND updated_at=?
                    AND NOT EXISTS (SELECT 1 FROM payment_history WHERE subscription_id=subscriptions.id
                                    AND paid_for_date=subscriptions.next_billing_date) RETURNING *""",
                 (
                     next_date.isoformat(),
                     int(not sub.is_recurring),
-                    _now_iso(),
+                    paid_at,
                     sub.id,
                     sub.chat_id,
                     sub.next_billing_date.isoformat(),
@@ -630,10 +714,49 @@ class Database:
                     sub.next_billing_date.isoformat(),
                     sub.amount_minor,
                     sub.currency,
-                    _now_iso(),
+                    paid_at,
                 ),
             )
         return _row_to_sub(row)
+
+    async def undo_payment(
+        self, sub_id: int, chat_id: int, user_id: int, paid_at: str
+    ) -> Subscription | None:
+        async with self._transaction() as conn:
+            async with conn.execute(
+                """SELECT id, paid_for_date FROM payment_history
+                   WHERE subscription_id=? AND chat_id=? AND paid_by_user_id=? AND paid_at_utc=?""",
+                (sub_id, chat_id, user_id, paid_at),
+            ) as cursor:
+                payment = await cursor.fetchone()
+            if payment is None:
+                return None
+            async with conn.execute(
+                """UPDATE subscriptions SET next_billing_date=?, is_paused=0, updated_at=?
+                   WHERE id=? AND chat_id=? AND is_archived=0 AND updated_at=? RETURNING *""",
+                (payment["paid_for_date"], _now_iso(), sub_id, chat_id, paid_at),
+            ) as cursor:
+                row = await cursor.fetchone()
+            if row is None:
+                return None
+            await conn.execute("DELETE FROM payment_history WHERE id=?", (payment["id"],))
+            return _row_to_sub(row)
+
+    async def recent_payments(self, sub_id: int, chat_id: int) -> list[tuple[date, int, str]]:
+        async with self.conn.execute(
+            """SELECT paid_for_date, amount_minor, currency FROM payment_history
+               WHERE subscription_id=? AND chat_id=? ORDER BY id DESC LIMIT 10""",
+            (sub_id, chat_id),
+        ) as cursor:
+            return [(date.fromisoformat(row[0]), row[1], row[2]) for row in await cursor.fetchall()]
+
+    async def paid_amounts(self, chat_id: int, start: datetime, end: datetime) -> dict[str, int]:
+        async with self.conn.execute(
+            """SELECT currency, SUM(amount_minor) AS total FROM payment_history
+               WHERE chat_id=? AND paid_at_utc>=? AND paid_at_utc<? GROUP BY currency""",
+            (chat_id, start.astimezone(UTC).isoformat(), end.astimezone(UTC).isoformat()),
+        ) as cursor:
+            return {row["currency"]: row["total"] for row in await cursor.fetchall()}
 
     # ── FX Rates ────────────────────────────────────────────────────────
 

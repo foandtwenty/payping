@@ -6,9 +6,10 @@ from unittest.mock import AsyncMock
 import pytest
 from aiogram import Bot
 from aiogram.methods import AnswerCallbackQuery, DeleteMessage, EditMessageText, SendMessage
-from aiogram.types import CallbackQuery, Chat, ForceReply, Message, Update, User
+from aiogram.types import CallbackQuery, Chat, Message, Update, User
 
 from payping.handlers.guards import valid_callback
+from payping.models import FxRatesSnapshot
 from payping.rates import FxRatesService
 
 
@@ -26,7 +27,7 @@ class Dialog:
         self.deleted = []
         self.ids = count(1000)
         self.fx = FxRatesService(db)
-        self.fx.get_rates = AsyncMock(side_effect=AssertionError("unexpected FX request"))
+        self.fx.get_rates = AsyncMock(return_value=FxRatesSnapshot("USD", {"USD": 1.0, "RUB": 100.0, "KZT": 500.0}, datetime.now(UTC)))
         self.bot.get_me = AsyncMock(return_value=self.me)
         self.bot.get_chat_member = AsyncMock(return_value=SimpleNamespace(status="administrator"))
         self.bot.session = AsyncMock(side_effect=self.transport)
@@ -55,10 +56,9 @@ class Dialog:
         message = self.message(chat, self.me, method.text)
         if isinstance(method, EditMessageText):
             message = message.model_copy(update={"message_id": method.message_id})
-        if isinstance(method.reply_markup, ForceReply):
+        message = message.model_copy(update={"reply_markup": method.reply_markup})
+        if "ответь на это сообщение." in method.text:
             self.prompt = message
-        else:
-            message = message.model_copy(update={"reply_markup": method.reply_markup})
         self.messages.append(message)
         return message
 
@@ -78,6 +78,16 @@ class Dialog:
         return self.messages[-1]
 
     async def tap(self, message, value):
+        if value == "add:save" and message.reply_markup:
+            value = next(
+                (
+                    button.callback_data
+                    for row in message.reply_markup.inline_keyboard
+                    for button in row
+                    if (button.callback_data or "").startswith("add:save:")
+                ),
+                value,
+            )
         call = CallbackQuery(
             id=str(next(self.ids)),
             from_user=self.user,
@@ -109,12 +119,19 @@ async def test_quick_add_stale_save_paid_pause_delete(dialog):
     assert (await d.db.get_subscription(sub.id)).next_billing_date != sub.next_billing_date
     async with d.db.conn.execute("SELECT COUNT(*) FROM payment_history") as cur:
         assert (await cur.fetchone())[0] == 1
-    manage = await d.tap(paid, f"sub:manage:{sub.id}")
+    card = await d.tap(paid, f"sub:view:{sub.id}")
+    manage = await d.tap(card, f"sub:manage:{sub.id}")
     pause = f"sub:pause:{sub.id}:0"
     paused = await d.tap(manage, pause)
     await d.tap(manage, pause)
     assert (await d.db.get_subscription(sub.id)).is_paused
-    confirm = await d.tap(paused, f"sub:del:{sub.id}")
+    manage = await d.tap(paused, f"sub:manage:{sub.id}")
+    archived = await d.tap(manage, f"sub:archive:{sub.id}:1")
+    assert await d.db.list_subscriptions(d.dm.id) == []
+    history = await d.tap(archived, f"sub:history:{sub.id}")
+    assert "История" in history.text and "20" in history.text
+    archived = await d.tap(history, f"sub:view:{sub.id}")
+    confirm = await d.tap(archived, f"sub:del:{sub.id}")
     await d.tap(confirm, f"sub:del_ok:{sub.id}")
     assert await d.db.list_subscriptions(d.dm.id) == []
 
@@ -131,7 +148,8 @@ async def test_deep_link_wizard_group_destination_and_private_return(dialog):
     await d.say("100")
     filled = await d.say("завтра")
     period = await d.tap(filled, "add:show:period")
-    filled = await d.tap(period, "add:per:every_28d")
+    await d.tap(period, "add:show:period_custom")
+    filled = await d.say("28 дней")
     options = await d.tap(filled, "add:show:options")
     await d.tap(options, "add:show:note")
     confirm = await d.say("<дом>")
@@ -262,8 +280,8 @@ async def test_group_scope_and_admin_controls(dialog):
     listing = await d.say("/list")
     await d.tap(listing.model_copy(update={"chat": d.group}), f"sub:view:{sub.id}")
     assert d.answers[-1].show_alert
-    for key in ("del", "pause", "paid", "edit", "manage"):
-        screen = card if key in {"del", "paid", "manage"} else manage
+    for key in ("archive", "manual", "pause", "paid", "edit", "manage"):
+        screen = card if key in {"paid", "manage"} else manage
         other_chat_card = screen.model_copy(update={"chat": d.group})
         button = next(
             b.callback_data
@@ -330,6 +348,7 @@ async def test_resume_one_time_requires_unpaid_date_and_supports_rename(dialog):
     assert "Дом &amp; сад" in card.text
     paid = await d.tap(card, f"sub:paid:{sub.id}:{sub.next_billing_date}")
     assert (await d.db.get_subscription(sub.id)).is_paused
+    paid = await d.tap(paid, f"sub:view:{sub.id}")
     await d.tap(paid, f"sub:pause:{sub.id}:1")
     await d.say("сегодня")
     assert (await d.db.get_subscription(sub.id)).is_paused
@@ -356,14 +375,14 @@ async def test_card_edit_keeps_values_and_discards_unfinished_promo(dialog):
 
 
 async def test_abandoned_edit_expires(dialog, monkeypatch):
-    from time import monotonic
+    from time import time
 
     d = dialog
     card = await d.tap(await d.say("/add Дом 100₽ 16"), "add:save")
     (sub,) = await d.db.list_subscriptions(d.dm.id)
     manage = await d.tap(card, f"sub:manage:{sub.id}")
     await d.tap(manage, f"sub:edit:{sub.id}:note")
-    monkeypatch.setattr("payping.handlers.guards.monotonic", lambda: monotonic() + 86401)
+    monkeypatch.setattr("payping.handlers.guards.time", lambda: time() + 86401)
     notice = await d.say("текст на следующий день")
     assert "Прошли сутки" in notice.text
     assert (await d.db.get_subscription(sub.id)).note == ""
@@ -389,14 +408,18 @@ async def test_group_reply_in_different_topic_and_private_stale_reply(dialog):
     assert (await d.db.get_subscription(sub.id)).note == ""
     await d.say("семья", chat=d.group, reply=d.prompt)
     assert (await d.db.get_subscription(sub.id)).note == "семья"
-    first = await d.say("/add")
-    await d.say("/add")
-    error = await d.say("устаревший ответ", reply=first)
-    assert "старый вопрос" in error.text
+    first = d.message(d.dm, d.me, "Старый вопрос")
+    current = await d.say("/add")
+    unchanged = await d.say("устаревший ответ", reply=first)
+    assert unchanged == current
 
 
 def _buttons(message):
-    return [button.callback_data for row in message.reply_markup.inline_keyboard for button in row]
+    return [
+        "add:save" if (button.callback_data or "").startswith("add:save:") else button.callback_data
+        for row in message.reply_markup.inline_keyboard
+        for button in row
+    ]
 
 
 async def test_one_line_from_menu_updates_original_card_and_saves_in_one_tap(dialog):
@@ -412,7 +435,7 @@ async def test_one_line_from_menu_updates_original_card_and_saves_in_one_tap(dia
     assert _buttons(draft)[:1] == ["add:save"]
     saved = await d.tap(draft, "add:save")
     assert saved.message_id == home.message_id
-    assert len(_buttons(saved)) == 5
+    assert len(_buttons(saved)) == 3
     assert len(d.deleted) == 1
     (sub,) = await d.db.list_subscriptions(d.dm.id)
     assert (sub.amount_minor, sub.currency, sub.anchor_day, sub.billing_period) == (
@@ -554,3 +577,161 @@ async def test_custom_reminder_time_and_plain_text_hint(dialog):
     assert updated.message_id == settings.message_id
     space = await d.db.get_space(d.dm.id)
     assert (space.reminder_hour, space.reminder_minute) == (9, 30)
+
+
+async def test_custom_period_add_edit_and_mark_paid(dialog):
+    from datetime import date, timedelta
+
+    d = dialog
+    draft = await d.say("/add StealthSurf VPN 990₽ 21.12 180д")
+    assert "каждые 180 дней" in draft.text
+    periods = await d.tap(draft, "add:show:period")
+    draft = await d.tap(periods, "add:per:every:6:months")
+    assert draft.message_id == periods.message_id
+    assert "каждые 6 месяцев" in draft.text
+    card = await d.tap(draft, "add:save")
+    (sub,) = await d.db.list_subscriptions(d.dm.id)
+    assert sub.billing_period == "every:6:months"
+
+    manage = await d.tap(card, f"sub:manage:{sub.id}")
+    edit = await d.tap(manage, f"sub:edit:{sub.id}:period")
+    await d.tap(edit, f"sub:eper:{sub.id}:custom")
+    hint = await d.say("0 дней")
+    assert "180 дней" in hint.text
+    assert (await d.db.get_subscription(sub.id)).billing_period == "every:6:months"
+    card = await d.say("180 дней")
+    assert card.message_id == edit.message_id
+    assert "каждые 180 дней" in card.text
+    await d.tap(card, f"sub:paid:{sub.id}:{sub.next_billing_date.isoformat()}")
+    updated = await d.db.get_subscription(sub.id)
+    assert updated.next_billing_date == date(sub.next_billing_date.year, 12, 21) + timedelta(
+        days=180
+    )
+
+
+async def test_manual_overdue_and_undo_updates_report_and_same_card(dialog):
+    d = dialog
+    card = await d.tap(await d.say("/add Интернет 100₽ завтра"), "add:save")
+    (sub,) = await d.db.list_subscriptions(d.dm.id)
+    manage = await d.tap(card, f"sub:manage:{sub.id}")
+    await d.tap(manage, f"sub:manual:{sub.id}:1")
+    await d.db.update_subscription(
+        sub.id, next_billing_date=sub.next_billing_date.replace(year=2025)
+    )
+    home = await d.say("/start")
+    assert "Нужно проверить" in home.text
+    listing = await d.tap(home, "nav:list:0")
+    card = await d.tap(listing, f"sub:view:{sub.id}")
+    overdue = await d.db.get_subscription(sub.id)
+    receipt = await d.tap(card, f"sub:paid:{sub.id}:{overdue.next_billing_date}")
+    assert "Оплата отмечена за" in receipt.text
+    report = await d.say("/total")
+    assert "Отмечено оплаченным в этом месяце" in report.text
+    undo = next(value for value in _buttons(receipt) if value.startswith("sub:undo:"))
+    restored = await d.tap(receipt, undo)
+    assert restored.message_id == receipt.message_id
+    assert "Отметка об оплате отменена" in restored.text
+    fresh = await d.db.get_subscription(sub.id)
+    assert fresh.next_billing_date == overdue.next_billing_date
+    await d.tap(receipt, undo)
+    assert d.answers[-1].show_alert
+
+
+async def test_archive_roundtrip_and_group_settings_are_admin_only(dialog):
+    d = dialog
+    card = await d.tap(await d.say("/add Дом 100₽ завтра", chat=d.group), "add:save")
+    (sub,) = await d.db.list_subscriptions(d.group.id)
+    manage = await d.tap(card, f"sub:manage:{sub.id}")
+    archived = await d.tap(manage, f"sub:archive:{sub.id}:1")
+    assert await d.db.list_subscriptions(d.group.id) == []
+    listing = await d.tap(archived, "nav:archive:0")
+    card = await d.tap(listing, f"sub:view:{sub.id}")
+    await d.tap(card, f"sub:archive:{sub.id}:0")
+    restored = await d.db.get_subscription(sub.id)
+    assert not restored.is_archived and not restored.is_paused
+    settings = await d.say("/settings", chat=d.group)
+    d.bot.get_chat_member.return_value = SimpleNamespace(status="member")
+    await d.tap(settings, "set:topic:on")
+    assert (await d.db.get_space(d.group.id)).thread_id is None
+    assert d.answers[-1].show_alert
+
+
+async def test_one_screen_for_commands_typed_add_and_help_navigation(dialog):
+    d = dialog
+    home = await d.say("/start")
+    draft = await d.say("Spotify 20$ 16")
+    saved = await d.tap(draft, "add:save")
+    listing = await d.say("/list")
+    totals = await d.say("/total")
+    settings = await d.say("/settings")
+    help_page = await d.tap(settings, "nav:help:settings")
+    assert set(_buttons(help_page)) == {"nav:settings", "nav:home"}
+    back = await d.tap(help_page, "nav:settings")
+    help_command = await d.say("/help")
+    assert _buttons(help_command) == ["nav:home"]
+    final = await d.tap(help_command, "nav:home")
+    assert all(
+        panel.message_id == home.message_id
+        for panel in (draft, saved, listing, totals, settings, help_page, back, help_command, final)
+    )
+    assert sum(isinstance(c.args[1], SendMessage) for c in d.bot.session.await_args_list) == 1
+    assert "В среднем за месяц" in final.text
+
+
+async def test_home_shows_one_ruble_total_and_list_has_no_duplicate_rows(dialog):
+    d = dialog
+    for value in ("ChatGPT 20$ 16", "Google One 990₸ 18", "VPN 990₽ 21"):
+        await d.tap(await d.say(f"/add {value}"), "add:save")
+    home = await d.say("/start")
+    total = next(line for line in home.text.splitlines() if "В среднем за месяц" in line)
+    assert total == "В среднем за месяц · <b>≈ 3\u00a0188\u00a0₽</b>"
+    listing = await d.say("/list")
+    assert "ChatGPT" not in listing.text and "Google One" not in listing.text
+    rows = [
+        row
+        for row in listing.reply_markup.inline_keyboard
+        if (row[0].callback_data or "").startswith("sub:view:")
+    ]
+    assert len(rows) == 3 and all(len(row) == 1 for row in rows)
+    assert rows[0][0].text.startswith("ChatGPT · 20\u00a0$")
+    assert rows[1][0].text.startswith("Google One · 990\u00a0₸")
+
+
+async def test_group_displaced_draft_cannot_save_another_users_card(dialog):
+    d = dialog
+    first = await d.say("/add Первый 10₽ 16", chat=d.group)
+    user = d.user
+    d.user = User(id=17, is_bot=False, first_name="Борис")
+    second = await d.say("/add Второй 20₽ 17", chat=d.group)
+    assert first.message_id == second.message_id
+    d.user = user
+    await d.tap(first, "add:save")
+    assert await d.db.list_subscriptions(d.group.id) == []
+    d.user = User(id=17, is_bot=False, first_name="Борис")
+    await d.tap(second, "add:save")
+    (sub,) = await d.db.list_subscriptions(d.group.id)
+    assert sub.name == "Второй"
+    assert sum(isinstance(c.args[1], SendMessage) for c in d.bot.session.await_args_list) == 1
+
+
+async def test_group_settings_reply_edits_the_topic_screen(dialog):
+    d = dialog
+    settings = await d.say("/settings", chat=d.group)
+    timezone = await d.tap(settings, "set:tz")
+    prompt = await d.tap(timezone, "set:tz_custom")
+    assert "ответь на это сообщение" in prompt.text
+    result = await d.say("UTC+5", chat=d.group, reply=prompt)
+    assert result.message_id == settings.message_id
+    assert (await d.db.get_space(d.group.id)).timezone == "Etc/GMT-5"
+    assert sum(isinstance(c.args[1], SendMessage) for c in d.bot.session.await_args_list) == 1
+
+
+async def test_missing_rate_does_not_show_partial_ruble_total(dialog):
+    d = dialog
+    await d.tap(await d.say("/add Google One 990₸ 18"), "add:save")
+    d.fx.get_rates.return_value = FxRatesSnapshot(
+        "USD", {"USD": 1.0, "RUB": 100.0}, datetime.now(UTC)
+    )
+    home = await d.say("/start")
+    assert "В среднем за месяц · курс недоступен" in home.text
+    assert "990\u00a0₸" in home.text

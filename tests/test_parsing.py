@@ -114,3 +114,27 @@ def test_bounded_numeric_inputs():
         assert parse_amount_and_currency(value) is None
     for value in ("²", "9" * 5000, "-1", "0 1 2 3 4 5 6"):
         assert parse_remind_days(value) is None
+
+
+def test_custom_periods_in_quick_add_and_manual_input():
+    from payping.parsing import parse_period_input
+
+    today = date(2026, 12, 5)
+    for value, expected in {
+        "180д": "every:180:days",
+        "каждые 3 дня": "every:3:days",
+        "2 недели": "every:2:weeks",
+        "6 месяцев": "every:6:months",
+        "2 года": "every:2:years",
+        "28 дней": BillingPeriod.EVERY_28D,
+        "полгода": "every:6:months",
+    }.items():
+        assert parse_period_input(value) == expected
+        draft = parse_quick_add(f"Платёж 990₽ 21 декабря {value} Visa", today, "RUB")
+        assert draft is not None
+        assert draft.billing_period == expected
+        assert draft.payment_method == "Visa"
+        assert draft.next_billing_date == date(2026, 12, 21)
+    for value in ("0 дней", "3651д", "10000д", "11 лет"):
+        assert parse_period_input(value) is None
+        assert parse_quick_add(f"Платёж 990₽ 21.12 {value}", today, "RUB") is None

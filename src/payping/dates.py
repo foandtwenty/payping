@@ -5,7 +5,7 @@ import re
 from datetime import date, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from payping.models import BillingPeriod
+from payping.models import period_spec
 
 MONTHS_SHORT_RU = (
     "",
@@ -52,19 +52,17 @@ def add_months(base: date, months: int, anchor_day: int) -> date:
 
 
 def advance_billing_date(current: date, period: str, anchor_day: int) -> date:
-    if period == BillingPeriod.MONTHLY:
-        return add_months(current, 1, anchor_day)
-    if period == BillingPeriod.QUARTERLY:
-        return add_months(current, 3, anchor_day)
-    if period == BillingPeriod.YEARLY:
-        return clamp_day(current.year + 1, current.month, anchor_day)
-    if period == BillingPeriod.EVERY_30D:
-        return current + timedelta(days=30)
-    if period == BillingPeriod.EVERY_28D:
-        return current + timedelta(days=28)
-    if period == BillingPeriod.WEEKLY:
-        return current + timedelta(days=7)
-    return current
+    spec = period_spec(period)
+    if spec is None:
+        return current
+    count, unit = spec
+    if unit == "days":
+        return current + timedelta(days=count)
+    if unit == "weeks":
+        return current + timedelta(days=count * 7)
+    if unit == "months":
+        return add_months(current, count, anchor_day)
+    return clamp_day(current.year + count, current.month, anchor_day)
 
 
 def roll_forward_to_date(
@@ -75,19 +73,15 @@ def roll_forward_to_date(
 ) -> date:
     if current >= reference_date:
         return current
-    interval = {
-        BillingPeriod.WEEKLY: 7,
-        BillingPeriod.EVERY_28D: 28,
-        BillingPeriod.EVERY_30D: 30,
-    }.get(period)
-    if interval:
+    spec = period_spec(period)
+    if spec is None:
+        return current
+    count, unit = spec
+    if unit in {"days", "weeks"}:
+        interval = count if unit == "days" else count * 7
         days = (reference_date - current).days
         return current + timedelta(days=((days + interval - 1) // interval) * interval)
-    months = {BillingPeriod.MONTHLY: 1, BillingPeriod.QUARTERLY: 3, BillingPeriod.YEARLY: 12}.get(
-        period
-    )
-    if not months:
-        return current
+    months = count if unit == "months" else count * 12
     elapsed = (reference_date.year - current.year) * 12 + reference_date.month - current.month
     candidate = add_months(current, elapsed // months * months, anchor_day)
     return candidate if candidate >= reference_date else add_months(candidate, months, anchor_day)

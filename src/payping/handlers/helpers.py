@@ -1,16 +1,18 @@
 from __future__ import annotations
 
 from datetime import UTC, date, datetime
-from time import monotonic
+from time import time
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, ForceReply, InlineKeyboardMarkup, Message, User
+from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message, User
 
 from payping.dates import space_zone
 from payping.db import Database
-from payping.models import Space
+from payping.formatting import format_home_text
+from payping.models import Space, Subscription
+from payping.rates import FxRatesService, compute_totals
 
 _BOT_USERNAME_CACHE: dict[int, str] = {}
 
@@ -26,6 +28,25 @@ async def get_bot_username(bot: Bot) -> str:
 
 def space_today(space: Space) -> date:
     return datetime.now(UTC).astimezone(space_zone(space.timezone)).date()
+
+
+async def home_text(
+    space: Space, subs: list[Subscription], bot_name: str, fx_service: FxRatesService
+) -> str:
+    today = space_today(space)
+    needs_rates = any(
+        sub.is_recurring and not sub.is_paused and sub.currency != "RUB" for sub in subs
+    )
+    rates = await fx_service.get_rates() if needs_rates else None
+    report = compute_totals(subs, "RUB", today, rates)
+    return format_home_text(
+        space,
+        subs,
+        today,
+        bot_name,
+        monthly_rub=report.total_base_monthly,
+        approximate=needs_rates,
+    )
 
 
 def display_user_name(user: User | None) -> str:
@@ -58,45 +79,84 @@ async def try_delete_user_message(message: Message) -> None:
         return
 
 
+def topic_id(message: Message) -> int:
+    return (message.message_thread_id or 0) if message.is_topic_message else 0
+
+
+async def render_screen(
+    db: Database,
+    bot: Bot,
+    chat_id: int,
+    topic: int,
+    text: str,
+    reply_markup: InlineKeyboardMarkup | None = None,
+    *,
+    fallback_id: int | None = None,
+    owner_id: int | None = None,
+) -> int:
+    async with db.screen_lock(chat_id, topic):
+        screen = await db.get_screen(chat_id, topic)
+        panel_id = screen[0] if screen else fallback_id
+        if panel_id is not None:
+            try:
+                await bot.edit_message_text(
+                    chat_id=chat_id, message_id=panel_id, text=text, reply_markup=reply_markup
+                )
+            except TelegramBadRequest as exc:
+                reason = str(exc).lower()
+                if "message is not modified" not in reason:
+                    if (
+                        "message to edit not found" not in reason
+                        and "message can't be edited" not in reason
+                    ):
+                        raise
+                    panel_id = None
+        if panel_id is None:
+            panel = await bot.send_message(
+                chat_id=chat_id,
+                text=text,
+                reply_markup=reply_markup,
+                message_thread_id=topic or None,
+            )
+            panel_id = panel.message_id
+        await db.save_screen(chat_id, topic, panel_id, owner_id)
+        return panel_id
+
+
 async def render_panel(
+    db: Database,
     message: Message,
     panel_id: int | None,
     text: str,
     reply_markup: InlineKeyboardMarkup | None = None,
+    *,
+    owner_id: int | None = None,
 ) -> int:
-    if panel_id is not None:
-        assert message.bot is not None
-        try:
-            await message.bot.edit_message_text(
-                chat_id=message.chat.id,
-                message_id=panel_id,
-                text=text,
-                reply_markup=reply_markup,
-            )
-            return panel_id
-        except TelegramBadRequest as exc:
-            reason = str(exc).lower()
-            if "message is not modified" in reason:
-                return panel_id
-            if (
-                "message to edit not found" not in reason
-                and "message can't be edited" not in reason
-            ):
-                raise
-    panel = await message.answer(text, reply_markup=reply_markup)
-    return panel.message_id
+    assert message.bot is not None
+    return await render_screen(
+        db,
+        message.bot,
+        message.chat.id,
+        topic_id(message),
+        text,
+        reply_markup,
+        fallback_id=panel_id,
+        owner_id=owner_id,
+    )
 
 
 async def safe_edit_or_send(
+    db: Database,
     call: CallbackQuery,
     text: str,
     reply_markup: InlineKeyboardMarkup | None = None,
 ) -> None:
     if isinstance(call.message, Message):
-        await render_panel(call.message, call.message.message_id, text, reply_markup)
+        await render_panel(db, call.message, None, text, reply_markup)
 
 
 async def input_prompt(
+    db: Database,
     target: Message | CallbackQuery,
     state: FSMContext,
     text: str,
@@ -107,21 +167,11 @@ async def input_prompt(
     if not isinstance(message, Message):
         return
     data = await state.get_data()
-    await state.update_data(last_input=monotonic())
-    if message.chat.type == "private":
-        panel_id = (
-            message.message_id
-            if isinstance(target, CallbackQuery)
-            else data.get("panel_id")
-        )
-        new_id = await render_panel(message, panel_id, text, cancel_markup)
-        await state.update_data(reply_id=new_id, panel_id=new_id)
-        return
-    user = target.from_user
-    if user is None:
-        return
-    prompt = await message.answer(
-        f"{user.mention_html()}, {text}",
-        reply_markup=ForceReply(selective=True, input_field_placeholder="Ответь на это сообщение"),
+    owner_id = None
+    if message.chat.type != "private" and target.from_user:
+        owner_id = target.from_user.id
+        text = f"{target.from_user.mention_html()}, ответь на это сообщение.\n\n{text}"
+    new_id = await render_panel(
+        db, message, data.get("panel_id"), text, cancel_markup, owner_id=owner_id
     )
-    await state.update_data(reply_id=prompt.message_id)
+    await state.update_data(last_input=time(), reply_id=new_id, panel_id=new_id)

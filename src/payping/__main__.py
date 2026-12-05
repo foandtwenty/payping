@@ -6,7 +6,7 @@ import logging
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.fsm.storage.memory import MemoryStorage, SimpleEventIsolation
+from aiogram.fsm.storage.memory import SimpleEventIsolation
 from aiogram.fsm.strategy import FSMStrategy
 from aiogram.types import (
     BotCommand,
@@ -16,6 +16,7 @@ from aiogram.types import (
 
 from payping.config import load_settings
 from payping.db import Database
+from payping.fsm_storage import SQLiteStorage
 from payping.handlers import register_routers
 from payping.rates import FxRatesService
 from payping.scheduler import ReminderScheduler
@@ -67,7 +68,7 @@ async def main() -> None:
     )
 
     dp = Dispatcher(
-        storage=MemoryStorage(),
+        storage=SQLiteStorage(db),
         events_isolation=SimpleEventIsolation(),
         fsm_strategy=FSMStrategy.USER_IN_TOPIC,
     )

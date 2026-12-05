@@ -241,7 +241,8 @@ async def test_snooze_across_local_midnight_keeps_original_occurrence(db, period
     assert not (await db.get_subscription(sub.id)).is_paused
     await scheduler.run_once(datetime(2027, 2, 2, 3, tzinfo=UTC))
     rolled = await db.get_subscription(sub.id)
-    assert rolled.is_paused if period == "once" else rolled.next_billing_date == date(2027, 2, 28)
+    assert not rolled.is_paused
+    assert rolled.next_billing_date == (date(2027, 1, 31) if period == "once" else date(2027, 2, 28))
 
 
 async def test_rate_limit_does_not_block_other_spaces_and_promo_has_no_payment_button(
@@ -335,3 +336,66 @@ async def test_payment_while_loading_due_snoozes_does_not_notify_next_cycle(db, 
     bot = FakeBot()
     assert await ReminderScheduler(bot, db).run_once(now) == 0
     assert not bot.sent
+
+
+async def test_custom_period_rolls_over_and_sends_reminder_once(db):
+    await db.ensure_space(42, "private")
+    sub = await db.create_subscription(
+        chat_id=42,
+        created_by_user_id=42,
+        created_by_name="А",
+        name="Парковка",
+        amount_minor=30000,
+        currency="RUB",
+        billing_period="every:3:days",
+        next_billing_date=date(2027, 1, 1),
+        anchor_day=1,
+        remind_days=[2, 0],
+    )
+    await db.conn.execute("UPDATE subscriptions SET created_at='2026-12-01T10:00:00+00:00'")
+    bot = FakeBot()
+    scheduler = ReminderScheduler(bot, db)
+    jan_5 = datetime(2027, 1, 5, 10, tzinfo=UTC)
+    assert await scheduler.run_once(jan_5) == 1
+    assert (await db.get_subscription(sub.id)).next_billing_date == date(2027, 1, 7)
+    assert "7 янв" in bot.sent[0]["text"]
+    assert await scheduler.run_once(jan_5) == 0
+
+
+async def test_group_topic_failure_does_not_send_details_or_fall_back(db):
+    from aiogram.exceptions import TelegramBadRequest
+
+    class MissingTopicBot(FakeBot):
+        async def send_message(self, **kwargs):
+            await super().send_message(**kwargs)
+            raise TelegramBadRequest(
+                method=SendMessage(chat_id=-5, text="x"), message="message thread not found"
+            )
+
+    await db.ensure_space(-5, "supergroup", thread_id=12)
+    sub = await db.create_subscription(
+        chat_id=-5,
+        created_by_user_id=42,
+        created_by_name="А",
+        name="Интернет",
+        amount_minor=100,
+        currency="RUB",
+        billing_period="monthly",
+        next_billing_date=date(2027, 1, 31),
+        anchor_day=31,
+        remind_days=[0],
+        note="Не для рассылки",
+        payment_method="Семейная карта",
+    )
+    await db.conn.execute("UPDATE subscriptions SET created_at='2026-12-01T10:00:00+00:00'")
+    bot = MissingTopicBot()
+    scheduler = ReminderScheduler(bot, db)
+    jan_31 = datetime(2027, 1, 31, 10, tzinfo=UTC)
+    assert await scheduler.run_once(jan_31) == 0
+    assert await scheduler.run_once(jan_31) == 0
+    assert [item["message_thread_id"] for item in bot.sent] == [12]
+    assert (
+        "Не для рассылки" not in bot.sent[0]["text"] and "Семейная карта" not in bot.sent[0]["text"]
+    )
+    assert (await db.get_space(-5)).thread_id == 12
+    assert not await db.was_reminder_sent(sub.id, sub.next_billing_date, 0)

@@ -2,13 +2,14 @@
 
 from collections.abc import Awaitable, Callable
 from datetime import date
-from time import monotonic
+from time import time
 from typing import Any
 
 from aiogram.types import CallbackQuery, Message
 
-from payping.models import CURRENCIES, TIMEZONE_PRESETS, BillingPeriod
-from payping.permissions import can_edit_space
+from payping.handlers.helpers import render_panel, topic_id
+from payping.models import CURRENCIES, TIMEZONE_PRESETS, is_valid_period
+from payping.permissions import can_edit_space, can_manage_settings
 
 STALE = "Эта кнопка устарела. Открой /list, /settings или начни добавление через /add."
 Handler = Callable[[Any, dict[str, Any]], Awaitable[Any]]
@@ -16,7 +17,7 @@ Handler = Callable[[Any, dict[str, Any]], Awaitable[Any]]
 
 def expired(draft: dict[str, Any]) -> bool:
     last_input = draft.get("last_input")
-    return last_input is not None and monotonic() - last_input >= 24 * 60 * 60
+    return last_input is not None and time() - last_input >= 24 * 60 * 60
 
 
 def _occurrence(value: str) -> bool:
@@ -35,14 +36,16 @@ def valid_callback(value: str) -> bool:
             return False
         action = parts[1]
         args = parts[3:]
+        if action == "undo":
+            return len(args) == 1 and len(args[0]) == 20 and args[0].isdecimal()
         if action in {"paid", "paid_rem"}:
             return len(args) == 1 and _occurrence(args[0])
         if action == "snz":
             return len(args) == 2 and args[0] in {"3h", "1d"} and _occurrence(args[1])
-        if action == "pause":
+        if action in {"pause", "archive", "manual"}:
             return args in (["0"], ["1"])
         if action == "eper":
-            return len(args) == 1 and args[0] in BillingPeriod
+            return args == ["custom"] or is_valid_period(":".join(args))
         if action == "erem":
             return len(args) == 1 and args[0].isdecimal() and int(args[0]) <= 365
         if action == "ecur":
@@ -63,13 +66,21 @@ def valid_callback(value: str) -> bool:
                 "remind",
                 "promo",
             }
-        return not args and action in {"view", "manage", "del", "del_ok", "eremc"}
+        if action == "view":
+            return not args or (len(args) == 1 and args[0].isdecimal())
+        return not args and action in {"manage", "history", "del", "del_ok", "eremc"}
     if value.startswith("set:curp:"):
         return parts[-1] in CURRENCIES and len(parts) == 3
     if value.startswith("set:tzp:"):
         return parts[-1] in {zone for _, zone in TIMEZONE_PRESETS} and len(parts) == 3
+    if value.startswith("add:save:"):
+        return (
+            len(parts) == 3
+            and len(parts[2]) == 12
+            and all(char in "0123456789abcdef" for char in parts[2])
+        )
     if value.startswith("add:per:"):
-        return parts[-1] in BillingPeriod and len(parts) == 3
+        return is_valid_period(":".join(parts[2:]))
     if value.startswith("set:hour:"):
         return len(parts) == 3 and parts[-1].isdecimal() and int(parts[-1]) < 24
     if value.startswith("add:show:"):
@@ -80,13 +91,14 @@ def valid_callback(value: str) -> bool:
             "amount",
             "date",
             "period",
+            "period_custom",
             "method",
             "note",
             "promo",
             "reminders",
             "remind_text",
         }
-    if value.startswith(("nav:list:", "nav:total:")):
+    if value.startswith(("nav:list:", "nav:total:", "nav:archive:")):
         return len(parts) == 3 and parts[-1].isdecimal()
     if value.startswith("add:rem:t:"):
         return len(parts) == 4 and parts[-1].isdecimal() and int(parts[-1]) <= 365
@@ -94,6 +106,7 @@ def valid_callback(value: str) -> bool:
         "noop",
         "nav:home",
         "nav:help",
+        "nav:help:settings",
         "nav:settings",
         "nav:total",
         "set:tz",
@@ -107,7 +120,6 @@ def valid_callback(value: str) -> bool:
         "set:topic:off",
         "add:start",
         "add:cancel",
-        "add:save",
         "add:date:today",
         "add:date:tomorrow",
         "add:date:d1",
@@ -131,10 +143,18 @@ async def guard_callback(handler: Handler, call: CallbackQuery, data: dict[str, 
         return
     state = data["state"]
     if (value.startswith("add:") and value != "add:start") or value.startswith("sub:ecur:"):
+        if message.chat.type != "private":
+            screen = await data["db"].get_screen(message.chat.id, topic_id(message))
+            if screen != (message.message_id, call.from_user.id):
+                await call.answer(STALE, show_alert=True)
+                return
         draft = await state.get_data()
         if draft.get("panel_id") != message.message_id or (
             value.startswith("add:")
-            and (data.get("raw_state") != "AddSubStates:card" or value not in draft.get("panel_buttons", ()))
+            and (
+                data.get("raw_state") != "AddSubStates:card"
+                or value not in draft.get("panel_buttons", ())
+            )
         ):
             await call.answer(STALE, show_alert=True)
             return
@@ -174,19 +194,28 @@ async def guard_message(handler: Handler, message: Message, data: dict[str, Any]
         draft = await state.get_data()
         reply = message.reply_to_message
         if reply and reply.message_id not in {draft.get("reply_id"), draft.get("panel_id")}:
-            if message.chat.type == "private":
-                await message.answer(
-                    "Это ответ на старый вопрос. Ответь на последний вопрос или отправь /cancel."
-                )
             return
-        if message.chat.type != "private" and not reply:
-            return
+        if message.chat.type != "private":
+            screen = await data["db"].get_screen(message.chat.id, topic_id(message))
+            if (
+                not reply
+                or not message.from_user
+                or screen != (reply.message_id, message.from_user.id)
+            ):
+                return
         if expired(draft):
             await state.clear()
-            await message.answer(
-                "Прошли сутки без ответа. Начни заново через /add, /list или /settings."
+            await render_panel(
+                data["db"],
+                message,
+                None,
+                "Прошли сутки без ответа. Начни заново через /add, /list или /settings.",
             )
             return
+        raw_state = data.get("raw_state") or ""
+        check_access = (
+            can_manage_settings if raw_state.startswith("SettingsStates:") else can_edit_space
+        )
         chat_id = draft.get("target_chat_id", message.chat.id)
         space = await data["db"].get_space(chat_id)
         if (
@@ -196,18 +225,27 @@ async def guard_message(handler: Handler, message: Message, data: dict[str, Any]
             or message.sender_chat
             or (message.chat.type != "private" and chat_id != message.chat.id)
             or draft.get("edit_chat_id", message.chat.id) != message.chat.id
-            or not await can_edit_space(data["bot"], space, message.from_user.id)
+            or not await check_access(data["bot"], space, message.from_user.id)
         ):
             await state.clear()
-            await message.answer("Доступ к платежу изменился. Открой список через /list.")
+            await render_panel(
+                data["db"], message, None, "Доступ к платежу изменился. Открой список через /list."
+            )
             return
         if data.get("raw_state") == "AddSubStates:card":
             data["add_space"] = space
         if "edit_version" in draft:
             sub = await data["db"].get_subscription(draft["edit_sub_id"])
-            if not sub or sub.chat_id != chat_id or sub.updated_at != draft["edit_version"]:
+            if (
+                not sub
+                or sub.is_archived
+                or sub.chat_id != chat_id
+                or sub.updated_at != draft["edit_version"]
+            ):
                 await state.clear()
-                await message.answer("Платёж уже изменился. Открой его через /list.")
+                await render_panel(
+                    data["db"], message, None, "Платёж уже изменился. Открой его через /list."
+                )
                 return
             data["edit_sub"] = sub
     return await handler(message, data)

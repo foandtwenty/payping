@@ -20,7 +20,7 @@ PERIOD_LABELS: dict[str, str] = {
     BillingPeriod.MONTHLY: "Каждый месяц",
     BillingPeriod.EVERY_30D: "Раз в 30 дней",
     BillingPeriod.EVERY_28D: "Раз в 28 дней",
-    BillingPeriod.WEEKLY: "Каждую неделю",
+    BillingPeriod.WEEKLY: "Раз в неделю",
     BillingPeriod.QUARTERLY: "Раз в 3 месяца",
     BillingPeriod.YEARLY: "Раз в год",
     BillingPeriod.ONCE: "Разовый платёж",
@@ -35,6 +35,134 @@ PERIOD_SHORT_LABELS: dict[str, str] = {
     BillingPeriod.YEARLY: "год",
     BillingPeriod.ONCE: "разово",
 }
+
+PERIOD_PICKER_PRESETS: tuple[tuple[str, str], ...] = (
+    (BillingPeriod.MONTHLY, "Каждый месяц"),
+    (BillingPeriod.YEARLY, "Раз в год"),
+    (BillingPeriod.QUARTERLY, "Раз в 3 мес."),
+    ("every:6:months", "Раз в 6 мес."),
+    (BillingPeriod.WEEKLY, "Раз в неделю"),
+    (BillingPeriod.EVERY_30D, "Раз в 30 дней"),
+)
+
+CUSTOM_PERIOD_LIMITS: dict[str, int] = {
+    "days": 3650,
+    "weeks": 520,
+    "months": 120,
+    "years": 10,
+}
+
+_FIXED_PERIOD_SPECS: dict[str, tuple[int, str]] = {
+    BillingPeriod.MONTHLY: (1, "months"),
+    BillingPeriod.QUARTERLY: (3, "months"),
+    BillingPeriod.YEARLY: (1, "years"),
+    BillingPeriod.WEEKLY: (1, "weeks"),
+    BillingPeriod.EVERY_30D: (30, "days"),
+    BillingPeriod.EVERY_28D: (28, "days"),
+}
+
+_STANDARD_PERIOD_ALIASES: dict[tuple[int, str], str] = {
+    spec: code for code, spec in _FIXED_PERIOD_SPECS.items()
+}
+
+
+def period_spec(period: str) -> tuple[int, str] | None:
+    """Return (count, unit) for any recurring period, or None for ONCE / invalid."""
+    if period in _FIXED_PERIOD_SPECS:
+        return _FIXED_PERIOD_SPECS[period]
+    if period == BillingPeriod.ONCE:
+        return None
+    parts = period.split(":")
+    if (
+        len(parts) == 3
+        and parts[0] == "every"
+        and len(parts[1]) <= 4
+        and parts[1].isascii()
+        and parts[1].isdecimal()
+    ):
+        count, unit = int(parts[1]), parts[2]
+        limit = CUSTOM_PERIOD_LIMITS.get(unit)
+        if limit is not None and 1 <= count <= limit:
+            return count, unit
+    return None
+
+
+def make_custom_period(count: int, unit: str) -> str | None:
+    limit = CUSTOM_PERIOD_LIMITS.get(unit)
+    if limit is None or not (1 <= count <= limit):
+        return None
+    return _STANDARD_PERIOD_ALIASES.get((count, unit), f"every:{count}:{unit}")
+
+
+def is_valid_period(period: str) -> bool:
+    return period == BillingPeriod.ONCE or period_spec(period) is not None
+
+
+def _plural_ru(n: int, one: str, few: str, many: str) -> str:
+    mod10, mod100 = n % 10, n % 100
+    if mod10 == 1 and mod100 != 11:
+        return one
+    if 2 <= mod10 <= 4 and not (12 <= mod100 <= 14):
+        return few
+    return many
+
+
+def format_period_label(period: str) -> str:
+    if period in PERIOD_LABELS:
+        return PERIOD_LABELS[period]
+    spec = period_spec(period)
+    if spec is None:
+        return period
+    count, unit = spec
+    if unit == "days":
+        if count == 1:
+            return "Каждый день"
+        return f"Каждые {count} {_plural_ru(count, 'день', 'дня', 'дней')}"
+    if unit == "weeks":
+        if count == 1:
+            return "Раз в неделю"
+        return f"Раз в {count} {_plural_ru(count, 'неделю', 'недели', 'недель')}"
+    if unit == "months":
+        if count == 1:
+            return "Каждый месяц"
+        return f"Каждые {count} {_plural_ru(count, 'месяц', 'месяца', 'месяцев')}"
+    if count == 1:
+        return "Раз в год"
+    return f"Каждые {count} {_plural_ru(count, 'год', 'года', 'лет')}"
+
+
+def format_period_short(period: str) -> str:
+    if period in PERIOD_SHORT_LABELS:
+        return PERIOD_SHORT_LABELS[period]
+    spec = period_spec(period)
+    if spec is None:
+        return period
+    count, unit = spec
+    if unit == "days":
+        return "день" if count == 1 else f"{count} дн."
+    if unit == "weeks":
+        return "нед" if count == 1 else f"{count} нед."
+    if unit == "months":
+        return "мес" if count == 1 else f"{count} мес."
+    return "год" if count == 1 else f"{count} г."
+
+
+def format_period_button(period: str) -> str:
+    """Compact <=15-char button label so inline buttons never truncate."""
+    if period in PERIOD_LABELS and len(PERIOD_LABELS[period]) <= 15:
+        return PERIOD_LABELS[period]
+    spec = period_spec(period)
+    if spec is None:
+        return format_period_label(period)[:15]
+    count, unit = spec
+    if unit == "days":
+        return "Каждый день" if count == 1 else f"Раз в {count} дн."
+    if unit == "weeks":
+        return "Раз в неделю" if count == 1 else f"Раз в {count} нед."
+    if unit == "months":
+        return "Каждый месяц" if count == 1 else f"Раз в {count} мес."
+    return "Раз в год" if count == 1 else f"Раз в {count} г."
+
 
 CURRENCIES: dict[str, str] = {
     "RUB": "₽",
@@ -87,8 +215,17 @@ def format_money(amount_minor: int, currency: str) -> str:
 
 
 def default_remind_days(period: str) -> list[int]:
-    if period in {BillingPeriod.YEARLY, BillingPeriod.QUARTERLY}:
+    spec = period_spec(period)
+    if spec is None:
+        return [2, 0]
+    count, unit = spec
+    approx_days = count * {"days": 1, "weeks": 7, "months": 30, "years": 365}[unit]
+    if approx_days >= 90:
         return [7, 2, 0]
+    if approx_days <= 2:
+        return [0]
+    if approx_days <= 6:
+        return [1, 0]
     return [2, 0]
 
 
@@ -133,6 +270,14 @@ class Subscription:
     is_paused: bool
     created_at: str
     updated_at: str
+
+    is_archived: bool = False
+    manual_payment: bool = False
+    archived_was_paused: bool = False
+
+    @property
+    def requires_confirmation(self) -> bool:
+        return self.manual_payment or not self.is_recurring
 
     @property
     def is_recurring(self) -> bool:

@@ -37,3 +37,9 @@ async def can_edit_space(bot: Bot, space: Space, user_id: int) -> bool:
     if space.group_edit_policy == "admins":
         return await is_group_admin(bot, space.chat_id, user_id)
     return space.group_edit_policy == "all" and await is_group_member(bot, space.chat_id, user_id)
+
+
+async def can_manage_settings(bot: Bot, space: Space, user_id: int) -> bool:
+    if space.is_group:
+        return await is_group_admin(bot, space.chat_id, user_id)
+    return await can_edit_space(bot, space, user_id)

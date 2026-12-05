@@ -11,11 +11,11 @@ import aiohttp
 
 from payping.dates import advance_billing_date, roll_forward_to_date
 from payping.models import (
-    BillingPeriod,
     FxRatesSnapshot,
     Subscription,
     TotalsReport,
     UpcomingBucket,
+    period_spec,
     validated_rates,
 )
 
@@ -134,19 +134,17 @@ def convert_minor(
 
 
 def yearly_equivalent_minor(amount_minor: int, period: str) -> int:
-    if period == BillingPeriod.MONTHLY:
-        return amount_minor * 12
-    if period == BillingPeriod.QUARTERLY:
-        return amount_minor * 4
-    if period == BillingPeriod.YEARLY:
-        return amount_minor
-    if period == BillingPeriod.WEEKLY:
-        return amount_minor * 52
-    if period == BillingPeriod.EVERY_30D:
-        return round(amount_minor * 365 / 30)
-    if period == BillingPeriod.EVERY_28D:
-        return round(amount_minor * 365 / 28)
-    return 0
+    spec = period_spec(period)
+    if spec is None:
+        return 0
+    count, unit = spec
+    if unit == "days":
+        return round(amount_minor * 365 / count)
+    if unit == "weeks":
+        return round(amount_minor * 52 / count)
+    if unit == "months":
+        return round(amount_minor * 12 / count)
+    return round(amount_minor / count)
 
 
 def _accumulate_upcoming(

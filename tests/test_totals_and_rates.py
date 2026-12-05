@@ -164,3 +164,15 @@ def test_calendar_horizon_and_monthly_rounding():
     assert report.upcoming_7d.count == 3
     assert report.upcoming_30d.count == 4
     assert report.monthly_by_currency == report.by_payment_method["Карта"] == {"RUB": 1}
+
+
+def test_custom_periods_count_toward_average_and_upcoming():
+    today = date(2027, 1, 1)
+    vpn = _make_sub(1, "VPN", 99_000, "RUB", "every:180:days", today)
+    report = compute_totals([vpn], "RUB", today, None)
+    assert report.monthly_by_currency == {"RUB": 16_729}
+    assert report.upcoming_30d.count == 1
+    parking = _make_sub(2, "Парковка", 30_000, "RUB", "every:3:days", today)
+    report = compute_totals([parking], "RUB", today, None)
+    assert report.upcoming_7d.count == 3
+    assert report.upcoming_30d.count == 10

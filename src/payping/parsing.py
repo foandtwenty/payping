@@ -6,7 +6,7 @@ from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
 from payping.dates import next_occurrence_for_day_of_month
-from payping.models import BillingPeriod, default_remind_days
+from payping.models import BillingPeriod, default_remind_days, make_custom_period
 
 CURRENCY_ALIASES: dict[str, str] = {
     "₽": "RUB",
@@ -135,23 +135,22 @@ MONTH_NAMES_RU: dict[str, int] = {
 }
 
 PERIOD_KEYWORDS: dict[str, str] = {
+    "ежедневно": "every:1:days",
+    "день": "every:1:days",
+    "daily": "every:1:days",
     "мес": BillingPeriod.MONTHLY,
     "месяц": BillingPeriod.MONTHLY,
     "ежемесячно": BillingPeriod.MONTHLY,
     "monthly": BillingPeriod.MONTHLY,
-    "30д": BillingPeriod.EVERY_30D,
-    "30дн": BillingPeriod.EVERY_30D,
-    "30дней": BillingPeriod.EVERY_30D,
-    "28д": BillingPeriod.EVERY_28D,
-    "28дн": BillingPeriod.EVERY_28D,
-    "28дней": BillingPeriod.EVERY_28D,
     "нед": BillingPeriod.WEEKLY,
     "неделя": BillingPeriod.WEEKLY,
+    "неделю": BillingPeriod.WEEKLY,
     "еженедельно": BillingPeriod.WEEKLY,
     "weekly": BillingPeriod.WEEKLY,
     "квартал": BillingPeriod.QUARTERLY,
-    "3мес": BillingPeriod.QUARTERLY,
     "quarterly": BillingPeriod.QUARTERLY,
+    "полгода": "every:6:months",
+    "полугодие": "every:6:months",
     "год": BillingPeriod.YEARLY,
     "ежегодно": BillingPeriod.YEARLY,
     "yearly": BillingPeriod.YEARLY,
@@ -160,6 +159,77 @@ PERIOD_KEYWORDS: dict[str, str] = {
     "разовый": BillingPeriod.ONCE,
     "once": BillingPeriod.ONCE,
 }
+
+_PERIOD_UNIT_MAP: dict[str, str] = {
+    "д": "days",
+    "дн": "days",
+    "день": "days",
+    "дня": "days",
+    "дней": "days",
+    "d": "days",
+    "day": "days",
+    "days": "days",
+    "н": "weeks",
+    "нед": "weeks",
+    "неделя": "weeks",
+    "неделю": "weeks",
+    "недели": "weeks",
+    "недель": "weeks",
+    "w": "weeks",
+    "wk": "weeks",
+    "week": "weeks",
+    "weeks": "weeks",
+    "м": "months",
+    "мес": "months",
+    "месяц": "months",
+    "месяца": "months",
+    "месяцев": "months",
+    "mo": "months",
+    "mon": "months",
+    "month": "months",
+    "months": "months",
+    "г": "years",
+    "год": "years",
+    "года": "years",
+    "лет": "years",
+    "y": "years",
+    "yr": "years",
+    "year": "years",
+    "years": "years",
+}
+
+_CUSTOM_PERIOD_RE = re.compile(
+    r"^(?:(?:раз\s+в|каждый|каждые|каждую|через)\s+)?(?:([0-9]+)\s*)?([а-яёa-z]+)\.?$",
+    re.IGNORECASE,
+)
+
+
+PERIOD_INPUT_HINT = (
+    "Напиши период, например <code>180 дней</code>, <code>3 дня</code>, "
+    "<code>2 недели</code>, <code>6 месяцев</code> или <code>2 года</code>."
+)
+
+
+def parse_period_input(text: str) -> str | None:
+    """Parse standard or arbitrary period phrases like '180 дней', '3д', 'раз в 6 мес', 'полгода'."""
+    raw = text.strip().lower().rstrip(",.;:")
+    if not raw or len(raw) > 50:
+        return None
+    if raw in PERIOD_KEYWORDS:
+        return PERIOD_KEYWORDS[raw]
+    m = _CUSTOM_PERIOD_RE.fullmatch(raw)
+    if not m:
+        return None
+    num_s, word = m.group(1), m.group(2).rstrip(".")
+    if num_s is None:
+        if word in PERIOD_KEYWORDS:
+            return PERIOD_KEYWORDS[word]
+        return None
+    unit = _PERIOD_UNIT_MAP.get(word)
+    if unit is None or len(num_s) > 4:
+        return None
+    return make_custom_period(int(num_s), unit)
+
 
 _AMOUNT_RE = re.compile(
     r"^\s*([^\d\s.,-]+)?\s*(\d+(?:[\s\u00a0]\d{3})*(?:[.,]\d{1,2})?)\s*([^\d\s]+)?\s*$"
@@ -356,7 +426,14 @@ def parse_quick_add(text: str, today: date, default_currency: str) -> QuickAddDr
                 # A mistyped explicit year/month must not become a payment method.
                 rest = tokens[cursor + span :]
                 if rest and (
-                    rest[0].lower() in MONTH_NAMES_RU or (span == 2 and rest[0].isdecimal())
+                    rest[0].lower() in MONTH_NAMES_RU
+                    or (
+                        span == 2
+                        and rest[0].isdecimal()
+                        and not (
+                            len(rest) > 1 and rest[1].lower().rstrip(",.;:") in _PERIOD_UNIT_MAP
+                        )
+                    )
                 ):
                     continue
                 score = (currency is not None, not rest or not rest[0].isdecimal(), -idx, width)
@@ -369,13 +446,34 @@ def parse_quick_add(text: str, today: date, default_currency: str) -> QuickAddDr
     name, amount_minor, final_currency, (next_date, anchor_day), rest = best_match
 
     period = BillingPeriod.MONTHLY
+    for span in range(min(4, len(rest)), 0, -1):
+        phrase = " ".join(rest[:span]).lower().rstrip(",.;:")
+        match = _CUSTOM_PERIOD_RE.fullmatch(phrase)
+        if match and match[1] and match[2] in _PERIOD_UNIT_MAP and not parse_period_input(phrase):
+            return None
     note_tokens: list[str] = []
-    for tok in rest:
-        period_match = PERIOD_KEYWORDS.get(tok.lower().rstrip(",.;:"))
-        if period_match is not None and period == BillingPeriod.MONTHLY:
-            period = period_match
+    i = 0
+    found_period = False
+    while i < len(rest):
+        matched: str | None = None
+        matched_span = 0
+        if not found_period:
+            for span in (4, 3, 2, 1):
+                if i + span > len(rest):
+                    continue
+                candidate = " ".join(rest[i : i + span])
+                parsed_p = parse_period_input(candidate)
+                if parsed_p is not None:
+                    matched = parsed_p
+                    matched_span = span
+                    break
+        if matched is not None:
+            period = matched
+            found_period = True
+            i += matched_span
         else:
-            note_tokens.append(tok)
+            note_tokens.append(rest[i])
+            i += 1
 
     payment_method = " ".join(note_tokens).strip()[:80]
     return QuickAddDraft(

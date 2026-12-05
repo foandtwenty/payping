@@ -74,6 +74,7 @@ class ReminderScheduler:
             return await self._tick((now_utc or datetime.now(UTC)).astimezone(UTC))
 
     async def _tick(self, now: datetime) -> int:
+        await self._db.prune_dialogs(int(now.timestamp()))
         sent_count = 0
 
         spaces = await self._db.list_active_spaces()
@@ -104,26 +105,22 @@ class ReminderScheduler:
         for sub in subs:
             if sub.is_paused:
                 continue
-            if sub.next_billing_date < today and sub.id not in snoozed:
-                if sub.is_recurring:
-                    new_date = roll_forward_to_date(
-                        sub.next_billing_date,
-                        sub.billing_period,
-                        sub.anchor_day,
-                        today,
-                    )
-                    if new_date < today:
-                        continue
-                    updated = await self._db.update_subscription(
-                        sub.id, expected=sub, next_billing_date=new_date
-                    )
-                    if updated is None:
-                        continue
-                    sub = updated
-                else:
-                    # One-time payment in the past: pause automatically so it doesn't linger.
-                    await self._db.update_subscription(sub.id, expected=sub, is_paused=True)
+            if (
+                sub.next_billing_date < today
+                and sub.id not in snoozed
+                and not sub.requires_confirmation
+            ):
+                new_date = roll_forward_to_date(
+                    sub.next_billing_date, sub.billing_period, sub.anchor_day, today
+                )
+                if new_date < today:
                     continue
+                updated = await self._db.update_subscription(
+                    sub.id, expected=sub, next_billing_date=new_date
+                )
+                if updated is None:
+                    continue
+                sub = updated
             refreshed_subs.append(sub)
 
         if not refreshed_subs:
@@ -171,7 +168,7 @@ class ReminderScheduler:
         for item in due_items:
             if batch and (
                 len(batch) >= 20
-                or len(format_reminder_digest([*batch, item], today).encode("utf-16-le")) > 8192
+                or len(format_reminder_digest([*batch, item], today, include_details=not space.is_group).encode("utf-16-le")) > 8192
             ):
                 if not await self._deliver_batch(space, batch, today):
                     return sent
@@ -185,7 +182,7 @@ class ReminderScheduler:
         billing_ids = {item.sub.id for item in batch if item.kind == "billing"}
         if not await self._send_safe(
             space,
-            format_reminder_digest(batch, today),
+            format_reminder_digest(batch, today, include_details=not space.is_group),
             reminder_actions_kb(list(subs.values()), billing_ids),
         ):
             return False
@@ -213,7 +210,7 @@ class ReminderScheduler:
                 continue
             tz = space_zone(space.timezone)
             today = now_utc.astimezone(tz).date()
-            text = format_snooze_reminder(sub, today)
+            text = format_snooze_reminder(sub, today, include_details=not space.is_group)
             delivered = await self._send_safe(
                 space,
                 text,
@@ -241,7 +238,9 @@ class ReminderScheduler:
                 return True
             except TelegramMigrateToChat as exc:
                 await self._db.migrate_chat(chat_id, exc.migrate_to_chat_id)
-                chat_id, thread_id = exc.migrate_to_chat_id, None
+                chat_id = exc.migrate_to_chat_id
+                if thread_id is not None:
+                    return False
             except TelegramForbiddenError:
                 await self._db.update_space(chat_id, is_active=0)
                 return False
@@ -252,8 +251,11 @@ class ReminderScheduler:
                 if thread_id is None or "thread" not in str(exc).lower():
                     logger.warning("Cannot send reminder in chat %s: %s", chat_id, exc)
                     return False
-                await self._db.update_space(chat_id, thread_id=None)
-                thread_id = None
+                logger.warning(
+                    "Reminder topic unavailable for chat %s, topic %s", chat_id, thread_id
+                )
+                self._retry_after[chat_id] = monotonic() + 300
+                return False
             except TelegramAPIError as exc:
                 logger.warning("Reminder delivery failed for chat %s: %s", chat_id, exc)
                 return False

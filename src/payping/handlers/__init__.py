@@ -4,8 +4,10 @@ from aiogram import Dispatcher, F, Router
 from aiogram.filters import StateFilter
 from aiogram.types import CallbackQuery, Message
 
+from payping.db import Database
 from payping.handlers import add_flow, common, settings, subscriptions, totals
 from payping.handlers.guards import STALE, guard_callback, guard_message
+from payping.handlers.helpers import render_panel
 
 
 def register_routers(dp: Dispatcher) -> None:
@@ -26,9 +28,12 @@ def register_routers(dp: Dispatcher) -> None:
         StateFilter(add_flow.AddSubStates, subscriptions.EditSubStates, settings.SettingsStates),
         ~F.text.startswith("/") | ~F.text,
     )
-    async def step_hint(message: Message) -> None:
-        await message.answer(
-            "Продолжи с кнопки или отправь текст в ответ на вопрос. Для отмены — /cancel."
+    async def step_hint(message: Message, db: Database) -> None:
+        await render_panel(
+            db,
+            message,
+            None,
+            "Продолжи с кнопки или отправь текст в ответ на вопрос. Для отмены — /cancel.",
         )
 
     dp.include_router(fallback)
