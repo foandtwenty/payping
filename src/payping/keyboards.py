@@ -24,12 +24,19 @@ REMINDER_DAY_CHOICES: tuple[tuple[int, str], ...] = (
 )
 
 
-def main_menu_kb(space: Space, bot_username: str | None = None) -> InlineKeyboardMarkup:
+def _group_add_url(username: str, space: Space, topic: int | None) -> str:
+    payload = f"add_{space.invite_token}"
+    if topic:
+        payload += f"_{topic}"
+    return f"https://t.me/{username}?start={payload}"
+
+
+def main_menu_kb(space: Space, bot_username: str | None = None, topic: int | None = None) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     if space.is_group and bot_username:
         kb.button(
             text="➕ Добавить платёж",
-            url=f"https://t.me/{bot_username}?start=add_{space.invite_token}",
+            url=_group_add_url(bot_username, space, topic),
         )
     else:
         kb.button(text="➕ Добавить платёж", callback_data="add:start")
@@ -40,7 +47,7 @@ def main_menu_kb(space: Space, bot_username: str | None = None) -> InlineKeyboar
     if not space.is_group and bot_username:
         kb.row(
             InlineKeyboardButton(
-                text="👨‍👩‍👧 Добавить в семейный чат",
+                text="👥 Добавить в группу",
                 url=f"https://t.me/{bot_username}?startgroup=setup",
             )
         )
@@ -48,11 +55,11 @@ def main_menu_kb(space: Space, bot_username: str | None = None) -> InlineKeyboar
     return kb.as_markup()
 
 
-def group_add_launch_kb(space: Space, bot_username: str) -> InlineKeyboardMarkup:
+def group_add_launch_kb(space: Space, bot_username: str, topic: int | None = None) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     kb.button(
-        text="🚀 Открыть мастер добавления в личке",
-        url=f"https://t.me/{bot_username}?start=add_{space.invite_token}",
+        text="➕ Добавить в личке",
+        url=_group_add_url(bot_username, space, topic),
     )
     kb.button(text="📋 Список чата", callback_data="nav:list:0")
     kb.adjust(1)
@@ -80,10 +87,11 @@ def add_currency_kb(amount_minor: int) -> InlineKeyboardMarkup:
     return kb.as_markup()
 
 
-def add_period_kb(*, prefix: str = "add:per", include_back: bool = True) -> InlineKeyboardMarkup:
+def add_period_kb(*, prefix: str = "add:per", include_back: bool = True, back_cb: str = "add:back:amount") -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     kb.button(text="📅 Каждый месяц", callback_data=f"{prefix}:{BillingPeriod.MONTHLY}")
     kb.button(text="📱 Раз в 30 дней", callback_data=f"{prefix}:{BillingPeriod.EVERY_30D}")
+    kb.button(text="Раз в 28 дней", callback_data=f"{prefix}:{BillingPeriod.EVERY_28D}")
     kb.button(text="🗓 Раз в год", callback_data=f"{prefix}:{BillingPeriod.YEARLY}")
     kb.button(text="📆 Раз в 3 мес", callback_data=f"{prefix}:{BillingPeriod.QUARTERLY}")
     kb.button(text="🔄 Каждую неделю", callback_data=f"{prefix}:{BillingPeriod.WEEKLY}")
@@ -91,9 +99,11 @@ def add_period_kb(*, prefix: str = "add:per", include_back: bool = True) -> Inli
     kb.adjust(2)
     if include_back:
         kb.row(
-            InlineKeyboardButton(text="← Назад", callback_data="add:back:amount"),
+            InlineKeyboardButton(text="← Назад", callback_data=back_cb),
             InlineKeyboardButton(text="❌ Отмена", callback_data="add:cancel"),
         )
+    elif prefix.startswith("sub:eper:"):
+        kb.row(InlineKeyboardButton(text="← К платежу", callback_data=f"sub:view:{prefix.split(':')[-1]}"))
     return kb.as_markup()
 
 
@@ -132,7 +142,7 @@ def remind_days_kb(
     kb.adjust(2)
     kb.row(
         InlineKeyboardButton(text="✏️ Свой интервал", callback_data=custom_cb),
-        InlineKeyboardButton(text="✅ Готово →", callback_data=done_cb),
+        InlineKeyboardButton(text="✅ Готово", callback_data=done_cb),
     )
     footer: list[InlineKeyboardButton] = []
     if back_cb:
@@ -162,7 +172,7 @@ def add_confirm_kb(has_method: bool, has_promo: bool, has_note: bool) -> InlineK
             text="📝 Изм. заметку" if has_note else "📝 Заметка",
             callback_data="add:opt:note",
         ),
-        InlineKeyboardButton(text="🔔 Напоминания", callback_data="add:back:remind"),
+        InlineKeyboardButton(text="← Назад", callback_data="add:back:remind"),
     )
     kb.row(InlineKeyboardButton(text="❌ Отмена", callback_data="add:cancel"))
     return kb.as_markup()
@@ -183,6 +193,7 @@ def subscriptions_list_kb(
     page: int,
     page_size: int,
     bot_username: str | None = None,
+    topic: int | None = None,
 ) -> InlineKeyboardMarkup:
     total_pages = max(1, (len(subs) + page_size - 1) // page_size)
     page = max(0, min(page, total_pages - 1))
@@ -214,7 +225,7 @@ def subscriptions_list_kb(
     add_btn = (
         InlineKeyboardButton(
             text="➕ Добавить",
-            url=f"https://t.me/{bot_username}?start=add_{space.invite_token}",
+            url=_group_add_url(bot_username, space, topic),
         )
         if (space.is_group and bot_username)
         else InlineKeyboardButton(text="➕ Добавить", callback_data="add:start")
@@ -231,7 +242,7 @@ def subscription_card_kb(sub: Subscription) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     if not sub.is_paused:
         kb.row(
-            InlineKeyboardButton(text="✅ Оплачено сейчас", callback_data=f"sub:paid:{sub.id}")
+            InlineKeyboardButton(text="✅ Оплачено", callback_data=f"sub:paid:{sub.id}:{sub.next_billing_date.isoformat()}")
         )
     kb.row(
         InlineKeyboardButton(text="💰 Сумма", callback_data=f"sub:edit:{sub.id}:amount"),
@@ -246,9 +257,10 @@ def subscription_card_kb(sub: Subscription) -> InlineKeyboardMarkup:
         InlineKeyboardButton(text="🏷 Промо", callback_data=f"sub:edit:{sub.id}:promo"),
         InlineKeyboardButton(text="📝 Заметка", callback_data=f"sub:edit:{sub.id}:note"),
     )
+    kb.row(InlineKeyboardButton(text="✏️ Название", callback_data=f"sub:edit:{sub.id}:name"))
     pause_label = "▶️ Возобновить" if sub.is_paused else "⏸ Пауза"
     kb.row(
-        InlineKeyboardButton(text=pause_label, callback_data=f"sub:pause:{sub.id}"),
+        InlineKeyboardButton(text=pause_label, callback_data=f"sub:pause:{sub.id}:{int(sub.is_paused)}"),
         InlineKeyboardButton(text="🗑 Удалить", callback_data=f"sub:del:{sub.id}"),
     )
     kb.row(InlineKeyboardButton(text="← К списку", callback_data="nav:list:0"))
@@ -263,38 +275,35 @@ def delete_confirm_kb(sub_id: int) -> InlineKeyboardMarkup:
     return kb.as_markup()
 
 
-def reminder_actions_kb(subs: list[Subscription]) -> InlineKeyboardMarkup:
+def reminder_actions_kb(subs: list[Subscription], billing_ids: set[int] | None = None) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
-    if len(subs) == 1:
-        sub = subs[0]
-        kb.row(
-            InlineKeyboardButton(text="✅ Оплачено", callback_data=f"sub:paid_rem:{sub.id}"),
-            InlineKeyboardButton(text="📋 Карточка", callback_data=f"sub:view:{sub.id}"),
-        )
-        kb.row(
-            InlineKeyboardButton(text="⏰ Через 3ч", callback_data=f"sub:snz:{sub.id}:3h"),
-            InlineKeyboardButton(text="⏰ Завтра", callback_data=f"sub:snz:{sub.id}:1d"),
-        )
-        return kb.as_markup()
-
-    seen: set[int] = set()
     for sub in subs:
-        if sub.id in seen:
+        short = sub.name if len(sub.name) <= 18 else sub.name[:17] + "…"
+        label = "Карточка" if len(subs) == 1 else short
+        card = InlineKeyboardButton(text=f"📋 {label}", callback_data=f"sub:view:{sub.id}")
+        if billing_ids is not None and sub.id not in billing_ids:
+            kb.row(card)
             continue
-        seen.add(sub.id)
-        short = sub.name[:20] + ("…" if len(sub.name) > 20 else "")
+        due = sub.next_billing_date.isoformat()
+        kb.row(card, InlineKeyboardButton(text="✅ Оплачено", callback_data=f"sub:paid_rem:{sub.id}:{due}"))
         kb.row(
-            InlineKeyboardButton(
-                text=f"✅ Оплачено: {short}",
-                callback_data=f"sub:paid_rem:{sub.id}",
-            )
+            InlineKeyboardButton(text="⏰ Через 3 ч", callback_data=f"sub:snz:{sub.id}:3h:{due}"),
+            InlineKeyboardButton(text="⏰ Завтра", callback_data=f"sub:snz:{sub.id}:1d:{due}"),
         )
-    kb.row(InlineKeyboardButton(text="📋 Открыть список", callback_data="nav:list:0"))
+    if len(subs) > 1:
+        kb.row(InlineKeyboardButton(text="📋 Весь список", callback_data="nav:list:0"))
     return kb.as_markup()
 
 
-def totals_kb() -> InlineKeyboardMarkup:
+def totals_kb(page: int = 0, pages: int = 1) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
+    if pages > 1:
+        if page:
+            kb.button(text="← Назад", callback_data=f"nav:total:{page - 1}")
+        kb.button(text=f"{page + 1}/{pages}", callback_data="noop")
+        if page + 1 < pages:
+            kb.button(text="Дальше →", callback_data=f"nav:total:{page + 1}")
+        kb.adjust(3)
     kb.row(
         InlineKeyboardButton(text="💱 Валюта пересчёта", callback_data="set:cur"),
         InlineKeyboardButton(text="📋 Список", callback_data="nav:list:0"),
@@ -303,7 +312,7 @@ def totals_kb() -> InlineKeyboardMarkup:
     return kb.as_markup()
 
 
-def settings_kb(space: Space, bot_username: str | None = None) -> InlineKeyboardMarkup:
+def settings_kb(space: Space, bot_username: str | None = None, *, is_forum: bool = False) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     kb.row(
         InlineKeyboardButton(text="🌍 Часовой пояс", callback_data="set:tz"),
@@ -311,18 +320,21 @@ def settings_kb(space: Space, bot_username: str | None = None) -> InlineKeyboard
     )
     kb.row(InlineKeyboardButton(text="💱 Основная валюта", callback_data="set:cur"))
     if space.is_group:
-        policy_txt = "👥 Права: только админы" if space.group_edit_policy == "all" else "👥 Права: все участники"
-        kb.row(InlineKeyboardButton(text=policy_txt, callback_data="set:policy"))
-        kb.row(
-            InlineKeyboardButton(
-                text="🧵 Привязать текущую тему" if space.thread_id is None else "🧵 Отвязать тему",
-                callback_data="set:topic",
+        new_policy = "admins" if space.group_edit_policy == "all" else "all"
+        label = "🔒 Только админам" if new_policy == "admins" else "👥 Разрешить всем"
+        kb.row(InlineKeyboardButton(text=label, callback_data=f"set:policy:{new_policy}"))
+        if is_forum:
+            bound = space.thread_id is not None
+            kb.row(
+                InlineKeyboardButton(
+                    text="🧵 Отвязать тему" if bound else "🧵 Привязать тему",
+                    callback_data="set:topic:off" if bound else "set:topic:on",
+                )
             )
-        )
     elif bot_username:
         kb.row(
             InlineKeyboardButton(
-                text="👨‍👩‍👧 Добавить в семейный чат",
+                text="👥 Добавить в группу",
                 url=f"https://t.me/{bot_username}?startgroup=setup",
             )
         )
@@ -336,7 +348,7 @@ def timezone_kb() -> InlineKeyboardMarkup:
         kb.button(text=label, callback_data=f"set:tzp:{tz}")
     kb.adjust(2)
     kb.row(
-        InlineKeyboardButton(text="✏️ Ввести свой (UTC+N)", callback_data="set:tz_custom"),
+        InlineKeyboardButton(text="✏️ Свой пояс", callback_data="set:tz_custom"),
         InlineKeyboardButton(text="← Настройки", callback_data="nav:settings"),
     )
     return kb.as_markup()
@@ -344,10 +356,10 @@ def timezone_kb() -> InlineKeyboardMarkup:
 
 def reminder_hour_kb(current_hour: int) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
-    for h in (7, 8, 9, 10, 11, 12, 14, 16, 18, 19, 20, 21):
+    for h in range(24):
         mark = "✅ " if h == current_hour else ""
         kb.button(text=f"{mark}{h:02d}:00", callback_data=f"set:hour:{h}")
-    kb.adjust(3)
+    kb.adjust(4)
     kb.row(InlineKeyboardButton(text="← Настройки", callback_data="nav:settings"))
     return kb.as_markup()
 

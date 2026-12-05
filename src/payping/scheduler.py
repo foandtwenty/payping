@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import UTC, datetime, time
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from datetime import UTC, date, datetime, time
+from time import monotonic
 
 from aiogram import Bot
 from aiogram.exceptions import (
@@ -13,8 +13,9 @@ from aiogram.exceptions import (
     TelegramMigrateToChat,
     TelegramRetryAfter,
 )
+from aiogram.types import InlineKeyboardMarkup
 
-from payping.dates import days_until, roll_forward_to_date
+from payping.dates import days_until, roll_forward_to_date, space_zone
 from payping.db import Database
 from payping.formatting import (
     DueReminderItem,
@@ -29,18 +30,12 @@ logger = logging.getLogger(__name__)
 PROMO_REMIND_DAYS = (3, 0)
 
 
-def _safe_zone(tz_name: str) -> ZoneInfo:
-    try:
-        return ZoneInfo(tz_name)
-    except ZoneInfoNotFoundError:
-        return ZoneInfo("Europe/Moscow")
-
-
 class ReminderScheduler:
     def __init__(self, bot: Bot, db: Database, interval_seconds: int = 30) -> None:
         self._bot = bot
         self._db = db
         self._interval = max(5, interval_seconds)
+        self._retry_after: dict[int, float] = {}
         self._stop_event = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
 
@@ -73,14 +68,20 @@ class ReminderScheduler:
 
     async def run_once(self, now_utc: datetime | None = None) -> int:
         """Process one tick of scheduled and snoozed reminders. Returns messages sent."""
-        now = (now_utc or datetime.now(UTC)).astimezone(UTC)
+        async with self._db.scheduler_slot() as acquired:
+            if not acquired:
+                return 0
+            return await self._tick((now_utc or datetime.now(UTC)).astimezone(UTC))
+
+    async def _tick(self, now: datetime) -> int:
         sent_count = 0
 
         spaces = await self._db.list_active_spaces()
         for space in spaces:
             try:
-                if await self._process_space(space, now):
-                    sent_count += 1
+                batch_count = await self._process_space(space, now)
+                if batch_count:
+                    sent_count += batch_count
                     await asyncio.sleep(0.05)
             except Exception:
                 logger.exception("Error processing space chat_id=%s", space.chat_id)
@@ -88,21 +89,22 @@ class ReminderScheduler:
         sent_count += await self._process_snoozes(now)
         return sent_count
 
-    async def _process_space(self, space: Space, now_utc: datetime) -> bool:
-        tz = _safe_zone(space.timezone)
+    async def _process_space(self, space: Space, now_utc: datetime) -> int:
+        tz = space_zone(space.timezone)
         now_local = now_utc.astimezone(tz)
         today = now_local.date()
 
         subs = await self._db.list_subscriptions(space.chat_id)
         if not subs:
-            return False
+            return 0
 
         # 1. Auto-advance recurring subscriptions whose billing date has strictly passed.
+        snoozed = await self._db.snoozed_subscriptions(space.chat_id, datetime.combine(today, time.min, tzinfo=tz))
         refreshed_subs: list[Subscription] = []
         for sub in subs:
             if sub.is_paused:
                 continue
-            if sub.next_billing_date < today:
+            if sub.next_billing_date < today and sub.id not in snoozed:
                 if sub.is_recurring:
                     new_date = roll_forward_to_date(
                         sub.next_billing_date,
@@ -110,19 +112,22 @@ class ReminderScheduler:
                         sub.anchor_day,
                         today,
                     )
+                    if new_date < today:
+                        continue
                     updated = await self._db.update_subscription(
-                        sub.id, next_billing_date=new_date
+                        sub.id, expected=sub, next_billing_date=new_date
                     )
-                    if updated:
-                        sub = updated
+                    if updated is None:
+                        continue
+                    sub = updated
                 else:
                     # One-time payment in the past: pause automatically so it doesn't linger.
-                    await self._db.update_subscription(sub.id, is_paused=True)
+                    await self._db.update_subscription(sub.id, expected=sub, is_paused=True)
                     continue
             refreshed_subs.append(sub)
 
         if not refreshed_subs:
-            return False
+            return 0
 
         # 2. Check whether we have reached today's reminder wall-clock time in this space's TZ.
         reminder_dt_today = datetime.combine(
@@ -131,9 +136,10 @@ class ReminderScheduler:
             tzinfo=tz,
         )
         if now_local < reminder_dt_today:
-            return False
+            return 0
 
         # 3. Collect all due billing & promo reminders not yet sent.
+        sent_keys = await self._db.reminders_sent_for_day(space.chat_id, today)
         due_items: list[DueReminderItem] = []
         for sub in refreshed_subs:
             created_local = datetime.fromisoformat(sub.created_at).astimezone(tz)
@@ -142,64 +148,70 @@ class ReminderScheduler:
                 continue
 
             d_left = days_until(sub.next_billing_date, today)
-            if d_left in sub.remind_days:
-                already = await self._db.was_reminder_sent(
-                    sub.id, sub.next_billing_date, d_left, kind="billing"
-                )
-                if not already:
-                    due_items.append(
-                        DueReminderItem(sub=sub, days_before=d_left, kind="billing")
-                    )
+            if (
+                sub.id not in snoozed
+                and d_left in sub.remind_days
+                and (sub.id, sub.next_billing_date.isoformat(), d_left, "billing") not in sent_keys
+            ):
+                due_items.append(DueReminderItem(sub=sub, days_before=d_left, kind="billing"))
 
             if sub.promo_end_date is not None:
                 p_left = days_until(sub.promo_end_date, today)
-                if p_left in PROMO_REMIND_DAYS:
-                    already_p = await self._db.was_reminder_sent(
-                        sub.id, sub.promo_end_date, p_left, kind="promo"
-                    )
-                    if not already_p:
-                        due_items.append(
-                            DueReminderItem(sub=sub, days_before=p_left, kind="promo")
-                        )
+                if (
+                    p_left in PROMO_REMIND_DAYS
+                    and (sub.id, sub.promo_end_date.isoformat(), p_left, "promo") not in sent_keys
+                ):
+                    due_items.append(DueReminderItem(sub=sub, days_before=p_left, kind="promo"))
 
         if not due_items:
-            return False
+            return 0
 
-        text = format_reminder_digest(due_items, today)
-        unique_subs: list[Subscription] = []
-        seen_ids: set[int] = set()
+        sent = 0
+        batch: list[DueReminderItem] = []
         for item in due_items:
-            if item.sub.id not in seen_ids:
-                seen_ids.add(item.sub.id)
-                unique_subs.append(item.sub)
+            if batch and (
+                len(batch) >= 20
+                or len(format_reminder_digest([*batch, item], today).encode("utf-16-le")) > 8192
+            ):
+                if not await self._deliver_batch(space, batch, today):
+                    return sent
+                sent += 1
+                batch = []
+            batch.append(item)
+        return sent + int(await self._deliver_batch(space, batch, today))
 
-        delivered = await self._send_safe(
+    async def _deliver_batch(self, space: Space, batch: list[DueReminderItem], today: date) -> bool:
+        subs = {item.sub.id: item.sub for item in batch}
+        billing_ids = {item.sub.id for item in batch if item.kind == "billing"}
+        if not await self._send_safe(
             space,
-            text,
-            reply_markup=reminder_actions_kb(unique_subs),
-        )
-        if delivered:
-            for item in due_items:
-                target_date = (
-                    item.sub.promo_end_date
-                    if (item.kind == "promo" and item.sub.promo_end_date is not None)
-                    else item.sub.next_billing_date
-                )
-                await self._db.mark_reminder_sent(
-                    item.sub.id, target_date, item.days_before, kind=item.kind
-                )
-        return delivered
+            format_reminder_digest(batch, today),
+            reminder_actions_kb(list(subs.values()), billing_ids),
+        ):
+            return False
+        delivered = []
+        for item in batch:
+            target = item.sub.promo_end_date if item.kind == "promo" else item.sub.next_billing_date
+            assert target is not None
+            delivered.append((item.sub.id, target, item.days_before, item.kind))
+        await self._db.mark_reminders_sent(delivered)
+        return True
 
     async def _process_snoozes(self, now_utc: datetime) -> int:
         sent = 0
         due_snoozes = await self._db.list_due_snoozes(now_utc)
         for snz in due_snoozes:
-            sub = await self._db.get_subscription(snz.subscription_id)
             space = await self._db.get_space(snz.chat_id)
-            if sub is None or space is None or not space.is_active or sub.is_paused:
+            if space is None:
+                # A concurrent migration can move this row to a new chat for the next tick.
+                continue
+            if not space.is_active:
                 await self._db.mark_snooze_fired(snz.id)
                 continue
-            tz = _safe_zone(space.timezone)
+            sub = await self._db.pending_snooze_subscription(snz)
+            if sub is None:
+                continue
+            tz = space_zone(space.timezone)
             today = now_utc.astimezone(tz).date()
             text = format_snooze_reminder(sub, today)
             delivered = await self._send_safe(
@@ -208,59 +220,41 @@ class ReminderScheduler:
                 reply_markup=reminder_actions_kb([sub]),
             )
             if delivered:
-                await self._db.mark_snooze_fired(snz.id)
+                await self._db.mark_snooze_fired(snz.id, delivered_at=now_utc)
                 sent += 1
                 await asyncio.sleep(0.05)
         return sent
 
-    async def _send_safe(self, space: Space, text: str, reply_markup: object) -> bool:
-        kwargs: dict[str, object] = {
-            "chat_id": space.chat_id,
-            "text": text,
-            "reply_markup": reply_markup,
-        }
-        if space.thread_id is not None:
-            kwargs["message_thread_id"] = space.thread_id
-
-        try:
-            await self._bot.send_message(**kwargs)  # type: ignore[arg-type]
-            return True
-        except TelegramRetryAfter as exc:
-            await asyncio.sleep(exc.retry_after)
-            try:
-                await self._bot.send_message(**kwargs)  # type: ignore[arg-type]
-                return True
-            except TelegramAPIError as retry_exc:
-                logger.warning("Retry send failed for chat=%s: %s", space.chat_id, retry_exc)
+    async def _send_safe(self, space: Space, text: str, reply_markup: InlineKeyboardMarkup) -> bool:
+        chat_id, thread_id = space.chat_id, space.thread_id
+        for _ in range(3):
+            if self._retry_after.get(chat_id, 0) > monotonic():
                 return False
-        except TelegramMigrateToChat as exc:
-            new_id = exc.migrate_to_chat_id
-            logger.info("Migrating chat %s -> %s", space.chat_id, new_id)
-            await self._db.migrate_chat(space.chat_id, new_id)
-            kwargs["chat_id"] = new_id
-            kwargs.pop("message_thread_id", None)
+            self._retry_after.pop(chat_id, None)
             try:
-                await self._bot.send_message(**kwargs)  # type: ignore[arg-type]
+                await self._bot.send_message(
+                    chat_id=chat_id,
+                    text=text,
+                    reply_markup=reply_markup,
+                    message_thread_id=thread_id,
+                )
                 return True
-            except TelegramAPIError as mig_exc:
-                logger.warning("Send after migration failed for chat=%s: %s", new_id, mig_exc)
+            except TelegramMigrateToChat as exc:
+                await self._db.migrate_chat(chat_id, exc.migrate_to_chat_id)
+                chat_id, thread_id = exc.migrate_to_chat_id, None
+            except TelegramForbiddenError:
+                await self._db.update_space(chat_id, is_active=0)
                 return False
-        except TelegramForbiddenError:
-            logger.info("Bot blocked/removed in chat=%s; deactivating space", space.chat_id)
-            await self._db.update_space(space.chat_id, is_active=0)
-            return False
-        except TelegramBadRequest as exc:
-            if space.thread_id is not None and "thread" in str(exc).lower():
-                logger.info("Clearing invalid thread_id for chat=%s", space.chat_id)
-                await self._db.update_space(space.chat_id, thread_id=None)
-                kwargs.pop("message_thread_id", None)
-                try:
-                    await self._bot.send_message(**kwargs)  # type: ignore[arg-type]
-                    return True
-                except TelegramAPIError:
+            except TelegramRetryAfter as exc:
+                self._retry_after[chat_id] = monotonic() + exc.retry_after
+                return False
+            except TelegramBadRequest as exc:
+                if thread_id is None or "thread" not in str(exc).lower():
+                    logger.warning("Cannot send reminder in chat %s: %s", chat_id, exc)
                     return False
-            logger.warning("TelegramBadRequest for chat=%s: %s", space.chat_id, exc)
-            return False
-        except TelegramAPIError as exc:
-            logger.warning("Unexpected send failure for chat=%s: %s", space.chat_id, exc)
-            return False
+                await self._db.update_space(chat_id, thread_id=None)
+                thread_id = None
+            except TelegramAPIError as exc:
+                logger.warning("Reminder delivery failed for chat %s: %s", chat_id, exc)
+                return False
+        return False

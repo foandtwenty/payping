@@ -10,7 +10,6 @@ from aiogram.exceptions import TelegramForbiddenError
 from aiogram.methods import SendMessage
 
 from payping.db import Database
-from payping.handlers import register_routers
 from payping.models import BillingPeriod
 from payping.scheduler import ReminderScheduler
 
@@ -178,10 +177,161 @@ async def test_scheduler_skips_same_day_ping_for_newly_created_sub(tmp_path: Pat
         await db.close()
 
 
-def test_dispatcher_registers_my_chat_member() -> None:
-    dp = Dispatcher()
-    register_routers(dp)
-    used = dp.resolve_used_update_types()
+def test_dispatcher_registers_my_chat_member(dispatcher: Dispatcher) -> None:
+    used = dispatcher.resolve_used_update_types()
     assert "message" in used
     assert "callback_query" in used
     assert "my_chat_member" in used
+
+
+async def test_parallel_schedulers_split_large_batches_and_retry(db):
+    import asyncio
+
+    space = await db.ensure_space(42, "private")
+    for idx in range(14):
+        await db.create_subscription(
+            chat_id=space.chat_id,
+            created_by_user_id=42,
+            created_by_name="А",
+            name=f"№{idx} <дом>",
+            amount_minor=2000,
+            currency="USD",
+            billing_period="monthly",
+            next_billing_date=date(2027, 1, 31),
+            anchor_day=31,
+            remind_days=[0],
+            note="&" * 200,
+            payment_method="💳" * 80,
+        )
+    await db.conn.execute("UPDATE subscriptions SET created_at='2027-01-01T10:00:00+00:00'")
+    bot = FakeBot()
+    workers = [ReminderScheduler(bot, db) for _ in range(2)]
+    now = datetime(2027, 1, 31, 8, tzinfo=UTC)
+    ticks = await asyncio.gather(*(worker.run_once(now) for worker in workers))
+    assert min(ticks) == 0 and max(ticks) == len(bot.sent) > 1
+    assert all(len(msg["text"].encode("utf-16-le")) <= 8192 for msg in bot.sent)
+    assert all("&lt;дом&gt;" in msg["text"] for msg in bot.sent)
+    assert sum(msg["text"].count("&lt;дом&gt;") for msg in bot.sent) == 14
+    await db.update_space(42, timezone="UTC")
+    assert await workers[0].run_once(datetime(2027, 1, 31, 12, tzinfo=UTC)) == 0
+
+
+@pytest.mark.parametrize("period", ["monthly", "once"])
+async def test_snooze_across_local_midnight_keeps_original_occurrence(db, period):
+    await db.ensure_space(42, "private")
+    sub = await db.create_subscription(
+        chat_id=42,
+        created_by_user_id=42,
+        created_by_name="А",
+        name="Дом",
+        amount_minor=100,
+        currency="RUB",
+        billing_period=period,
+        next_billing_date=date(2027, 1, 31),
+        anchor_day=31,
+        remind_days=[],
+    )
+    fire = datetime(2027, 1, 31, 22, tzinfo=UTC)  # 01:00 on February 1 in Moscow
+    await db.add_snooze(sub.id, 42, fire)
+    bot = FakeBot()
+    scheduler = ReminderScheduler(bot, db)
+    assert await scheduler.run_once(fire) == 1
+    assert await scheduler.run_once(fire) == 0
+    assert "31 января" in bot.sent[0]["text"]
+    assert not (await db.get_subscription(sub.id)).is_paused
+    await scheduler.run_once(datetime(2027, 2, 2, 3, tzinfo=UTC))
+    rolled = await db.get_subscription(sub.id)
+    assert rolled.is_paused if period == "once" else rolled.next_billing_date == date(2027, 2, 28)
+
+
+async def test_rate_limit_does_not_block_other_spaces_and_promo_has_no_payment_button(
+    db, monkeypatch
+):
+    from aiogram.exceptions import TelegramRetryAfter
+
+    clock = [1000.0]
+    monkeypatch.setattr("payping.scheduler.monotonic", lambda: clock[0])
+    now = datetime(2027, 3, 10, 9, tzinfo=UTC)
+    for chat_id in (1, 2):
+        await db.ensure_space(chat_id, "private")
+        await db.create_subscription(
+            chat_id=chat_id,
+            created_by_user_id=chat_id,
+            created_by_name="А",
+            name="Дом",
+            amount_minor=100,
+            currency="RUB",
+            billing_period="monthly",
+            next_billing_date=date(2027, 3, 20),
+            anchor_day=20,
+            remind_days=[],
+            promo_end_date=date(2027, 3, 13),
+        )
+    await db.conn.execute("UPDATE subscriptions SET created_at='2027-01-01T10:00:00+00:00'")
+
+    class BusyBot(FakeBot):
+        async def send_message(self, **kwargs):
+            if kwargs["chat_id"] == 1 and clock[0] < 1100:
+                raise TelegramRetryAfter(
+                    method=SendMessage(chat_id=1, text="x"),
+                    message="Flood control",
+                    retry_after=100,
+                )
+            await super().send_message(**kwargs)
+
+    bot = BusyBot()
+    scheduler = ReminderScheduler(bot, db)
+    assert await scheduler.run_once(now) == 1
+    assert bot.sent[0]["chat_id"] == 2
+    assert await scheduler.run_once(now) == 0
+    clock[0] += 101
+    assert await scheduler.run_once(now) == 1
+    keyboard = bot.sent[-1]["reply_markup"].inline_keyboard
+    assert len(keyboard) == len(keyboard[0]) == 1
+    assert keyboard[0][0].callback_data.startswith("sub:view:")
+
+
+async def test_scheduler_migrates_then_handles_forbidden_on_retry(db):
+    from aiogram.exceptions import TelegramMigrateToChat
+
+    from payping.keyboards import totals_kb
+
+    old = await db.ensure_space(-1, "group")
+
+    class MigratedBot(FakeBot):
+        async def send_message(self, **kwargs):
+            if kwargs["chat_id"] == -1:
+                raise TelegramMigrateToChat(
+                    method=SendMessage(chat_id=-1, text="x"),
+                    message="migrated",
+                    migrate_to_chat_id=-100,
+                )
+            await super().send_message(**kwargs)
+
+    scheduler = ReminderScheduler(MigratedBot(fail_forbidden=True), db)
+    assert not await scheduler._send_safe(old, "Напоминание", totals_kb())
+    assert await db.get_space(-1) is None
+    assert not (await db.get_space(-100)).is_active
+
+
+async def test_payment_while_loading_due_snoozes_does_not_notify_next_cycle(db, monkeypatch):
+    now = datetime(2027, 1, 16, 10, tzinfo=UTC)
+    await db.ensure_space(42, "private")
+    sub = await db.create_subscription(
+        chat_id=42, created_by_user_id=42, created_by_name="А", name="Дом",
+        amount_minor=100, currency="RUB", billing_period="monthly",
+        next_billing_date=now.date(), anchor_day=16, remind_days=[],
+    )
+    await db.add_snooze(sub.id, 42, now)
+    original = db.list_due_snoozes
+
+    async def pay_after_query(now_utc):
+        due = await original(now_utc)
+        assert due
+        await db.pay_subscription(await db.get_subscription(sub.id), 42)
+        return due
+
+    monkeypatch.setattr(db, "list_due_snoozes", pay_after_query)
+    bot = FakeBot()
+    assert await ReminderScheduler(bot, db).run_once(now) == 0
+    assert not bot.sent

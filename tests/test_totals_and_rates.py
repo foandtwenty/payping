@@ -89,3 +89,78 @@ def test_compute_totals_multi_currency_portfolio() -> None:
     assert "Card B" in rendered
     assert format_money(749, "USD") == "7.49\u00a0$"
     assert format_money(2000, "USD") == "20\u00a0$"
+
+
+async def test_rate_outage_single_fetch_fallback_and_stale_cache(db):
+    import asyncio
+    from datetime import timedelta
+    from unittest.mock import AsyncMock
+
+    from payping.rates import FxRatesService
+
+    service = FxRatesService(db)
+    service._fetch_live_rates = AsyncMock(return_value=None)
+    snapshots = await asyncio.gather(*(service.get_rates() for _ in range(5)))
+    assert all(s.is_fallback for s in snapshots)
+    service._fetch_live_rates.assert_awaited_once()
+    old = FxRatesSnapshot("USD", {"USD": 1.0, "RUB": 80.0}, datetime.now(UTC) - timedelta(days=3))
+    await db.save_fx_rates(old)
+    service = FxRatesService(db)
+    service._fetch_live_rates = AsyncMock(return_value=None)
+    assert await service.get_rates() == old
+    assert await service.get_rates() == old
+    service._fetch_live_rates.assert_awaited_once()
+
+
+async def test_totals_pages_escape_and_retain_every_method(db):
+    from payping.formatting import format_totals_pages
+
+    today = date(2027, 2, 1)
+    subs = [
+        _make_sub(
+            i, "Дом", 100, "RUB", BillingPeriod.WEEKLY, date(2027, 1, 31), f"#{i} " + "<&>" * 25
+        )
+        for i in range(80)
+    ]
+    report = compute_totals(subs, "RUB", today, None)
+    assert report.upcoming_7d.count == 80
+    pages = format_totals_pages(report, await db.ensure_space(-10, "group", "<Дом>"))
+    assert len(pages) > 1
+    assert all(len(page.encode("utf-16-le")) <= 8192 for page in pages)
+    assert sum(page.count("&lt;&amp;&gt;") for page in pages) == 80 * 25
+
+
+async def test_invalid_cached_and_remote_rates_degrade_without_network(db, monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from payping.rates import FxRatesService
+
+    await db.conn.execute("INSERT INTO fx_rates VALUES ('USD', 'broken', 'broken')")
+    assert await db.get_fx_rates() is None
+    session = MagicMock()
+    session.__aenter__.return_value = session
+    response = MagicMock(status=200)
+    response.json = AsyncMock(
+        side_effect=[
+            ["unexpected"],
+            {"rates": {"USD": True}},
+            {"base_code": "EUR", "rates": {"USD": 1}},
+            {"rates": {"USD": 1, "RUB": 90, "EUR": float("inf"), "KZT": -1}},
+        ]
+    )
+    session.get.return_value.__aenter__.return_value = response
+    monkeypatch.setattr("payping.rates.aiohttp.ClientSession", lambda **kwargs: session)
+    service = FxRatesService(db)
+    for _ in range(3):
+        assert await service._fetch_live_rates() is None
+    assert (await service.get_rates()).rates == {"USD": 1.0, "RUB": 90.0}
+
+
+def test_calendar_horizon_and_monthly_rounding():
+    today = date(2027, 1, 1)
+    subs = [_make_sub(i, "Дом", 5, "RUB", "yearly", today, "Карта") for i in range(3)]
+    subs += [_make_sub(4, "Разово", 100, "RUB", "once", date(2027, 1, 8))]
+    report = compute_totals(subs, "RUB", today, None)
+    assert report.upcoming_7d.count == 3
+    assert report.upcoming_30d.count == 4
+    assert report.monthly_by_currency == report.by_payment_method["Карта"] == {"RUB": 1}

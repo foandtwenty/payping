@@ -6,7 +6,7 @@ import logging
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.fsm.storage.memory import MemoryStorage, SimpleEventIsolation
 from aiogram.fsm.strategy import FSMStrategy
 from aiogram.types import (
     BotCommand,
@@ -68,6 +68,7 @@ async def main() -> None:
 
     dp = Dispatcher(
         storage=MemoryStorage(),
+        events_isolation=SimpleEventIsolation(),
         fsm_strategy=FSMStrategy.USER_IN_TOPIC,
     )
     dp["db"] = db

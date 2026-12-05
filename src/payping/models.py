@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import json
+import sys
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from enum import StrEnum
@@ -73,14 +73,14 @@ TIMEZONE_PRESETS: tuple[tuple[str, str], ...] = (
     ("Москва (UTC+3)", "Europe/Moscow"),
     ("Минск (UTC+3)", "Europe/Minsk"),
     ("Алматы / Астана (UTC+5)", "Asia/Almaty"),
-    ("Белград / Берлин (UTC+1)", "Europe/Belgrade"),
+    ("Белград / Берлин", "Europe/Belgrade"),
     ("Тбилиси / Ереван (UTC+4)", "Asia/Tbilisi"),
     ("Дубай (UTC+4)", "Asia/Dubai"),
     ("Екатеринбург (UTC+5)", "Asia/Yekaterinburg"),
     ("Новосибирск (UTC+7)", "Asia/Novosibirsk"),
     ("Владивосток (UTC+10)", "Asia/Vladivostok"),
-    ("Лондон (UTC+0)", "Europe/London"),
-    ("Нью-Йорк (UTC-5)", "America/New_York"),
+    ("Лондон", "Europe/London"),
+    ("Нью-Йорк", "America/New_York"),
 )
 
 
@@ -156,10 +156,6 @@ class Subscription:
     def is_recurring(self) -> bool:
         return self.billing_period != BillingPeriod.ONCE
 
-    def remind_days_json(self) -> str:
-        return json.dumps(sorted(set(self.remind_days), reverse=True))
-
-
 @dataclass(slots=True)
 class SnoozedReminder:
     id: int
@@ -167,6 +163,17 @@ class SnoozedReminder:
     chat_id: int
     fire_at_utc: datetime
     fired: bool
+
+
+def validated_rates(raw: object, base: str) -> dict[str, float] | None:
+    if not isinstance(raw, dict):
+        return None
+    rates = {
+        code.upper(): float(rate)
+        for code, rate in raw.items()
+        if isinstance(code, str) and type(rate) in (int, float) and 0 < rate <= sys.float_info.max
+    }
+    return rates if rates.get(base.upper()) == 1 else None
 
 
 @dataclass(slots=True)

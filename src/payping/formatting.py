@@ -27,10 +27,14 @@ def esc(text: str) -> str:
     return html.escape(text, quote=False)
 
 
+def _money_html(amount: int, code: str) -> str:
+    return esc(format_money(amount, code))
+
+
 def _join_currency_map(by_currency: dict[str, int]) -> str:
     if not by_currency:
         return "0"
-    return " + ".join(format_money(val, cur) for cur, val in sorted(by_currency.items()))
+    return " + ".join(_money_html(val, cur) for cur, val in sorted(by_currency.items()))
 
 
 def format_home_text(
@@ -46,7 +50,7 @@ def format_home_text(
         header = (
             f"🔔 <b>{esc(bot_name)}</b> · чат «{esc(space.title or 'Группа')}»\n"
             f"<i>Общий трекер подписок и регулярных платежей. "
-            f"Бот не читает вашу переписку (Privacy Mode включён).</i>"
+            f"Добавляй платежи через личку или командой /add.</i>"
         )
     else:
         header = (
@@ -58,7 +62,7 @@ def format_home_text(
     lines = [header, ""]
 
     if not active and not paused:
-        lines.append("Пока платежей нет. Нажми <b>«➕ Добавить»</b> или отправь одной строкой:")
+        lines.append("Пока платежей нет. Нажми <b>«➕ Добавить платёж»</b> или отправь одной строкой:")
         lines.append("<code>/add ChatGPT 20$ 16</code>")
     else:
         lines.append(
@@ -72,7 +76,7 @@ def format_home_text(
                 d_left = days_until(sub.next_billing_date, today)
                 badge = "🔴" if d_left <= 0 else ("🟡" if d_left <= 3 else "•")
                 lines.append(
-                    f"{badge} <b>{esc(sub.name)}</b> — {format_money(sub.amount_minor, sub.currency)} "
+                    f"{badge} <b>{esc(sub.name)}</b> — {_money_html(sub.amount_minor, sub.currency)} "
                     f"· {format_date_ru(sub.next_billing_date, today)} "
                     f"<i>({format_days_left_ru(d_left)})</i>"
                 )
@@ -118,16 +122,16 @@ def format_list_text(
     lines.append("")
 
     for idx, sub in enumerate(chunk, start=start + 1):
-        money = format_money(sub.amount_minor, sub.currency)
+        money = _money_html(sub.amount_minor, sub.currency)
         period_s = PERIOD_SHORT_LABELS.get(sub.billing_period, sub.billing_period)
         if sub.is_paused:
-            lines.append(f"{idx}. ⏸ <b>{esc(sub.name)}</b> — {money}/{period_s} <i>(на паузе)</i>")
+            lines.append(f"{idx}. ⏸ <b>{esc(sub.name)}</b> — {money}/{esc(period_s)} <i>(на паузе)</i>")
         else:
             d_left = days_until(sub.next_billing_date, today)
             icon = "🔴" if d_left <= 0 else ("🟡" if d_left <= 2 else "▫️")
             extra = f" · {esc(sub.payment_method)}" if sub.payment_method else ""
             lines.append(
-                f"{idx}. {icon} <b>{esc(sub.name)}</b> — {money}/{period_s}\n"
+                f"{idx}. {icon} <b>{esc(sub.name)}</b> — {money}/{esc(period_s)}\n"
                 f"     📅 {format_date_ru(sub.next_billing_date, today)} "
                 f"<i>({format_days_left_ru(d_left)})</i>{extra}"
             )
@@ -143,7 +147,7 @@ def format_subscription_card(
     *,
     space_title: str | None = None,
 ) -> str:
-    status = "⏸ На паузе" if sub.is_paused else "✅ Активна"
+    status = "⏸ На паузе" if sub.is_paused else "✅ Активен"
     d_left = days_until(sub.next_billing_date, today)
     period_label = PERIOD_LABELS.get(sub.billing_period, sub.billing_period)
 
@@ -151,8 +155,8 @@ def format_subscription_card(
     if space_title:
         lines.append(f"👥 Чат: {esc(space_title)}")
     lines.append("")
-    lines.append(f"💰 Сумма: <b>{format_money(sub.amount_minor, sub.currency)}</b>")
-    lines.append(f"🔄 Период: {period_label}")
+    lines.append(f"💰 Сумма: <b>{_money_html(sub.amount_minor, sub.currency)}</b>")
+    lines.append(f"🔄 Период: {esc(period_label)}")
     lines.append(
         f"📅 Ближайшая оплата: <b>{format_date_ru(sub.next_billing_date, today, full=True)}</b> "
         f"<i>({format_days_left_ru(d_left)})</i>"
@@ -162,10 +166,10 @@ def format_subscription_card(
     if sub.payment_method:
         lines.append(f"💳 Способ оплаты: {esc(sub.payment_method)}")
     if sub.promo_end_date:
-        promo_line = f"🏷 Промо-цена до: <b>{format_date_ru(sub.promo_end_date, today, full=True)}</b>"
+        promo_line = f"🏷 Промо-цена до <b>{format_date_ru(sub.promo_end_date, today, full=True)}</b>"
         if sub.promo_after_amount_minor:
             promo_line += (
-                f" → потом {format_money(sub.promo_after_amount_minor, sub.currency)}"
+                f" → потом {_money_html(sub.promo_after_amount_minor, sub.currency)}"
             )
         lines.append(promo_line)
     if sub.note:
@@ -184,9 +188,9 @@ def format_draft_card(draft: dict[str, Any], today: date) -> str:
     lines.append("")
     lines.append(f"📌 Название: <b>{esc(draft['name'])}</b>")
     lines.append(
-        f"💰 Сумма: <b>{format_money(draft['amount_minor'], draft['currency'])}</b>"
+        f"💰 Сумма: <b>{_money_html(draft['amount_minor'], draft['currency'])}</b>"
     )
-    lines.append(f"🔄 Период: {period_label}")
+    lines.append(f"🔄 Период: {esc(period_label)}")
     lines.append(
         f"📅 Ближайшая оплата: <b>{format_date_ru(next_dt, today, full=True)}</b> "
         f"<i>({format_days_left_ru(d_left)})</i>"
@@ -200,7 +204,7 @@ def format_draft_card(draft: dict[str, Any], today: date) -> str:
         promo_line = f"🏷 Промо до: <b>{format_date_ru(p_dt, today, full=True)}</b>"
         if draft.get("promo_after_amount_minor"):
             promo_line += (
-                f" → потом {format_money(draft['promo_after_amount_minor'], draft['currency'])}"
+                f" → потом {_money_html(draft['promo_after_amount_minor'], draft['currency'])}"
             )
         lines.append(promo_line)
     if draft.get("note"):
@@ -209,7 +213,7 @@ def format_draft_card(draft: dict[str, Any], today: date) -> str:
     return "\n".join(lines)
 
 
-def format_totals_text(report: TotalsReport, space: Space) -> str:
+def format_totals_pages(report: TotalsReport, space: Space) -> list[str]:
     title = (
         f"📊 <b>Расходы чата «{esc(space.title or 'Группа')}»</b>"
         if space.is_group
@@ -220,7 +224,7 @@ def format_totals_text(report: TotalsReport, space: Space) -> str:
         and report.once_count == 0
         and report.paused_count == 0
     ):
-        return f"{title}\n\nПока нечего считать — добавь хотя бы один платёж через /add."
+        return [f"{title}\n\nПока нечего считать — добавь первый платёж через /add."]
 
     lines = [title, ""]
     lines.append(
@@ -235,8 +239,8 @@ def format_totals_text(report: TotalsReport, space: Space) -> str:
         for cur, m_val in report.monthly_by_currency.items():
             y_val = report.yearly_by_currency.get(cur, m_val * 12)
             lines.append(
-                f"• <b>{format_money(m_val, cur)}</b> / мес  "
-                f"<i>({format_money(y_val, cur)} / год)</i>"
+                f"• <b>{_money_html(m_val, cur)}</b> / мес  "
+                f"<i>({_money_html(y_val, cur)} / год)</i>"
             )
 
         if report.total_base_monthly is not None and report.total_base_yearly is not None:
@@ -250,18 +254,18 @@ def format_totals_text(report: TotalsReport, space: Space) -> str:
                 if report.rates_is_fallback:
                     rate_note = " <i>(ориентировочный офлайн-курс)</i>"
                 elif report.rates_date:
-                    rate_note = f" <i>(курс от {report.rates_date.strftime('%d.%m.%Y')})</i>"
+                    rate_note = f" <i>(курсы получены {report.rates_date.strftime('%d.%m.%Y')})</i>"
                 lines.append(
-                    f"💱 <b>Всего в {report.base_currency} ({currency_symbol(report.base_currency)}):</b>\n"
-                    f"≈ <b>{format_money(report.total_base_monthly, report.base_currency)}</b> / мес  ·  "
-                    f"≈ <b>{format_money(report.total_base_yearly, report.base_currency)}</b> / год"
+                    f"💱 <b>Всего в {esc(report.base_currency)} ({esc(currency_symbol(report.base_currency))}):</b>\n"
+                    f"≈ <b>{_money_html(report.total_base_monthly, report.base_currency)}</b> / мес  ·  "
+                    f"≈ <b>{_money_html(report.total_base_yearly, report.base_currency)}</b> / год"
                     f"{rate_note}"
                 )
         elif report.unconverted_currencies:
             lines.append("")
             lines.append(
-                f"<i>Не удалось пересчитать в {report.base_currency}: "
-                f"{', '.join(report.unconverted_currencies)}</i>"
+                f"<i>Не удалось пересчитать в {esc(report.base_currency)}: "
+                f"{esc(', '.join(report.unconverted_currencies))}</i>"
             )
 
     lines.append("")
@@ -287,7 +291,21 @@ def format_totals_text(report: TotalsReport, space: Space) -> str:
         for method, cur_map in report.by_payment_method.items():
             lines.append(f"• {esc(method)}: <b>{_join_currency_map(cur_map)}</b>")
 
-    return "\n".join(lines)
+    pages: list[str] = []
+    current = ""
+    for line in lines:
+        candidate = f"{current}\n{line}" if current else line
+        if current and len(candidate.encode("utf-16-le")) > 8192:
+            pages.append(current)
+            current = f"{title} · продолжение\n\n{line}"
+        else:
+            current = candidate
+    pages.append(current)
+    return pages
+
+
+def format_totals_text(report: TotalsReport, space: Space) -> str:
+    return format_totals_pages(report, space)[0]
 
 
 def format_settings_text(space: Space) -> str:
@@ -301,7 +319,7 @@ def format_settings_text(space: Space) -> str:
         "",
         f"🌍 Часовой пояс: <b>{esc(timezone_label(space.timezone))}</b>",
         f"⏰ Время напоминаний: <b>{space.reminder_hour:02d}:{space.reminder_minute:02d}</b>",
-        f"💱 Основная валюта: <b>{space.base_currency} ({currency_symbol(space.base_currency)})</b>",
+        f"💱 Основная валюта: <b>{esc(space.base_currency)} ({esc(currency_symbol(space.base_currency))})</b>",
     ]
     if space.is_group:
         policy_txt = (
@@ -309,7 +327,7 @@ def format_settings_text(space: Space) -> str:
             if space.group_edit_policy == "all"
             else "только администраторы"
         )
-        lines.append(f"👥 Кто может добавлять/удалять: <b>{policy_txt}</b>")
+        lines.append(f"👥 Кто может менять платежи: <b>{policy_txt}</b>")
         if space.thread_id is not None:
             lines.append(f"🧵 Тема для напоминаний: <b>привязана (#{space.thread_id})</b>")
     return "\n".join(lines)
@@ -338,8 +356,8 @@ def format_help_text(bot_name: str, *, is_group: bool) -> str:
                 "",
                 "<b>О приватности в группах:</b>",
                 (
-                    "У бота включён <b>Privacy Mode</b> — он не видит обычные сообщения в чате, "
-                    "только команды и нажатия на кнопки."
+                    "Чтобы бот получил команду в группе, выбери её в меню команд. "
+                    "Когда бот попросит ввести текст, ответь прямо на его сообщение."
                 ),
             ]
         )
@@ -376,7 +394,7 @@ def format_reminder_digest(items: list[DueReminderItem], today: date) -> str:
         lines.append("🔴 <b>Сегодня:</b>")
         for item in due_today:
             sub = item.sub
-            line = f"• <b>{esc(sub.name)}</b> — <b>{format_money(sub.amount_minor, sub.currency)}</b>"
+            line = f"• <b>{esc(sub.name)}</b> — <b>{_money_html(sub.amount_minor, sub.currency)}</b>"
             if sub.payment_method:
                 line += f" · {esc(sub.payment_method)}"
             lines.append(line)
@@ -391,7 +409,7 @@ def format_reminder_digest(items: list[DueReminderItem], today: date) -> str:
             when = format_days_left_ru(item.days_before)
             dt_s = format_date_ru(sub.next_billing_date, today)
             line = (
-                f"• <b>{esc(sub.name)}</b> — <b>{format_money(sub.amount_minor, sub.currency)}</b> "
+                f"• <b>{esc(sub.name)}</b> — <b>{_money_html(sub.amount_minor, sub.currency)}</b> "
                 f"({when}, {dt_s})"
             )
             if sub.payment_method:
@@ -408,13 +426,13 @@ def format_reminder_digest(items: list[DueReminderItem], today: date) -> str:
             when = format_days_left_ru(item.days_before)
             dt_s = format_date_ru(sub.promo_end_date, today) if sub.promo_end_date else ""
             after_txt = (
-                f" → станет <b>{format_money(sub.promo_after_amount_minor, sub.currency)}</b>"
+                f" → станет <b>{_money_html(sub.promo_after_amount_minor, sub.currency)}</b>"
                 if sub.promo_after_amount_minor
                 else ""
             )
             lines.append(
                 f"• <b>{esc(sub.name)}</b> ({when}, {dt_s}): "
-                f"сейчас {format_money(sub.amount_minor, sub.currency)}{after_txt}"
+                f"сейчас {_money_html(sub.amount_minor, sub.currency)}{after_txt}"
             )
 
     return "\n".join(lines)
@@ -425,7 +443,7 @@ def format_snooze_reminder(sub: Subscription, today: date) -> str:
     lines = [
         "⏰ <b>Отложенное напоминание</b>",
         "",
-        f"• <b>{esc(sub.name)}</b> — <b>{format_money(sub.amount_minor, sub.currency)}</b>",
+        f"• <b>{esc(sub.name)}</b> — <b>{_money_html(sub.amount_minor, sub.currency)}</b>",
         (
             f"📅 Оплата: {format_date_ru(sub.next_billing_date, today, full=True)} "
             f"<i>({format_days_left_ru(d_left)})</i>"

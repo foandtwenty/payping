@@ -68,3 +68,17 @@ def test_parse_timezone_utc_offset_sign_is_correct() -> None:
     assert parse_timezone_input("Алматы") == "Asia/Almaty"
     assert parse_timezone_input("Europe/Belgrade") == "Europe/Belgrade"
     assert parse_timezone_input("Mars/Olympus") is None
+
+
+def test_long_overdue_weekly_and_russian_intervals():
+    from payping.dates import format_remind_days_ru
+
+    current = date(1970, 1, 1)
+    today = date(2028, 12, 31)
+    next_date = roll_forward_to_date(current, BillingPeriod.WEEKLY, 1, today)
+    assert today <= next_date < today + timedelta(days=7)
+    assert (next_date - current).days % 7 == 0
+    assert format_remind_days_ru([111, 21, 22]) == "за 111 дней, за 22 дня, за 21 день"
+    assert parse_timezone_input("МСК+2") == "Etc/GMT-5"
+    for zone in ("/tmp", "../Europe", "UTC+17", "x" * 1000, "\0", "<b>"):
+        assert parse_timezone_input(zone) is None

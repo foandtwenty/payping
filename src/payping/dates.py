@@ -73,14 +73,24 @@ def roll_forward_to_date(
     anchor_day: int,
     reference_date: date,
 ) -> date:
-    if period == BillingPeriod.ONCE:
+    if current >= reference_date:
         return current
-    nxt = current
-    guard = 0
-    while nxt < reference_date and guard < 2000:
-        nxt = advance_billing_date(nxt, period, anchor_day)
-        guard += 1
-    return nxt
+    interval = {
+        BillingPeriod.WEEKLY: 7,
+        BillingPeriod.EVERY_28D: 28,
+        BillingPeriod.EVERY_30D: 30,
+    }.get(period)
+    if interval:
+        days = (reference_date - current).days
+        return current + timedelta(days=((days + interval - 1) // interval) * interval)
+    months = {BillingPeriod.MONTHLY: 1, BillingPeriod.QUARTERLY: 3, BillingPeriod.YEARLY: 12}.get(
+        period
+    )
+    if not months:
+        return current
+    elapsed = (reference_date.year - current.year) * 12 + reference_date.month - current.month
+    candidate = add_months(current, elapsed // months * months, anchor_day)
+    return candidate if candidate >= reference_date else add_months(candidate, months, anchor_day)
 
 
 def next_occurrence_for_day_of_month(day: int, today: date) -> date:
@@ -121,8 +131,8 @@ def format_remind_days_ru(days_list: list[int]) -> str:
     for d in sorted(set(days_list), reverse=True):
         if d == 0:
             parts.append("в день оплаты")
-        elif d == 1:
-            parts.append("за 1 день")
+        elif d % 10 == 1 and d % 100 != 11:
+            parts.append(f"за {d} день")
         elif 2 <= d % 10 <= 4 and not (12 <= d % 100 <= 14):
             parts.append(f"за {d} дня")
         else:
@@ -167,7 +177,7 @@ _CITY_ALIASES: dict[str, str] = {
 
 def parse_timezone_input(raw: str) -> str | None:
     text = raw.strip()
-    if not text:
+    if not text or len(text) > 128:
         return None
     low = text.lower()
     if low in _CITY_ALIASES:
@@ -177,7 +187,10 @@ def parse_timezone_input(raw: str) -> str | None:
     m = _UTC_OFFSET_RE.match(text)
     if m:
         sign, hours_s = m.group(1), m.group(2)
-        hours = int(hours_s)
+        offset = int(hours_s) * (1 if sign == "+" else -1)
+        if low.startswith(("мск", "msk")):
+            offset += 3
+        hours, sign = abs(offset), "+" if offset >= 0 else "-"
         if 0 <= hours <= 14:
             if hours == 0:
                 return "UTC"
@@ -187,14 +200,23 @@ def parse_timezone_input(raw: str) -> str | None:
             try:
                 ZoneInfo(zone)
                 return zone
-            except ZoneInfoNotFoundError:
+            except (ZoneInfoNotFoundError, ValueError, OSError):
                 return None
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9_+/-]+", text):
         return None
     try:
         ZoneInfo(text)
         return text
-    except ZoneInfoNotFoundError:
+    except (ZoneInfoNotFoundError, ValueError, OSError):
         return None
+
+
+def space_zone(tz_name: str) -> ZoneInfo:
+    try:
+        return ZoneInfo(tz_name)
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        return ZoneInfo("Europe/Moscow")
 
 
 def timezone_label(tz_name: str) -> str:
@@ -202,15 +224,15 @@ def timezone_label(tz_name: str) -> str:
         ("Москва (UTC+3)", "Europe/Moscow"),
         ("Минск (UTC+3)", "Europe/Minsk"),
         ("Алматы (UTC+5)", "Asia/Almaty"),
-        ("Белград (UTC+1)", "Europe/Belgrade"),
+        ("Белград", "Europe/Belgrade"),
         ("Тбилиси (UTC+4)", "Asia/Tbilisi"),
         ("Ереван (UTC+4)", "Asia/Yerevan"),
         ("Дубай (UTC+4)", "Asia/Dubai"),
         ("Екатеринбург (UTC+5)", "Asia/Yekaterinburg"),
         ("Новосибирск (UTC+7)", "Asia/Novosibirsk"),
         ("Владивосток (UTC+10)", "Asia/Vladivostok"),
-        ("Лондон (UTC+0)", "Europe/London"),
-        ("Нью-Йорк (UTC-5)", "America/New_York"),
+        ("Лондон", "Europe/London"),
+        ("Нью-Йорк", "America/New_York"),
     ):
         if tz_name == preset:
             return label

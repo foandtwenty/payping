@@ -1,19 +1,22 @@
 from __future__ import annotations
 
+import asyncio
 import logging
+import math
 from collections import defaultdict
 from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING
 
 import aiohttp
 
-from payping.dates import advance_billing_date
+from payping.dates import advance_billing_date, roll_forward_to_date
 from payping.models import (
     BillingPeriod,
     FxRatesSnapshot,
     Subscription,
     TotalsReport,
     UpcomingBucket,
+    validated_rates,
 )
 
 if TYPE_CHECKING:
@@ -45,11 +48,23 @@ FALLBACK_USD_RATES: dict[str, float] = {
 class FxRatesService:
     def __init__(self, db: Database) -> None:
         self._db = db
+        self._lock = asyncio.Lock()
+        self._retry_after = datetime.min.replace(tzinfo=UTC)
         self._memory_cache: FxRatesSnapshot | None = None
 
     async def get_rates(self) -> FxRatesSnapshot:
+        async with self._lock:
+            return await self._refresh()
+
+    async def _refresh(self) -> FxRatesSnapshot:
         now = datetime.now(UTC)
-        if self._memory_cache and (now - self._memory_cache.fetched_at_utc) < FX_CACHE_TTL:
+        if self._memory_cache and (
+            now < self._retry_after
+            or (
+                not self._memory_cache.is_fallback
+                and now - self._memory_cache.fetched_at_utc < FX_CACHE_TTL
+            )
+        ):
             return self._memory_cache
 
         cached = await self._db.get_fx_rates("USD")
@@ -63,16 +78,14 @@ class FxRatesService:
             self._memory_cache = fetched
             return fetched
 
-        if cached is not None:
-            self._memory_cache = cached
-            return cached
-
-        return FxRatesSnapshot(
+        self._retry_after = now + timedelta(minutes=5)
+        self._memory_cache = cached or FxRatesSnapshot(
             base="USD",
             rates=dict(FALLBACK_USD_RATES),
             fetched_at_utc=now,
             is_fallback=True,
         )
+        return self._memory_cache
 
     async def _fetch_live_rates(self) -> FxRatesSnapshot | None:
         timeout = aiohttp.ClientTimeout(total=8)
@@ -85,14 +98,11 @@ class FxRatesService:
                     logger.warning("FX API returned status %s", resp.status)
                     return None
                 payload = await resp.json()
-                raw_rates = payload.get("rates")
-                if not isinstance(raw_rates, dict) or "USD" not in raw_rates:
+                if not isinstance(payload, dict) or payload.get("base_code", "USD") != "USD":
                     return None
-                rates = {
-                    str(k).upper(): float(v)
-                    for k, v in raw_rates.items()
-                    if isinstance(v, (int, float)) and v > 0
-                }
+                rates = validated_rates(payload.get("rates"), "USD")
+                if rates is None:
+                    return None
                 return FxRatesSnapshot(
                     base="USD",
                     rates=rates,
@@ -119,7 +129,8 @@ def convert_minor(
     if not src_rate or not dst_rate:
         return None
     usd_value = amount_minor / src_rate
-    return round(usd_value * dst_rate)
+    converted = usd_value * dst_rate
+    return round(converted) if math.isfinite(converted) else None
 
 
 def yearly_equivalent_minor(amount_minor: int, period: str) -> int:
@@ -138,21 +149,16 @@ def yearly_equivalent_minor(amount_minor: int, period: str) -> int:
     return 0
 
 
-def monthly_equivalent_minor(amount_minor: int, period: str) -> int:
-    yearly = yearly_equivalent_minor(amount_minor, period)
-    return round(yearly / 12)
-
-
 def _accumulate_upcoming(
     sub: Subscription,
     today: date,
     horizon_days: int,
     bucket: UpcomingBucket,
 ) -> None:
-    end_date = today + timedelta(days=horizon_days)
+    end_date = today + timedelta(days=horizon_days - 1)
     cur = sub.next_billing_date
     if cur < today:
-        return
+        cur = roll_forward_to_date(cur, sub.billing_period, sub.anchor_day, today)
     if not sub.is_recurring:
         if today <= cur <= end_date:
             bucket.count += 1
@@ -167,7 +173,10 @@ def _accumulate_upcoming(
             bucket.by_currency[sub.currency] = (
                 bucket.by_currency.get(sub.currency, 0) + sub.amount_minor
             )
-        cur = advance_billing_date(cur, sub.billing_period, sub.anchor_day)
+        following = advance_billing_date(cur, sub.billing_period, sub.anchor_day)
+        if following <= cur:
+            break
+        cur = following
         guard += 1
 
 
@@ -178,7 +187,6 @@ def compute_totals(
     fx: FxRatesSnapshot | None,
 ) -> TotalsReport:
     yearly_by_currency: dict[str, int] = defaultdict(int)
-    monthly_by_currency: dict[str, int] = defaultdict(int)
     upcoming_7d = UpcomingBucket()
     upcoming_30d = UpcomingBucket()
     method_labels: dict[str, str] = {}
@@ -202,15 +210,14 @@ def compute_totals(
 
         active_recurring_count += 1
         y_minor = yearly_equivalent_minor(sub.amount_minor, sub.billing_period)
-        m_minor = round(y_minor / 12)
         yearly_by_currency[sub.currency] += y_minor
-        monthly_by_currency[sub.currency] += m_minor
 
         if sub.payment_method.strip():
             key = sub.payment_method.strip().lower()
             method_labels.setdefault(key, sub.payment_method.strip())
-            method_totals[key][sub.currency] += m_minor
+            method_totals[key][sub.currency] += y_minor
 
+    monthly_by_currency = {cur: round(value / 12) for cur, value in yearly_by_currency.items()}
     unconverted: list[str] = []
     total_base_yearly: int | None = None
     total_base_monthly: int | None = None
@@ -235,7 +242,7 @@ def compute_totals(
         total_base_monthly = 0
 
     by_payment_method = {
-        method_labels[k]: dict(sorted(v.items()))
+        method_labels[k]: {cur: round(value / 12) for cur, value in sorted(v.items())}
         for k, v in method_totals.items()
     }
 

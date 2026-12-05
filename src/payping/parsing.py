@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
-from payping.dates import clamp_day, next_occurrence_for_day_of_month
+from payping.dates import next_occurrence_for_day_of_month
 from payping.models import BillingPeriod, default_remind_days
 
 CURRENCY_ALIASES: dict[str, str] = {
@@ -165,7 +165,7 @@ _AMOUNT_RE = re.compile(
     r"^\s*([^\d\s.,-]+)?\s*(\d+(?:[\s\u00a0]\d{3})*(?:[.,]\d{1,2})?)\s*([^\d\s]+)?\s*$"
 )
 _ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{1,2})-(\d{1,2})$")
-_DMY_DATE_RE = re.compile(r"^(\d{1,2})[./-](\d{1,2})(?:[./-](\d{2,4}))?$")
+_DMY_DATE_RE = re.compile(r"^(\d{1,2})[./-](\d{1,2})(?:[./-](\d{2}|\d{4}))?$")
 _DAY_ONLY_RE = re.compile(r"^(\d{1,2})(?:-?(?:го|е|ое))?(?:\s+числ[ао])?$", re.IGNORECASE)
 _DAY_MONTH_TEXT_RE = re.compile(r"^(\d{1,2})\s+([а-яёa-z]+)\.?(?:\s+(\d{4}))?(?:\s*г\.?)?$", re.IGNORECASE)
 
@@ -191,7 +191,9 @@ def _decimal_to_minor(num_str: str) -> int | None:
 
 def parse_amount_and_currency(text: str) -> tuple[int, str | None] | None:
     """Parse '20 $', '$7.49', '990 ₸', '1 200,50 руб', or bare '650'."""
-    m = _AMOUNT_RE.match(text)
+    if len(text) > 80:
+        return None
+    m = _AMOUNT_RE.fullmatch(text)
     if not m:
         return None
     prefix, num_part, suffix = m.group(1), m.group(2), m.group(3)
@@ -210,6 +212,19 @@ def parse_amount_and_currency(text: str) -> tuple[int, str | None] | None:
     if minor is None:
         return None
     return minor, currency
+
+
+def _next_calendar_date(today: date, month: int, day: int) -> tuple[date, int] | None:
+    for year in range(today.year, min(9999, today.year + 8) + 1):
+        try:
+            candidate = date(year, month, day)
+        except ValueError:
+            if (month, day) != (2, 29):
+                return None
+            continue
+        if candidate >= today:
+            return candidate, day
+    return None
 
 
 def parse_date_input(text: str, today: date) -> tuple[date, int] | None:
@@ -255,10 +270,7 @@ def parse_date_input(text: str, today: date) -> tuple[date, int] | None:
             except ValueError:
                 return None
             return parsed, parsed.day
-        candidate = clamp_day(today.year, month, day)
-        if candidate < today:
-            candidate = clamp_day(today.year + 1, month, day)
-        return candidate, day
+        return _next_calendar_date(today, month, day)
 
     m_day = _DAY_ONLY_RE.match(raw)
     if m_day:
@@ -284,10 +296,7 @@ def parse_date_input(text: str, today: date) -> tuple[date, int] | None:
             except ValueError:
                 return None
             return parsed, parsed.day
-        candidate = clamp_day(today.year, month, day)
-        if candidate < today:
-            candidate = clamp_day(today.year + 1, month, day)
-        return candidate, day
+        return _next_calendar_date(today, month, day)
 
     return None
 
@@ -302,7 +311,7 @@ def parse_remind_days(text: str) -> list[int] | None:
         return None
     result: set[int] = set()
     for p in parts:
-        if not p.isdigit():
+        if not (p.isascii() and p.isdecimal() and len(p) <= 3):
             return None
         val = int(p)
         if not (0 <= val <= 365):
@@ -323,87 +332,41 @@ class QuickAddDraft:
     payment_method: str = ""
 
 
-def _parse_single_amount_token(token: str) -> tuple[int, str | None] | None:
-    if not any(ch.isdigit() for ch in token):
-        return None
-    return parse_amount_and_currency(token)
-
-
 def parse_quick_add(text: str, today: date, default_currency: str) -> QuickAddDraft | None:
-    """Parse one-liner: 'ChatGPT 20$ 16', 'Spotify Duo 7.49 USD 18.12 Visa 4029'."""
-    tokens = text.strip().split()
-    if len(tokens) < 3:
-        return None
-
-    # Find the amount token (must appear after at least 1 name token).
-    amount_idx: int | None = None
-    amount_minor: int | None = None
-    currency: str | None = None
-
-    # Prefer a token that explicitly contains a currency or is followed by a currency word.
-    for idx in range(1, len(tokens)):
-        parsed = _parse_single_amount_token(tokens[idx])
-        if parsed is None:
-            continue
-        minor, cur = parsed
-        if cur is not None:
-            amount_idx, amount_minor, currency = idx, minor, cur
+    """Find a complete amount/date pair so numbers in a service name stay in its name."""
+    tokens = text.split()
+    best_score = None
+    best_match = None
+    for idx in range(1, len(tokens) - 1):
+        name = " ".join(tokens[:idx])
+        if len(name) > 80:
             break
-        if idx + 1 < len(tokens) and _normalize_currency(tokens[idx + 1]) is not None:
-            amount_idx = idx
-            amount_minor = minor
-            currency = _normalize_currency(tokens[idx + 1])
-            break
-
-    # Fallback: first numeric token after name (excluding date-like tokens with 2 dots or slash)
-    if amount_idx is None:
-        for idx in range(1, len(tokens) - 1):
-            tok = tokens[idx]
-            if "/" in tok or "-" in tok or tok.count(".") > 1:
+        for width in range(min(5, len(tokens) - idx - 1), 0, -1):
+            parsed = parse_amount_and_currency(" ".join(tokens[idx : idx + width]))
+            if parsed is None:
                 continue
-            parsed = _parse_single_amount_token(tok)
-            if parsed is not None:
-                amount_idx, amount_minor, currency = idx, parsed[0], None
+            minor, currency = parsed
+            cursor = idx + width
+            for span in (3, 2, 1):
+                if cursor + span > len(tokens):
+                    continue
+                parsed_date = parse_date_input(" ".join(tokens[cursor : cursor + span]), today)
+                if parsed_date is None:
+                    continue
+                # A mistyped explicit year/month must not become a payment method.
+                rest = tokens[cursor + span :]
+                if rest and (
+                    rest[0].lower() in MONTH_NAMES_RU or (span == 2 and rest[0].isdecimal())
+                ):
+                    continue
+                score = (currency is not None, not rest or not rest[0].isdecimal(), -idx, width)
+                if best_score is None or score > best_score:
+                    best_score = score
+                    best_match = (name, minor, currency or default_currency, parsed_date, rest)
                 break
-
-    if amount_idx is None or amount_minor is None:
+    if best_match is None:
         return None
-
-    name = " ".join(tokens[:amount_idx]).strip()
-    if not name or len(name) > 80:
-        return None
-
-    cursor = amount_idx + 1
-    if currency is not None and _parse_single_amount_token(tokens[amount_idx])[1] is None:  # type: ignore[index]
-        cursor += 1
-    elif currency is None and cursor < len(tokens):
-        next_cur = _normalize_currency(tokens[cursor])
-        if next_cur is not None:
-            currency = next_cur
-            cursor += 1
-
-    final_currency = currency or default_currency
-
-    if cursor >= len(tokens):
-        return None
-
-    # Try parsing date from 3 tokens ("19 ноября 2027"), 2 tokens ("16 декабря"), or 1 token ("16", "16.12")
-    parsed_date: tuple[date, int] | None = None
-    date_consumed = 0
-    for span in (3, 2, 1):
-        if cursor + span <= len(tokens):
-            candidate = " ".join(tokens[cursor : cursor + span])
-            res = parse_date_input(candidate, today)
-            if res is not None:
-                parsed_date = res
-                date_consumed = span
-                break
-
-    if parsed_date is None:
-        return None
-
-    next_date, anchor_day = parsed_date
-    rest = tokens[cursor + date_consumed :]
+    name, amount_minor, final_currency, (next_date, anchor_day), rest = best_match
 
     period = BillingPeriod.MONTHLY
     note_tokens: list[str] = []

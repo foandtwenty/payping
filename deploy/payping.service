@@ -25,7 +25,8 @@ ProtectControlGroups=yes
 RestrictRealtime=yes
 RestrictNamespaces=yes
 LockPersonality=yes
-ReadWritePaths=/var/lib/payping
+StateDirectory=payping
+Environment=DB_PATH=/var/lib/payping/payping.db
 UMask=0077
 
 [Install]

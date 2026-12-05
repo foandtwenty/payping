@@ -9,14 +9,14 @@ from payping.models import Space
 
 logger = logging.getLogger(__name__)
 
-_MEMBER_STATUSES = {"creator", "administrator", "member", "restricted"}
+_MEMBER_STATUSES = {"creator", "administrator", "member"}
 _ADMIN_STATUSES = {"creator", "administrator"}
 
 
 async def is_group_member(bot: Bot, chat_id: int, user_id: int) -> bool:
     try:
         member = await bot.get_chat_member(chat_id, user_id)
-        return member.status in _MEMBER_STATUSES
+        return member.status in _MEMBER_STATUSES or (member.status == "restricted" and member.is_member)
     except TelegramAPIError as exc:
         logger.warning("get_chat_member failed for chat=%s user=%s: %s", chat_id, user_id, exc)
         return False
@@ -33,7 +33,7 @@ async def is_group_admin(bot: Bot, chat_id: int, user_id: int) -> bool:
 
 async def can_edit_space(bot: Bot, space: Space, user_id: int) -> bool:
     if not space.is_group:
-        return True
+        return space.chat_type == "private" and space.chat_id == user_id
     if space.group_edit_policy == "admins":
         return await is_group_admin(bot, space.chat_id, user_id)
-    return await is_group_member(bot, space.chat_id, user_id)
+    return space.group_edit_policy == "all" and await is_group_member(bot, space.chat_id, user_id)

@@ -103,3 +103,95 @@ async def test_fx_rates_roundtrip(tmp_path: Path) -> None:
         assert loaded.rates["RUB"] == 95.5
     finally:
         await db.close()
+
+
+async def test_payment_is_atomic_and_cancels_pending_snooze(db):
+    import asyncio
+    import sqlite3
+
+    space = await db.ensure_space(-1, "group")
+    sub = await db.create_subscription(
+        chat_id=space.chat_id,
+        created_by_user_id=1,
+        created_by_name="А",
+        name="Дом",
+        currency="RUB",
+        amount_minor=100,
+        billing_period="monthly",
+        next_billing_date=date(2028, 1, 31),
+        anchor_day=31,
+        remind_days=[0],
+    )
+    now = datetime.now(UTC)
+    assert await db.add_snooze(sub.id, 123, now) is None
+    await db.add_snooze(sub.id, space.chat_id, now)
+    await db.add_snooze(sub.id, space.chat_id, now)
+    assert len(await db.list_due_snoozes(now)) == 1
+    sub = await db.get_subscription(sub.id)
+    await db.conn.execute("""
+        CREATE TRIGGER fail_payment BEFORE INSERT ON payment_history
+        BEGIN SELECT RAISE(ABORT, 'test rollback'); END
+    """)
+    with pytest.raises(sqlite3.IntegrityError):
+        await db.pay_subscription(sub, 1)
+    assert await db.get_subscription(sub.id) == sub
+    assert len(await db.list_due_snoozes(now)) == 1
+    await db.conn.execute("DROP TRIGGER fail_payment")
+    results = await asyncio.gather(db.pay_subscription(sub, 1), db.pay_subscription(sub, 2))
+    assert sum(result is not None for result in results) == 1
+    assert (await db.get_subscription(sub.id)).next_billing_date == date(2028, 2, 29)
+    assert await db.list_due_snoozes(now) == []
+    async with db.conn.execute("SELECT COUNT(*) FROM payment_history") as cur:
+        assert (await cur.fetchone())[0] == 1
+
+
+async def test_concurrent_space_creation_and_migration_into_existing_group(db):
+    import asyncio
+
+    spaces = await asyncio.gather(*(db.ensure_space(-42, "group", "Дом") for _ in range(8)))
+    assert len({space.invite_token for space in spaces}) == 1
+    await db.update_space(-42, group_edit_policy="admins", timezone="UTC", base_currency="USD")
+    await db.ensure_space(-88, "supergroup", "Новый дом")
+    for chat_id in (-42, -88):
+        sub = await db.create_subscription(
+            chat_id=chat_id,
+            created_by_user_id=1,
+            created_by_name="А",
+            name="Дом",
+            currency="RUB",
+            amount_minor=100,
+            billing_period="monthly",
+            next_billing_date=date(2028, 1, 31),
+            anchor_day=31,
+            remind_days=[0],
+        )
+        await db.pay_subscription(sub, 1)
+        await db.add_snooze(sub.id, chat_id, datetime.now(UTC))
+    await asyncio.gather(db.migrate_chat(-42, -88), db.migrate_chat(-42, -88))
+    assert await db.get_space(-42) is None
+    dest = await db.get_space_by_token(spaces[0].invite_token)
+    assert (dest.chat_id, dest.group_edit_policy, dest.timezone, dest.base_currency) == (
+        -88,
+        "admins",
+        "UTC",
+        "USD",
+    )
+    assert len(await db.list_subscriptions(-88)) == 2
+    for table in ("payment_history", "snoozed_reminders"):
+        async with db.conn.execute(f"SELECT chat_id FROM {table}") as cur:
+            assert [row[0] for row in await cur.fetchall()] == [-88, -88]
+    async with db.conn.execute("PRAGMA foreign_key_check") as cur:
+        assert not await cur.fetchall()
+
+
+async def test_in_memory_database_transactions_and_worker_lock():
+    db = Database(Path(":memory:"))
+    await db.connect()
+    try:
+        await db.ensure_space(-1, "group")
+        await db.migrate_chat(-1, -2)
+        assert await db.get_space(-2) is not None
+        async with db.scheduler_slot() as first, db.scheduler_slot() as second:
+            assert first and not second
+    finally:
+        await db.close()

@@ -4,12 +4,17 @@ from aiogram import Bot, F, Router
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, ForceReply, Message
+from aiogram.types import CallbackQuery, Message
 
 from payping.dates import parse_timezone_input, timezone_label
 from payping.db import Database
-from payping.formatting import format_settings_text
-from payping.handlers.helpers import ensure_chat_space, get_bot_username, safe_edit_or_send
+from payping.formatting import esc, format_settings_text
+from payping.handlers.helpers import (
+    ensure_chat_space,
+    get_bot_username,
+    input_prompt,
+    safe_edit_or_send,
+)
 from payping.keyboards import base_currency_kb, reminder_hour_kb, settings_kb, timezone_kb
 from payping.permissions import can_edit_space, is_group_admin
 
@@ -26,7 +31,7 @@ async def cmd_settings(message: Message, db: Database, bot: Bot) -> None:
     username = await get_bot_username(bot)
     await message.answer(
         format_settings_text(space),
-        reply_markup=settings_kb(space, username),
+        reply_markup=settings_kb(space, username, is_forum=bool(message.chat.is_forum)),
     )
 
 
@@ -41,7 +46,7 @@ async def cb_settings(call: CallbackQuery, state: FSMContext, db: Database, bot:
     await safe_edit_or_send(
         call,
         format_settings_text(space),
-        reply_markup=settings_kb(space, username),
+        reply_markup=settings_kb(space, username, is_forum=bool(call.message.chat.is_forum)),
     )
     await call.answer()
 
@@ -52,12 +57,12 @@ async def cb_tz_menu(call: CallbackQuery, db: Database, bot: Bot) -> None:
         await call.answer()
         return
     space = await ensure_chat_space(db, call.message)
-    if call.from_user and not await can_edit_space(bot, space, call.from_user.id):
-        await call.answer("Только администраторы могут менять настройки чата", show_alert=True)
+    if not await can_edit_space(bot, space, call.from_user.id):
+        await call.answer("Нет прав менять настройки этого чата.", show_alert=True)
         return
     await safe_edit_or_send(
         call,
-        f"🌍 <b>Часовой пояс</b>\nСейчас: <b>{timezone_label(space.timezone)}</b>\n\nВыбери из списка или введи свой:",
+        f"🌍 <b>Часовой пояс</b>\nСейчас: <b>{esc(timezone_label(space.timezone))}</b>\n\nВыбери из списка или введи свой:",
         reply_markup=timezone_kb(),
     )
     await call.answer()
@@ -70,7 +75,7 @@ async def cb_tz_pick(call: CallbackQuery, db: Database, bot: Bot) -> None:
         return
     tz = (call.data or "").removeprefix("set:tzp:")
     space = await ensure_chat_space(db, call.message)
-    if call.from_user and not await can_edit_space(bot, space, call.from_user.id):
+    if not await can_edit_space(bot, space, call.from_user.id):
         await call.answer("Нет прав", show_alert=True)
         return
     updated = await db.update_space(space.chat_id, timezone=tz)
@@ -79,29 +84,30 @@ async def cb_tz_pick(call: CallbackQuery, db: Database, bot: Bot) -> None:
         await safe_edit_or_send(
             call,
             format_settings_text(updated),
-            reply_markup=settings_kb(updated, username),
+            reply_markup=settings_kb(updated, username, is_forum=bool(call.message.chat.is_forum)),
         )
     await call.answer("Часовой пояс сохранён")
 
 
 @router.callback_query(F.data == "set:tz_custom")
-async def cb_tz_custom(call: CallbackQuery, state: FSMContext, db: Database) -> None:
+async def cb_tz_custom(call: CallbackQuery, state: FSMContext, db: Database, bot: Bot) -> None:
     if not isinstance(call.message, Message):
         await call.answer()
         return
     space = await ensure_chat_space(db, call.message)
+    if not await can_edit_space(bot, space, call.from_user.id):
+        await call.answer("Нет прав менять настройки чата.", show_alert=True)
+        return
     await state.set_state(SettingsStates.custom_timezone)
-    force = ForceReply(selective=True) if space.is_group else None
-    await call.message.answer(
+    await input_prompt(call, state,
         "🌍 Напиши город или смещение UTC, например:\n"
         "<code>UTC+3</code>, <code>UTC+5</code>, <code>Белград</code> или <code>Europe/Berlin</code>.\n"
         "Отмена — /cancel.",
-        reply_markup=force,
     )
     await call.answer()
 
 
-@router.message(SettingsStates.custom_timezone, F.text)
+@router.message(SettingsStates.custom_timezone, F.text, ~F.text.startswith("/"))
 async def msg_tz_custom(
     message: Message,
     state: FSMContext,
@@ -110,7 +116,7 @@ async def msg_tz_custom(
 ) -> None:
     parsed = parse_timezone_input(message.text or "")
     if parsed is None:
-        await message.answer(
+        await input_prompt(message, state,
             "Не нашёл такой часовой пояс. Попробуй <code>UTC+3</code>, <code>Алматы</code> "
             "или IANA-формат <code>Europe/Belgrade</code>."
         )
@@ -122,7 +128,7 @@ async def msg_tz_custom(
     if updated:
         await message.answer(
             "✅ Часовой пояс обновлён!\n\n" + format_settings_text(updated),
-            reply_markup=settings_kb(updated, username),
+            reply_markup=settings_kb(updated, username, is_forum=bool(message.chat.is_forum)),
         )
 
 
@@ -132,13 +138,13 @@ async def cb_time_menu(call: CallbackQuery, db: Database, bot: Bot) -> None:
         await call.answer()
         return
     space = await ensure_chat_space(db, call.message)
-    if call.from_user and not await can_edit_space(bot, space, call.from_user.id):
-        await call.answer("Только администраторы могут менять настройки чата", show_alert=True)
+    if not await can_edit_space(bot, space, call.from_user.id):
+        await call.answer("Нет прав менять настройки этого чата.", show_alert=True)
         return
     await safe_edit_or_send(
         call,
         f"⏰ <b>Время напоминаний</b>\nСейчас: <b>{space.reminder_hour:02d}:{space.reminder_minute:02d}</b> "
-        f"({timezone_label(space.timezone)})\n\nВыбери удобный час:",
+        f"({esc(timezone_label(space.timezone))})\n\nВыбери удобный час:",
         reply_markup=reminder_hour_kb(space.reminder_hour),
     )
     await call.answer()
@@ -154,7 +160,7 @@ async def cb_time_pick(call: CallbackQuery, db: Database, bot: Bot) -> None:
         await call.answer()
         return
     space = await ensure_chat_space(db, call.message)
-    if call.from_user and not await can_edit_space(bot, space, call.from_user.id):
+    if not await can_edit_space(bot, space, call.from_user.id):
         await call.answer("Нет прав", show_alert=True)
         return
     updated = await db.update_space(space.chat_id, reminder_hour=int(h_str), reminder_minute=0)
@@ -163,7 +169,7 @@ async def cb_time_pick(call: CallbackQuery, db: Database, bot: Bot) -> None:
         await safe_edit_or_send(
             call,
             format_settings_text(updated),
-            reply_markup=settings_kb(updated, username),
+            reply_markup=settings_kb(updated, username, is_forum=bool(call.message.chat.is_forum)),
         )
     await call.answer("Время сохранено")
 
@@ -174,8 +180,8 @@ async def cb_currency_menu(call: CallbackQuery, db: Database, bot: Bot) -> None:
         await call.answer()
         return
     space = await ensure_chat_space(db, call.message)
-    if call.from_user and not await can_edit_space(bot, space, call.from_user.id):
-        await call.answer("Только администраторы могут менять настройки чата", show_alert=True)
+    if not await can_edit_space(bot, space, call.from_user.id):
+        await call.answer("Нет прав менять настройки этого чата.", show_alert=True)
         return
     await safe_edit_or_send(
         call,
@@ -193,7 +199,7 @@ async def cb_currency_pick(call: CallbackQuery, db: Database, bot: Bot) -> None:
         return
     code = (call.data or "").removeprefix("set:curp:")
     space = await ensure_chat_space(db, call.message)
-    if call.from_user and not await can_edit_space(bot, space, call.from_user.id):
+    if not await can_edit_space(bot, space, call.from_user.id):
         await call.answer("Нет прав", show_alert=True)
         return
     updated = await db.update_space(space.chat_id, base_currency=code)
@@ -202,12 +208,12 @@ async def cb_currency_pick(call: CallbackQuery, db: Database, bot: Bot) -> None:
         await safe_edit_or_send(
             call,
             format_settings_text(updated),
-            reply_markup=settings_kb(updated, username),
+            reply_markup=settings_kb(updated, username, is_forum=bool(call.message.chat.is_forum)),
         )
     await call.answer(f"Основная валюта: {code}")
 
 
-@router.callback_query(F.data == "set:policy")
+@router.callback_query(F.data.in_({"set:policy:all", "set:policy:admins"}))
 async def cb_toggle_policy(call: CallbackQuery, db: Database, bot: Bot) -> None:
     if not isinstance(call.message, Message):
         await call.answer()
@@ -216,24 +222,24 @@ async def cb_toggle_policy(call: CallbackQuery, db: Database, bot: Bot) -> None:
     if not space.is_group:
         await call.answer()
         return
-    if not call.from_user or not await is_group_admin(bot, space.chat_id, call.from_user.id):
+    if not await is_group_admin(bot, space.chat_id, call.from_user.id):
         await call.answer("Менять права доступа могут только администраторы чата", show_alert=True)
         return
-    new_policy = "admins" if space.group_edit_policy == "all" else "all"
+    new_policy = (call.data or "").split(":")[-1]
     updated = await db.update_space(space.chat_id, group_edit_policy=new_policy)
     username = await get_bot_username(bot)
     if updated:
         await safe_edit_or_send(
             call,
             format_settings_text(updated),
-            reply_markup=settings_kb(updated, username),
+            reply_markup=settings_kb(updated, username, is_forum=bool(call.message.chat.is_forum)),
         )
     await call.answer(
         "Теперь править могут только админы" if new_policy == "admins" else "Теперь править могут все участники"
     )
 
 
-@router.callback_query(F.data == "set:topic")
+@router.callback_query(F.data.in_({"set:topic:on", "set:topic:off"}))
 async def cb_toggle_topic(call: CallbackQuery, db: Database, bot: Bot) -> None:
     if not isinstance(call.message, Message):
         await call.answer()
@@ -242,10 +248,13 @@ async def cb_toggle_topic(call: CallbackQuery, db: Database, bot: Bot) -> None:
     if not space.is_group:
         await call.answer()
         return
-    if call.from_user and not await can_edit_space(bot, space, call.from_user.id):
+    if not await can_edit_space(bot, space, call.from_user.id):
         await call.answer("Нет прав", show_alert=True)
         return
-    if space.thread_id is not None:
+    if not call.message.chat.is_forum:
+        await call.answer("Сначала включи темы в группе.", show_alert=True)
+        return
+    if call.data == "set:topic:off":
         updated = await db.update_space(space.chat_id, thread_id=None)
         toast = "Привязка к теме снята"
     else:
@@ -260,6 +269,6 @@ async def cb_toggle_topic(call: CallbackQuery, db: Database, bot: Bot) -> None:
         await safe_edit_or_send(
             call,
             format_settings_text(updated),
-            reply_markup=settings_kb(updated, username),
+            reply_markup=settings_kb(updated, username, is_forum=bool(call.message.chat.is_forum)),
         )
     await call.answer(toast)

@@ -1,0 +1,203 @@
+"""Checks shared by Telegram handlers at the dispatcher boundary."""
+
+from collections.abc import Awaitable, Callable
+from datetime import date
+from time import monotonic
+from typing import Any
+
+from aiogram.types import CallbackQuery, Message
+
+from payping.models import CURRENCIES, SERVICE_PRESETS, TIMEZONE_PRESETS, BillingPeriod
+from payping.permissions import can_edit_space
+
+STALE = "Эта кнопка устарела. Открой /list, /settings или начни добавление через /add."
+Handler = Callable[[Any, dict[str, Any]], Awaitable[Any]]
+
+
+def expired(draft: dict[str, Any]) -> bool:
+    last_input = draft.get("last_input")
+    return last_input is not None and monotonic() - last_input >= 24 * 60 * 60
+
+
+def _occurrence(value: str) -> bool:
+    try:
+        return date.fromisoformat(value).isoformat() == value
+    except ValueError:
+        return False
+
+
+def valid_callback(value: str) -> bool:
+    if len(value.encode()) > 64 or not value.isascii():
+        return False
+    parts = value.split(":")
+    if parts[0] == "sub":
+        if len(parts) < 3 or not parts[2].isdecimal() or not 0 < int(parts[2]) < 2**63:
+            return False
+        action = parts[1]
+        args = parts[3:]
+        if action in {"paid", "paid_rem"}:
+            return len(args) == 1 and _occurrence(args[0])
+        if action == "snz":
+            return len(args) == 2 and args[0] in {"3h", "1d"} and _occurrence(args[1])
+        if action == "pause":
+            return args in (["0"], ["1"])
+        if action == "eper":
+            return len(args) == 1 and args[0] in BillingPeriod
+        if action == "erem":
+            return len(args) == 1 and args[0].isdecimal() and int(args[0]) <= 365
+        if action == "ecur":
+            return len(args) == 1 and args[0] in CURRENCIES
+        if action == "edit":
+            return len(args) == 1 and args[0] in {
+                "name",
+                "amount",
+                "date",
+                "period",
+                "method",
+                "note",
+                "remind",
+                "promo",
+            }
+        return not args and action in {"view", "del", "del_ok", "eremc"}
+    if value.startswith(("set:curp:", "add:cur:")):
+        return parts[-1] in CURRENCIES and len(parts) == 3
+    if value.startswith("set:tzp:"):
+        return parts[-1] in {zone for _, zone in TIMEZONE_PRESETS} and len(parts) == 3
+    if value.startswith("add:per:"):
+        return parts[-1] in BillingPeriod and len(parts) == 3
+    if value.startswith(("add:preset:", "set:hour:")):
+        limit = len(SERVICE_PRESETS) if parts[0] == "add" else 24
+        return len(parts) == 3 and parts[-1].isdecimal() and int(parts[-1]) < limit
+    if value.startswith(("nav:list:", "nav:total:")):
+        return len(parts) == 3 and parts[-1].isdecimal()
+    if value.startswith("add:rem:t:"):
+        return len(parts) == 4 and parts[-1].isdecimal() and int(parts[-1]) <= 365
+    return value in {
+        "noop",
+        "nav:home",
+        "nav:help",
+        "nav:settings",
+        "nav:total",
+        "set:tz",
+        "set:tz_custom",
+        "set:time",
+        "set:cur",
+        "set:policy:all",
+        "set:policy:admins",
+        "set:topic:on",
+        "set:topic:off",
+        "add:start",
+        "add:cancel",
+        "add:save",
+        "add:opt:method",
+        "add:opt:note",
+        "add:opt:promo",
+        "add:rem:custom",
+        "add:rem:next",
+        "add:date:today",
+        "add:date:tomorrow",
+        "add:date:d1",
+        "add:date:d15",
+        "add:back:name",
+        "add:back:amount",
+        "add:back:currency",
+        "add:back:period",
+        "add:back:date",
+        "add:back:remind",
+        "add:back:confirm",
+    }
+
+
+async def guard_callback(handler: Handler, call: CallbackQuery, data: dict[str, Any]) -> Any:
+    message, value = call.message, call.data or ""
+    if (
+        not isinstance(message, Message)
+        or not valid_callback(value)
+        or not message.reply_markup
+        or not any(
+            button.callback_data == value
+            for row in message.reply_markup.inline_keyboard
+            for button in row
+        )
+    ):
+        await call.answer(STALE, show_alert=True)
+        return
+    state = data["state"]
+    if (value.startswith("add:") and value != "add:start") or value.startswith("sub:ecur:"):
+        draft = await state.get_data()
+        if draft.get("panel_id") != message.message_id or (
+            value.startswith("add:")
+            and not (data.get("raw_state") or "").startswith("AddSubStates:")
+        ):
+            await call.answer(STALE, show_alert=True)
+            return
+        if expired(draft):
+            await state.clear()
+            await call.answer(STALE, show_alert=True)
+            return
+        if value.startswith("add:") and value != "add:cancel":
+            target = await data["db"].get_space(draft.get("target_chat_id"))
+            if (
+                not target
+                or not target.is_active
+                or (message.chat.type != "private" and target.chat_id != message.chat.id)
+                or not await can_edit_space(data["bot"], target, call.from_user.id)
+            ):
+                await state.clear()
+                await call.answer("Нет доступа к этому чату.", show_alert=True)
+                return
+    elif value.startswith(("nav:", "set:", "sub:", "add:start")):
+        await state.clear()
+    return await handler(call, data)
+
+
+async def guard_message(handler: Handler, message: Message, data: dict[str, Any]) -> Any:
+    state = data.get("state")
+    if state is None:
+        return await handler(message, data)
+    if "command" in data:
+        if data["command"].command != "cancel":
+            await state.clear()
+    elif (
+        data.get("raw_state")
+        and not (message.text or "").startswith("/")
+        and not (message.migrate_to_chat_id or message.migrate_from_chat_id)
+    ):
+        draft = await state.get_data()
+        reply = message.reply_to_message
+        if reply and reply.message_id not in {draft.get("reply_id"), draft.get("panel_id")}:
+            if message.chat.type == "private":
+                await message.answer(
+                    "Это ответ на старый вопрос. Ответь на последний вопрос или отправь /cancel."
+                )
+            return
+        if message.chat.type != "private" and not reply:
+            return
+        if expired(draft):
+            await state.clear()
+            await message.answer(
+                "Прошли сутки без ответа. Начни заново через /add, /list или /settings."
+            )
+            return
+        chat_id = draft.get("target_chat_id", message.chat.id)
+        space = await data["db"].get_space(chat_id)
+        if (
+            not space
+            or not space.is_active
+            or not message.from_user
+            or message.sender_chat
+            or (message.chat.type != "private" and chat_id != message.chat.id)
+            or draft.get("edit_chat_id", message.chat.id) != message.chat.id
+            or not await can_edit_space(data["bot"], space, message.from_user.id)
+        ):
+            await state.clear()
+            await message.answer("Доступ к платежу изменился. Открой список через /list.")
+            return
+        if "edit_version" in draft:
+            sub = await data["db"].get_subscription(draft["edit_sub_id"])
+            if not sub or sub.chat_id != chat_id or sub.updated_at != draft["edit_version"]:
+                await state.clear()
+                await message.answer("Платёж уже изменился. Открой его через /list.")
+                return
+            data["edit_sub"] = sub
+    return await handler(message, data)

@@ -2,14 +2,14 @@ from __future__ import annotations
 
 import logging
 from datetime import date, timedelta
-from typing import Any
+from time import monotonic
 
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandObject, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
 from payping.config import Settings
 from payping.dates import format_date_ru, format_remind_days_ru, next_occurrence_for_day_of_month
@@ -19,6 +19,7 @@ from payping.handlers.helpers import (
     display_user_name,
     ensure_chat_space,
     get_bot_username,
+    input_prompt,
     safe_edit_or_send,
     space_today,
 )
@@ -38,7 +39,6 @@ from payping.models import (
     PERIOD_SHORT_LABELS,
     SERVICE_PRESETS,
     Space,
-    currency_symbol,
     default_remind_days,
     format_money,
 )
@@ -76,7 +76,7 @@ def _name_step_text(target_space: Space) -> str:
         else ""
     )
     return (
-        f"{prefix}📝 <b>Шаг 1 из 4 · Что оплачиваем?</b>\n\n"
+        f"{prefix}📝 <b>Шаг 1 из 5 · Что оплачиваем?</b>\n\n"
         "Выбери популярный сервис кнопкой или напиши своё название — "
         "например, <code>Мобильный МТС</code>, <code>Аренда</code> или <code>VPS-сервер</code>."
     )
@@ -84,24 +84,23 @@ def _name_step_text(target_space: Space) -> str:
 
 def _amount_step_text(name: str, base_currency: str) -> str:
     return (
-        f"💰 <b>Шаг 2 из 4 · Сколько стоит «{esc(name)}»?</b>\n\n"
-        f"Напиши сумму и валюту, например: <code>20 $</code>, <code>7.49 USD</code>, "
-        f"<code>990 ₸</code> или просто число <code>650</code> (предложу выбрать валюту; "
-        f"по умолчанию {base_currency} {currency_symbol(base_currency)})."
+        f"💰 <b>Шаг 2 из 5 · Сколько стоит «{esc(name)}»?</b>\n\n"
+        f"Напиши сумму с валютой, например <code>20 $</code> или <code>650 {esc(base_currency)}</code>. "
+        "Если укажешь только сумму, предложу выбрать валюту."
     )
 
 
 def _period_step_text(name: str, amount_minor: int, currency: str) -> str:
     return (
-        f"🔄 <b>Шаг 3 из 4 · Как часто оплачиваешь «{esc(name)}»?</b>\n"
-        f"Сумма: <b>{format_money(amount_minor, currency)}</b>\n\n"
+        f"🔄 <b>Шаг 3 из 5 · Как часто оплачиваешь «{esc(name)}»?</b>\n"
+        f"Сумма: <b>{esc(format_money(amount_minor, currency))}</b>\n\n"
         "Выбери периодичность:"
     )
 
 
 def _date_step_text(name: str) -> str:
     return (
-        f"📅 <b>Шаг 3 из 4 · Когда ближайшая оплата «{esc(name)}»?</b>\n\n"
+        f"📅 <b>Шаг 4 из 5 · Когда ближайшая оплата «{esc(name)}»?</b>\n\n"
         "Напиши дату в любом виде или нажми кнопку ниже:\n"
         "• просто число месяца: <code>16</code>\n"
         "• день и месяц: <code>16.12</code> или <code>16 декабря</code>\n"
@@ -111,9 +110,9 @@ def _date_step_text(name: str) -> str:
 
 def _remind_step_text(name: str, remind_days: list[int]) -> str:
     return (
-        f"🔔 <b>Шаг 4 из 4 · Когда напоминать про «{esc(name)}»?</b>\n\n"
+        f"🔔 <b>Шаг 5 из 5 · Когда напоминать про «{esc(name)}»?</b>\n\n"
         f"Сейчас выбрано: <b>{format_remind_days_ru(remind_days)}</b>\n"
-        "Нажимай на кнопки, чтобы включить или выключить дни, затем нажми <b>«✅ Готово →»</b>."
+        "Нажимай на кнопки, чтобы включить или выключить дни, затем нажми <b>«✅ Готово»</b>."
     )
 
 
@@ -121,10 +120,12 @@ async def start_add_wizard(
     target: Message | CallbackQuery,
     state: FSMContext,
     target_space: Space,
+    source_topic: int | None = None,
 ) -> None:
     await state.clear()
     await state.set_state(AddSubStates.name)
     await state.update_data(
+        source_topic=source_topic,
         target_chat_id=target_space.chat_id,
         target_chat_title=target_space.title if target_space.is_group else "",
         target_is_group=target_space.is_group,
@@ -136,10 +137,34 @@ async def start_add_wizard(
         promo_after_amount_minor=None,
     )
     text = _name_step_text(target_space)
+    await _panel(target, state, text, reply_markup=add_presets_kb())
+
+
+async def _panel(
+    target: Message | CallbackQuery,
+    state: FSMContext,
+    text: str,
+    *,
+    reply_markup: InlineKeyboardMarkup,
+) -> None:
     if isinstance(target, CallbackQuery):
-        await safe_edit_or_send(target, text, reply_markup=add_presets_kb())
+        panel = await safe_edit_or_send(target, text, reply_markup=reply_markup)
     else:
-        await target.answer(text, reply_markup=add_presets_kb())
+        panel = await target.answer(text, reply_markup=reply_markup)
+    if panel is None:
+        return
+    await state.update_data(panel_id=panel.message_id, reply_id=None, last_input=monotonic())
+    if panel.chat.type != "private" and await state.get_state() in {
+        AddSubStates.name.state,
+        AddSubStates.amount.state,
+        AddSubStates.billing_date.state,
+        AddSubStates.remind_custom.state,
+        AddSubStates.payment_method.state,
+        AddSubStates.note.state,
+        AddSubStates.promo_date.state,
+        AddSubStates.promo_after_amount.state,
+    }:
+        await input_prompt(target, state, "ответь на это сообщение или нажми кнопку выше.")
 
 
 async def _show_confirm(
@@ -157,10 +182,7 @@ async def _show_confirm(
         has_promo=bool(data.get("promo_end_date")),
         has_note=bool(data.get("note")),
     )
-    if isinstance(target, CallbackQuery):
-        await safe_edit_or_send(target, text, reply_markup=kb)
-    else:
-        await target.answer(text, reply_markup=kb)
+    await _panel(target, state, text, reply_markup=kb)
 
 
 # ── Entry points: /add and button ───────────────────────────────────────
@@ -175,8 +197,12 @@ async def cmd_add(
     bot: Bot,
 ) -> None:
     space = await ensure_chat_space(db, message)
-    if message.from_user and not await can_edit_space(bot, space, message.from_user.id):
-        await message.answer("В этом чате добавлять платежи могут только администраторы.")
+    if (
+        not message.from_user
+        or message.sender_chat
+        or not await can_edit_space(bot, space, message.from_user.id)
+    ):
+        await message.answer("Не удалось подтвердить право на добавление. Проверь права в группе.")
         return
 
     raw_args = (command.args or "").strip()
@@ -219,10 +245,10 @@ async def cmd_add(
         await message.answer(
             "➕ <b>Добавление платежа в этот чат</b>\n\n"
             "Чтобы не засорять переписку шагами, нажми кнопку ниже — мастер откроется в личке, "
-            "а после сохранения сюда придёт одна аккуратная карточка.\n\n"
+            "а после сохранения сюда придёт карточка платежа.\n\n"
             "<i>Или добавь одной строкой прямо здесь:</i>\n"
             "<code>/add Spotify 7.49$ 18</code>",
-            reply_markup=group_add_launch_kb(space, username),
+            reply_markup=group_add_launch_kb(space, username, message.message_thread_id if message.is_topic_message else None),
         )
         return
 
@@ -244,8 +270,12 @@ async def cb_add_start(
         username = await get_bot_username(bot)
         await safe_edit_or_send(
             call,
-            "➕ Нажми кнопку ниже, чтобы добавить платёж в этот чат через личку без спама в группе:",
-            reply_markup=group_add_launch_kb(space, username),
+            "➕ Нажми кнопку ниже, чтобы добавить платёж в этот чат через личку.",
+            reply_markup=group_add_launch_kb(
+                space,
+                username,
+                call.message.message_thread_id if call.message.is_topic_message else None,
+            ),
         )
         await call.answer()
         return
@@ -271,7 +301,7 @@ async def cb_add_cancel(
     await safe_edit_or_send(
         call,
         format_home_text(space, subs, space_today(space), settings.bot_display_name),
-        reply_markup=main_menu_kb(space, username),
+        reply_markup=main_menu_kb(space, username, call.message.message_thread_id if call.message.is_topic_message else None),
     )
     await call.answer("Отменено")
 
@@ -283,33 +313,34 @@ async def cb_add_cancel(
 async def cb_add_preset(call: CallbackQuery, state: FSMContext) -> None:
     idx_str = (call.data or "").removeprefix("add:preset:")
     if not idx_str.isdigit() or not (0 <= int(idx_str) < len(SERVICE_PRESETS)):
-        await call.answer("Неизвестный пресет", show_alert=True)
+        await call.answer("Выбери сервис из списка", show_alert=True)
         return
     name = SERVICE_PRESETS[int(idx_str)][1]
     data = await state.get_data()
     await state.update_data(name=name)
     await state.set_state(AddSubStates.amount)
-    await safe_edit_or_send(
+    await _panel(
         call,
+        state,
         _amount_step_text(name, data.get("base_currency", "RUB")),
         reply_markup=cancel_only_kb(back_cb="add:back:name"),
     )
     await call.answer()
 
 
-@router.message(AddSubStates.name, F.text)
+@router.message(AddSubStates.name, F.text, ~F.text.startswith("/"))
 async def msg_add_name(message: Message, state: FSMContext) -> None:
     name = (message.text or "").strip()
     if not name or name.startswith("/"):
-        await message.answer("Напиши название текстом (например, <code>ChatGPT</code> или <code>Интернет</code>).")
+        await input_prompt(message, state, "Напиши название текстом (например, <code>ChatGPT</code> или <code>Интернет</code>).")
         return
     if len(name) > 80:
-        await message.answer("Слишком длинное название — давай короче 80 символов.")
+        await input_prompt(message, state, "Сократи название до 80 символов.")
         return
     data = await state.get_data()
     await state.update_data(name=name)
     await state.set_state(AddSubStates.amount)
-    await message.answer(
+    await _panel(message, state,
         _amount_step_text(name, data.get("base_currency", "RUB")),
         reply_markup=cancel_only_kb(back_cb="add:back:name"),
     )
@@ -318,11 +349,11 @@ async def msg_add_name(message: Message, state: FSMContext) -> None:
 # ── Step 2: Amount & Currency ───────────────────────────────────────────
 
 
-@router.message(AddSubStates.amount, F.text)
+@router.message(AddSubStates.amount, F.text, ~F.text.startswith("/"))
 async def msg_add_amount(message: Message, state: FSMContext) -> None:
     parsed = parse_amount_and_currency(message.text or "")
     if parsed is None:
-        await message.answer(
+        await _panel(message, state,
             "Не понял сумму. Напиши, например: <code>20 $</code>, <code>990 ₸</code>, "
             "<code>7.49 USD</code> или просто <code>650</code>.",
             reply_markup=cancel_only_kb(back_cb="add:back:name"),
@@ -331,17 +362,17 @@ async def msg_add_amount(message: Message, state: FSMContext) -> None:
     minor, currency = parsed
     data = await state.get_data()
     name = data["name"]
-    await state.update_data(amount_minor=minor)
+    await state.update_data(amount_minor=minor, chose_currency=currency is None)
     if currency is None:
         await state.set_state(AddSubStates.currency)
-        await message.answer(
+        await _panel(message, state,
             f"💱 Выбери валюту для «<b>{esc(name)}</b>»:",
             reply_markup=add_currency_kb(minor),
         )
         return
     await state.update_data(currency=currency)
     await state.set_state(AddSubStates.period)
-    await message.answer(
+    await _panel(message, state,
         _period_step_text(name, minor, currency),
         reply_markup=add_period_kb(),
     )
@@ -353,10 +384,11 @@ async def cb_add_currency(call: CallbackQuery, state: FSMContext) -> None:
     data = await state.get_data()
     await state.update_data(currency=currency)
     await state.set_state(AddSubStates.period)
-    await safe_edit_or_send(
+    await _panel(
         call,
+        state,
         _period_step_text(data["name"], data["amount_minor"], currency),
-        reply_markup=add_period_kb(),
+        reply_markup=add_period_kb(back_cb="add:back:currency"),
     )
     await call.answer()
 
@@ -370,11 +402,12 @@ async def cb_add_period(call: CallbackQuery, state: FSMContext) -> None:
     data = await state.get_data()
     await state.update_data(
         billing_period=period,
-        remind_days=default_remind_days(period),
+        remind_days=(data["remind_days"] if data.get("billing_period") == period else default_remind_days(period)),
     )
     await state.set_state(AddSubStates.billing_date)
-    await safe_edit_or_send(
+    await _panel(
         call,
+        state,
         _date_step_text(data["name"]),
         reply_markup=add_date_quick_kb(),
     )
@@ -408,15 +441,16 @@ async def cb_add_date_quick(
     await state.update_data(next_billing_date=picked.isoformat(), anchor_day=anchor)
     await state.set_state(AddSubStates.remind_days)
     remind_days = data.get("remind_days", [2, 0])
-    await safe_edit_or_send(
+    await _panel(
         call,
+        state,
         _remind_step_text(data["name"], remind_days),
         reply_markup=remind_days_kb(remind_days),
     )
     await call.answer()
 
 
-@router.message(AddSubStates.billing_date, F.text)
+@router.message(AddSubStates.billing_date, F.text, ~F.text.startswith("/"))
 async def msg_add_date(
     message: Message,
     state: FSMContext,
@@ -428,7 +462,7 @@ async def msg_add_date(
 
     parsed = parse_date_input(message.text or "", today)
     if parsed is None:
-        await message.answer(
+        await _panel(message, state,
             "Не получилось разобрать дату. Попробуй: <code>16</code>, <code>16.12</code>, "
             "<code>16 декабря</code> или <code>19.11.2027</code>.",
             reply_markup=add_date_quick_kb(),
@@ -439,7 +473,7 @@ async def msg_add_date(
     await state.update_data(next_billing_date=picked.isoformat(), anchor_day=anchor)
     await state.set_state(AddSubStates.remind_days)
     remind_days = data.get("remind_days", [2, 0])
-    await message.answer(
+    await _panel(message, state,
         _remind_step_text(data["name"], remind_days),
         reply_markup=remind_days_kb(remind_days),
     )
@@ -459,12 +493,16 @@ async def cb_toggle_remind_day(call: CallbackQuery, state: FSMContext) -> None:
     current = set(data.get("remind_days", [2, 0]))
     if day in current:
         current.remove(day)
+    elif len(current) >= 6:
+        await call.answer("Можно выбрать до 6 интервалов.", show_alert=True)
+        return
     else:
         current.add(day)
     updated = sorted(current, reverse=True)
     await state.update_data(remind_days=updated)
-    await safe_edit_or_send(
+    await _panel(
         call,
+        state,
         _remind_step_text(data["name"], updated),
         reply_markup=remind_days_kb(updated),
     )
@@ -474,8 +512,9 @@ async def cb_toggle_remind_day(call: CallbackQuery, state: FSMContext) -> None:
 @router.callback_query(AddSubStates.remind_days, F.data == "add:rem:custom")
 async def cb_remind_custom(call: CallbackQuery, state: FSMContext) -> None:
     await state.set_state(AddSubStates.remind_custom)
-    await safe_edit_or_send(
+    await _panel(
         call,
+        state,
         "✏️ Напиши через запятую или пробел, за сколько дней напоминать (от 0 до 365).\n"
         "Например: <code>10, 3, 0</code> (где <code>0</code> — в день оплаты).",
         reply_markup=cancel_only_kb(back_cb="add:back:remind"),
@@ -483,11 +522,11 @@ async def cb_remind_custom(call: CallbackQuery, state: FSMContext) -> None:
     await call.answer()
 
 
-@router.message(AddSubStates.remind_custom, F.text)
+@router.message(AddSubStates.remind_custom, F.text, ~F.text.startswith("/"))
 async def msg_remind_custom(message: Message, state: FSMContext) -> None:
     parsed = parse_remind_days(message.text or "")
     if parsed is None:
-        await message.answer(
+        await _panel(message, state,
             "Введи до 6 целых чисел от 0 до 365, например: <code>7, 2, 0</code>.",
             reply_markup=cancel_only_kb(back_cb="add:back:remind"),
         )
@@ -495,7 +534,7 @@ async def msg_remind_custom(message: Message, state: FSMContext) -> None:
     data = await state.get_data()
     await state.update_data(remind_days=parsed)
     await state.set_state(AddSubStates.remind_days)
-    await message.answer(
+    await _panel(message, state,
         _remind_step_text(data["name"], parsed),
         reply_markup=remind_days_kb(parsed),
     )
@@ -518,33 +557,42 @@ async def cb_add_back(call: CallbackQuery, state: FSMContext, db: Database) -> N
         target_space = await db.get_space(data["target_chat_id"])
         if target_space:
             await state.set_state(AddSubStates.name)
-            await safe_edit_or_send(call, _name_step_text(target_space), reply_markup=add_presets_kb())
+            await _panel(call, state, _name_step_text(target_space), reply_markup=add_presets_kb())
     elif dest == "amount":
         await state.set_state(AddSubStates.amount)
-        await safe_edit_or_send(
+        await _panel(
             call,
+            state,
             _amount_step_text(data["name"], data.get("base_currency", "RUB")),
             reply_markup=cancel_only_kb(back_cb="add:back:name"),
         )
+    elif dest == "currency":
+        await state.set_state(AddSubStates.currency)
+        await _panel(call, state, "Выбери валюту:", reply_markup=add_currency_kb(data["amount_minor"]))
     elif dest == "period":
         await state.set_state(AddSubStates.period)
-        await safe_edit_or_send(
+        await _panel(
             call,
+            state,
             _period_step_text(data["name"], data["amount_minor"], data["currency"]),
-            reply_markup=add_period_kb(),
+            reply_markup=add_period_kb(
+                back_cb="add:back:currency" if data.get("chose_currency") else "add:back:amount"
+            ),
         )
     elif dest == "date":
         await state.set_state(AddSubStates.billing_date)
-        await safe_edit_or_send(
+        await _panel(
             call,
+            state,
             _date_step_text(data["name"]),
             reply_markup=add_date_quick_kb(),
         )
     elif dest == "remind":
         await state.set_state(AddSubStates.remind_days)
         rem = data.get("remind_days", [2, 0])
-        await safe_edit_or_send(
+        await _panel(
             call,
+            state,
             _remind_step_text(data["name"], rem),
             reply_markup=remind_days_kb(rem),
         )
@@ -559,61 +607,78 @@ async def cb_add_back(call: CallbackQuery, state: FSMContext, db: Database) -> N
 @router.callback_query(AddSubStates.confirm, F.data == "add:opt:method")
 async def cb_opt_method(call: CallbackQuery, state: FSMContext) -> None:
     await state.set_state(AddSubStates.payment_method)
-    await safe_edit_or_send(
+    await _panel(
         call,
+        state,
         "💳 <b>Способ оплаты</b>\n\n"
         "Напиши, с какой карты или аккаунта списывается платёж — например:\n"
         "<code>Основная карта</code>, <code>Зарубежная карта</code>, <code>Тинькофф</code>.\n"
-        "Отправь <code>-</code> чтобы очистить.",
+        "Отправь <code>-</code>, чтобы очистить.",
         reply_markup=cancel_only_kb(back_cb="add:back:confirm"),
     )
     await call.answer()
 
 
-@router.message(AddSubStates.payment_method, F.text)
+@router.message(AddSubStates.payment_method, F.text, ~F.text.startswith("/"))
 async def msg_opt_method(message: Message, state: FSMContext, db: Database) -> None:
     raw = (message.text or "").strip()
-    val = "" if raw == "-" else raw[:80]
-    await state.update_data(payment_method=val)
+    if len(raw) > 80:
+        await _panel(
+            message,
+            state,
+            "Сократи текст до 80 символов.",
+            reply_markup=cancel_only_kb(back_cb="add:back:confirm"),
+        )
+        return
+    await state.update_data(payment_method="" if raw == "-" else raw)
     await _show_confirm(message, state, db)
 
 
 @router.callback_query(AddSubStates.confirm, F.data == "add:opt:note")
 async def cb_opt_note(call: CallbackQuery, state: FSMContext) -> None:
     await state.set_state(AddSubStates.note)
-    await safe_edit_or_send(
+    await _panel(
         call,
+        state,
         "📝 <b>Заметка</b>\n\n"
         "Напиши короткий комментарий (например, чей аккаунт или что проверить перед оплатой).\n"
-        "Отправь <code>-</code> чтобы очистить.",
+        "Отправь <code>-</code>, чтобы очистить.",
         reply_markup=cancel_only_kb(back_cb="add:back:confirm"),
     )
     await call.answer()
 
 
-@router.message(AddSubStates.note, F.text)
+@router.message(AddSubStates.note, F.text, ~F.text.startswith("/"))
 async def msg_opt_note(message: Message, state: FSMContext, db: Database) -> None:
     raw = (message.text or "").strip()
-    val = "" if raw == "-" else raw[:200]
-    await state.update_data(note=val)
+    if len(raw) > 200:
+        await _panel(
+            message,
+            state,
+            "Сократи текст до 200 символов.",
+            reply_markup=cancel_only_kb(back_cb="add:back:confirm"),
+        )
+        return
+    await state.update_data(note="" if raw == "-" else raw)
     await _show_confirm(message, state, db)
 
 
 @router.callback_query(AddSubStates.confirm, F.data == "add:opt:promo")
 async def cb_opt_promo(call: CallbackQuery, state: FSMContext) -> None:
     await state.set_state(AddSubStates.promo_date)
-    await safe_edit_or_send(
+    await _panel(
         call,
+        state,
         "🏷 <b>Промо-период / смена цены</b>\n\n"
         "Напиши дату, когда закончится льготная цена — например: <code>16.02.2027</code>.\n"
         "Бот заранее (за 3 дня и в этот день) предупредит о подорожании.\n"
-        "Отправь <code>-</code> чтобы убрать промо.",
+        "Отправь <code>-</code>, чтобы убрать промо.",
         reply_markup=cancel_only_kb(back_cb="add:back:confirm"),
     )
     await call.answer()
 
 
-@router.message(AddSubStates.promo_date, F.text)
+@router.message(AddSubStates.promo_date, F.text, ~F.text.startswith("/"))
 async def msg_opt_promo_date(message: Message, state: FSMContext, db: Database) -> None:
     raw = (message.text or "").strip()
     if raw == "-":
@@ -625,36 +690,39 @@ async def msg_opt_promo_date(message: Message, state: FSMContext, db: Database) 
     today = space_today(target_space) if target_space else date.today()
     parsed = parse_date_input(raw, today)
     if parsed is None:
-        await message.answer(
+        await _panel(message, state,
             "Не понял дату. Попробуй, например: <code>16.02.2027</code> или <code>16 февраля</code>.",
             reply_markup=cancel_only_kb(back_cb="add:back:confirm"),
         )
         return
     promo_dt, _ = parsed
-    await state.update_data(promo_end_date=promo_dt.isoformat())
+    await state.update_data(pending_promo_date=promo_dt.isoformat())
     await state.set_state(AddSubStates.promo_after_amount)
-    await message.answer(
+    await _panel(message, state,
         f"Сколько будет стоить после <b>{format_date_ru(promo_dt, today, full=True)}</b>?\n"
-        f"Напиши сумму (в {data['currency']}) или отправь <code>-</code>, чтобы пропустить.",
+        f"Напиши сумму (в {esc(data['currency'])}) или отправь <code>-</code>, чтобы пропустить.",
         reply_markup=cancel_only_kb(back_cb="add:back:confirm"),
     )
 
 
-@router.message(AddSubStates.promo_after_amount, F.text)
+@router.message(AddSubStates.promo_after_amount, F.text, ~F.text.startswith("/"))
 async def msg_opt_promo_after(message: Message, state: FSMContext, db: Database) -> None:
     raw = (message.text or "").strip()
+    data = await state.get_data()
     if raw == "-":
-        await state.update_data(promo_after_amount_minor=None)
+        await state.update_data(promo_end_date=data["pending_promo_date"], promo_after_amount_minor=None)
         await _show_confirm(message, state, db)
         return
     parsed = parse_amount_and_currency(raw)
-    if parsed is None:
-        await message.answer(
-            "Введи число (например, <code>9990</code>) или <code>-</code> чтобы пропустить.",
+    if parsed is None or (parsed[1] and parsed[1] != data["currency"]):
+        await _panel(
+            message,
+            state,
+            "Введи число (например, <code>9990</code>) или <code>-</code>, чтобы пропустить.",
             reply_markup=cancel_only_kb(back_cb="add:back:confirm"),
         )
         return
-    await state.update_data(promo_after_amount_minor=parsed[0])
+    await state.update_data(promo_end_date=data["pending_promo_date"], promo_after_amount_minor=parsed[0])
     await _show_confirm(message, state, db)
 
 
@@ -675,12 +743,12 @@ async def cb_add_save(
         return
 
     target_space = await db.get_space(data["target_chat_id"])
-    if target_space is None:
+    if target_space is None or not target_space.is_active:
         await state.clear()
         await call.answer("Чат больше не найден", show_alert=True)
         return
 
-    if call.from_user and not await can_edit_space(bot, target_space, call.from_user.id):
+    if not await can_edit_space(bot, target_space, call.from_user.id):
         await state.clear()
         await call.answer("Нет прав добавлять платежи в этот чат", show_alert=True)
         return
@@ -688,7 +756,7 @@ async def cb_add_save(
     user_name = display_user_name(call.from_user)
     sub = await db.create_subscription(
         chat_id=target_space.chat_id,
-        created_by_user_id=call.from_user.id if call.from_user else 0,
+        created_by_user_id=call.from_user.id,
         created_by_name=user_name,
         name=data["name"],
         amount_minor=int(data["amount_minor"]),
@@ -707,13 +775,9 @@ async def cb_add_save(
     await state.clear()
 
     today = space_today(target_space)
-    is_cross_chat = (
-        isinstance(call.message, Message) and call.message.chat.id != target_space.chat_id
-    )
-
-    if is_cross_chat:
+    if isinstance(call.message, Message) and call.message.chat.id != target_space.chat_id:
         # Saved from DM for a group chat -> confirm in DM and send one tidy announcement to the group.
-        dm_space = await db.get_space(call.message.chat.id)  # type: ignore[union-attr]
+        dm_space = await db.get_space(call.message.chat.id)
         username = await get_bot_username(bot)
         await safe_edit_or_send(
             call,
@@ -723,22 +787,21 @@ async def cb_add_save(
         )
         period_s = PERIOD_SHORT_LABELS.get(sub.billing_period, sub.billing_period)
         group_msg = (
-            f"➕ <b>{esc(user_name)}</b> добавил(а) платёж:\n"
-            f"<b>{esc(sub.name)}</b> — <b>{format_money(sub.amount_minor, sub.currency)}</b>/{period_s} "
+            f"➕ Новый платёж от <b>{esc(user_name)}</b>:\n"
+            f"<b>{esc(sub.name)}</b> — <b>{esc(format_money(sub.amount_minor, sub.currency))}</b>/{esc(period_s)} "
             f"· ближайшая оплата {format_date_ru(sub.next_billing_date, today, full=True)}"
         )
         if sub.payment_method:
             group_msg += f"\n💳 {esc(sub.payment_method)}"
-        send_kwargs: dict[str, Any] = {
-            "chat_id": target_space.chat_id,
-            "text": group_msg,
-            "reply_markup": subscription_card_kb(sub),
-        }
-        if target_space.thread_id is not None:
-            send_kwargs["message_thread_id"] = target_space.thread_id
         try:
-            await bot.send_message(**send_kwargs)
+            await bot.send_message(
+                chat_id=target_space.chat_id,
+                text=group_msg,
+                reply_markup=subscription_card_kb(sub),
+                message_thread_id=target_space.thread_id or data.get("source_topic"),
+            )
         except TelegramAPIError as exc:
+            await call.message.answer("Платёж сохранён. Карточку в группу отправить не удалось. Она доступна через /list в группе.")
             logger.warning("Failed to announce new sub in group %s: %s", target_space.chat_id, exc)
     else:
         await safe_edit_or_send(

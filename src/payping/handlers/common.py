@@ -19,7 +19,7 @@ from payping.handlers.helpers import (
     space_today,
 )
 from payping.keyboards import main_menu_kb
-from payping.permissions import can_edit_space, is_group_member
+from payping.permissions import can_edit_space
 
 logger = logging.getLogger(__name__)
 router = Router(name="common")
@@ -40,29 +40,32 @@ async def cmd_start(
 
     # Deep-link from a group chat: /start add_<invite_token>
     if args.startswith("add_") and message.chat.type == "private" and message.from_user:
-        token = args.removeprefix("add_")
+        token, _, topic = args.removeprefix("add_").partition("_")
+        if topic and not (
+            topic.isascii() and topic.isdecimal() and len(topic) <= 10 and 0 < int(topic) < 2**31
+        ):
+            await message.answer("Ссылка на тему устарела. Нажми «Добавить» в группе ещё раз.")
+            return
         target_space = await db.get_space_by_token(token)
         if target_space is None or not target_space.is_group or not target_space.is_active:
             await message.answer(
                 "Не удалось найти этот групповой чат. Попробуй открыть кнопку добавления из группы ещё раз."
             )
             return
-        if not await is_group_member(bot, target_space.chat_id, message.from_user.id):
-            await message.answer("Добавлять платежи в чат могут только его участники.")
-            return
         if not await can_edit_space(bot, target_space, message.from_user.id):
             await message.answer(
-                "В этом чате добавлять платежи могут только администраторы."
+                "Не удалось подтвердить право на добавление. Проверь, что ты в группе "
+                "и её настройки разрешают тебе менять платежи."
             )
             return
-        await start_add_wizard(message, state, target_space)
+        await start_add_wizard(message, state, target_space, source_topic=int(topic) if topic else None)
         return
 
     subs = await db.list_subscriptions(space.chat_id)
     username = await get_bot_username(bot)
     await message.answer(
         format_home_text(space, subs, space_today(space), settings.bot_display_name),
-        reply_markup=main_menu_kb(space, username),
+        reply_markup=main_menu_kb(space, username, message.message_thread_id if message.is_topic_message else None),
     )
 
 
@@ -77,7 +80,7 @@ async def cmd_help(
     username = await get_bot_username(bot)
     await message.answer(
         format_help_text(settings.bot_display_name, is_group=space.is_group),
-        reply_markup=main_menu_kb(space, username),
+        reply_markup=main_menu_kb(space, username, message.message_thread_id if message.is_topic_message else None),
     )
 
 
@@ -97,7 +100,7 @@ async def cmd_cancel(
     prefix = "Действие отменено.\n\n" if current else ""
     await message.answer(
         prefix + format_home_text(space, subs, space_today(space), settings.bot_display_name),
-        reply_markup=main_menu_kb(space, username),
+        reply_markup=main_menu_kb(space, username, message.message_thread_id if message.is_topic_message else None),
     )
 
 
@@ -119,7 +122,7 @@ async def cb_home(
     await safe_edit_or_send(
         call,
         format_home_text(space, subs, space_today(space), settings.bot_display_name),
-        reply_markup=main_menu_kb(space, username),
+        reply_markup=main_menu_kb(space, username, call.message.message_thread_id if call.message.is_topic_message else None),
     )
     await call.answer()
 
@@ -139,7 +142,7 @@ async def cb_help(
     await safe_edit_or_send(
         call,
         format_help_text(settings.bot_display_name, is_group=space.is_group),
-        reply_markup=main_menu_kb(space, username),
+        reply_markup=main_menu_kb(space, username, call.message.message_thread_id if call.message.is_topic_message else None),
     )
     await call.answer()
 
@@ -149,8 +152,12 @@ async def cb_noop(call: CallbackQuery) -> None:
     await call.answer()
 
 
+@router.message(F.migrate_from_chat_id)
 @router.message(F.migrate_to_chat_id)
 async def on_group_migrated(message: Message, db: Database) -> None:
+    if message.migrate_from_chat_id:
+        await db.migrate_chat(message.migrate_from_chat_id, message.chat.id)
+        return
     if message.migrate_to_chat_id is None:
         return
     logger.info(
@@ -177,6 +184,10 @@ async def on_my_chat_member(
             await db.update_space(chat.id, is_active=0)
         return
 
+    if chat.type == "private" and new_status == "member":
+        await db.update_space(chat.id, is_active=1)
+        return
+
     if chat.type in {"group", "supergroup"} and old_status in {"left", "kicked"} and new_status in {
         "member",
         "administrator",
@@ -189,10 +200,10 @@ async def on_my_chat_member(
         username = await get_bot_username(bot)
         text = (
             f"👋 Привет! Я <b>{esc(settings.bot_display_name)}</b> — общий трекер подписок и регулярных оплат.\n\n"
-            "• Я <b>не читаю вашу переписку</b> (Privacy Mode включён) — реагирую только на команды и кнопки.\n"
-            "• Добавлять платежи удобно через кнопку <b>«➕ Добавить платёж»</b> (диалог пройдёт в личке, "
-            "а сюда придёт одна аккуратная карточка) или командой <code>/add Spotify 7.49$ 18</code>.\n"
-            "• По умолчанию напоминаю в <b>10:00 (МСК)</b> — часовой пояс и время можно сменить в ⚙️ Настройках."
+            "• Для работы со мной используй команды и кнопки. Если попрошу ввести текст, ответь на моё сообщение.\n"
+            "• Добавь платёж через кнопку <b>«➕ Добавить платёж»</b> (диалог пройдёт в личке, "
+            "а сюда придёт карточка платежа) или командой <code>/add Spotify 7.49$ 18</code>.\n"
+            "• Выбери удобное время и часовой пояс через /settings."
         )
         try:
             await bot.send_message(

@@ -83,3 +83,34 @@ def test_parse_quick_add() -> None:
     assert d4.currency == "RUB"
     assert d4.billing_period == BillingPeriod.EVERY_30D
     assert d4.next_billing_date == date(2026, 12, 25)
+
+
+def test_explicit_calendar_dates_and_february_29():
+    today = date(2026, 12, 5)
+    for value in ("31.04", "31 апреля", "30 февраля", "29.02.2027", "01.03.025"):
+        assert parse_date_input(value, today) is None
+    assert parse_date_input("29 февраля", today) == (date(2028, 2, 29), 29)
+    assert parse_date_input("31", date(2027, 2, 15)) == (date(2027, 2, 28), 31)
+
+
+def test_quick_add_grouped_amounts_and_numbers_in_name():
+    today = date(2026, 12, 5)
+    draft = parse_quick_add("Дом 1 200,50 руб 16 декабря Visa", today, "USD")
+    assert (draft.name, draft.amount_minor, draft.currency, draft.payment_method) == (
+        "Дом",
+        120050,
+        "RUB",
+        "Visa",
+    )
+    draft = parse_quick_add("Microsoft 365 20 16", today, "RUB")
+    assert (draft.name, draft.amount_minor) == ("Microsoft 365", 2000)
+    assert parse_quick_add("Дом 20$ 31 апреля", today, "USD") is None
+    assert parse_quick_add("Дом 20$ 29 февраля 2027", today, "USD") is None
+
+
+def test_bounded_numeric_inputs():
+    assert parse_amount_and_currency("100000000 ₽") == (10000000000, "RUB")
+    for value in ("1" * 5000, "100000000.01", "-1", "1.999", "1 USD EUR"):
+        assert parse_amount_and_currency(value) is None
+    for value in ("²", "9" * 5000, "-1", "0 1 2 3 4 5 6"):
+        assert parse_remind_days(value) is None
