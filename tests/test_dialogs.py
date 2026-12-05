@@ -855,3 +855,44 @@ async def test_month_end_expenses_and_details(dialog, monkeypatch):
     details = await d.tap(overview, "nav:total:1")
     assert "В среднем за месяц и год" in details.text
     assert details.message_id == overview.message_id
+
+
+async def test_settings_remove_payment_method_from_active_and_archived_only_in_own_chat(dialog):
+    d = dialog
+    await d.tap(await d.say("/add Первый 10₽ завтра | Visa 4029"), "add:save")
+    await d.tap(await d.say("/add Второй 20₽ завтра | visa   4029"), "add:save")
+    await d.tap(await d.say("/add Семья 30₽ завтра | Visa 4029", chat=d.group), "add:save")
+    active, archived = await d.db.list_subscriptions(d.dm.id)
+    await d.db.update_subscription(archived.id, is_archived=True)
+    (group_sub,) = await d.db.list_subscriptions(d.group.id)
+
+    settings = await d.say("/settings")
+    methods = await d.tap(settings, "set:methods:0")
+    (key,) = [value for value in _buttons(methods) if value.startswith("set:method:")]
+    confirm = await d.tap(methods, key)
+    assert "Связанных платежей: 2" in confirm.text
+    delete = next(value for value in _buttons(confirm) if value.startswith("set:method_del:"))
+    await d.db.update_subscription(archived.id, payment_method="VISA 4029")
+    await d.tap(confirm, delete)
+    assert (await d.db.get_subscription(active.id)).payment_method == "Visa 4029"
+    assert d.answers[-1].show_alert
+
+    methods = await d.tap(await d.say("/settings"), "set:methods:0")
+    confirm = await d.tap(methods, key)
+    delete = next(value for value in _buttons(confirm) if value.startswith("set:method_del:"))
+    result = await d.tap(confirm, delete)
+    assert "Здесь появятся способы" in result.text
+    assert result.message_id == settings.message_id
+    assert (await d.db.get_subscription(active.id)).payment_method == ""
+    saved_archive = await d.db.get_subscription(archived.id)
+    assert saved_archive.payment_method == "" and saved_archive.is_archived
+    assert await d.db.get_subscription(group_sub.id) == group_sub
+
+    group_settings = await d.say("/settings", chat=d.group)
+    group_methods = await d.tap(group_settings, "set:methods:0")
+    confirm = await d.tap(group_methods, key)
+    delete = next(value for value in _buttons(confirm) if value.startswith("set:method_del:"))
+    d.bot.get_chat_member.return_value = SimpleNamespace(status="member")
+    await d.tap(confirm, delete)
+    assert d.answers[-1].show_alert
+    assert await d.db.get_subscription(group_sub.id) == group_sub

@@ -477,6 +477,7 @@ def settings_kb(
         InlineKeyboardButton(text="Часовой пояс", callback_data="set:tz"),
         InlineKeyboardButton(text="Время", callback_data="set:time"),
     )
+    kb.row(InlineKeyboardButton(text="Способы оплаты", callback_data="set:methods:0"))
     if space.is_group:
         new_policy = "admins" if space.group_edit_policy == "all" else "all"
         label = "Только админы" if new_policy == "admins" else "Все участники"

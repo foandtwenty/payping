@@ -15,6 +15,7 @@ import aiosqlite
 
 from payping.dates import advance_billing_date
 from payping.models import FxRatesSnapshot, SnoozedReminder, Space, Subscription, validated_rates
+from payping.parsing import parse_payment_method
 
 SCHEMA_SQL = """
 PRAGMA journal_mode = WAL;
@@ -495,6 +496,35 @@ class Database:
         ) as cur:
             rows = await cur.fetchall()
             return [_row_to_sub(r) for r in rows]
+
+    async def payment_method_rows(
+        self, chat_id: int, *, conn: aiosqlite.Connection | None = None
+    ) -> list[tuple[int, str]]:
+        async with (conn or self.conn).execute(
+            "SELECT id, payment_method FROM subscriptions "
+            "WHERE chat_id = ? AND payment_method != '' ORDER BY id",
+            (chat_id,),
+        ) as cur:
+            return [(row["id"], row["payment_method"]) for row in await cur.fetchall()]
+
+    async def clear_payment_method(
+        self, chat_id: int, label: str, expected: list[tuple[int, str]]
+    ) -> bool:
+        async with self._transaction() as conn:
+            current = [
+                (sub_id, raw)
+                for sub_id, raw in await self.payment_method_rows(chat_id, conn=conn)
+                if (method := parse_payment_method(raw)) and method.casefold() == label.casefold()
+            ]
+            if not current or current != expected:
+                return False
+            now = _now_iso()
+            await conn.executemany(
+                "UPDATE subscriptions SET payment_method = '', updated_at = ? "
+                "WHERE chat_id = ? AND id = ?",
+                [(now, chat_id, sub_id) for sub_id, _ in current],
+            )
+            return True
 
     async def update_subscription(self, sub_id: int, *, expected: Subscription | None = None, **fields: Any) -> Subscription | None:
         allowed = {

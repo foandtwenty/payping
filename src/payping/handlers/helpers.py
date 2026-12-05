@@ -19,12 +19,16 @@ from payping.rates import FxRatesService, compute_totals
 _BOT_USERNAME_CACHE: dict[int, str] = {}
 
 
+def payment_method_token(label: str) -> str:
+    return blake2s(label.casefold().encode(), digest_size=8).hexdigest()
+
+
 async def saved_payment_methods(db: Database, chat_id: int) -> dict[str, str]:
     methods = {}
     for sub in await db.list_subscriptions(chat_id):
         label = parse_payment_method(sub.payment_method)
         if label:
-            token = blake2s(label.casefold().encode(), digest_size=8).hexdigest()
+            token = payment_method_token(label)
             methods.setdefault(token, label)
             if len(methods) == 5:
                 break

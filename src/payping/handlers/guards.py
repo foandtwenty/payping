@@ -75,6 +75,12 @@ def valid_callback(value: str) -> bool:
         if action == "view":
             return not args or (len(args) == 1 and args[0].isdecimal())
         return not args and action in {"manage", "details", "actions", "history", "del", "del_ok", "eremc"}
+    if value.startswith("set:methods:"):
+        return len(parts) == 3 and parts[2].isdecimal()
+    if value.startswith("set:method:"):
+        return len(parts) == 3 and _method_token(parts[2])
+    if value.startswith("set:method_del:"):
+        return len(parts) == 4 and all(_method_token(part) for part in parts[2:])
     if value.startswith("set:curp:"):
         return parts[-1] in CURRENCIES and len(parts) == 3
     if value.startswith("set:tzp:"):

@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import json
 import re
+from hashlib import blake2s
 
 from aiogram import Bot, F, Router
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from payping.dates import parse_timezone_input, timezone_label
 from payping.db import Database
@@ -15,6 +18,7 @@ from payping.handlers.helpers import (
     ensure_chat_space,
     get_bot_username,
     input_prompt,
+    payment_method_token,
     render_panel,
     safe_edit_or_send,
     try_delete_user_message,
@@ -26,6 +30,7 @@ from payping.keyboards import (
     settings_kb,
     timezone_kb,
 )
+from payping.parsing import parse_payment_method
 from payping.permissions import can_manage_settings, is_group_admin
 
 router = Router(name="settings")
@@ -65,6 +70,83 @@ async def cb_settings(call: CallbackQuery, state: FSMContext, db: Database, bot:
         reply_markup=settings_kb(space, username, is_forum=bool(call.message.chat.is_forum)),
     )
     await call.answer()
+
+
+def _methods_panel(
+    methods: dict[str, tuple[str, list[tuple[int, str]]]], page: int
+) -> tuple[str, InlineKeyboardMarkup]:
+    ordered = sorted(methods.items(), key=lambda item: item[1][0].casefold())
+    page_size = 6
+    last_page = max(0, (len(ordered) - 1) // page_size)
+    page = min(page, last_page)
+    kb = InlineKeyboardBuilder()
+    for token, (label, _) in ordered[page * page_size : (page + 1) * page_size]:
+        caption = label if len(label) <= 32 else label[:31] + "…"
+        kb.row(InlineKeyboardButton(text=caption, callback_data=f"set:method:{token}"))
+    nav = []
+    if page:
+        nav.append(InlineKeyboardButton(text="‹ Назад", callback_data=f"set:methods:{page - 1}"))
+    if page < last_page:
+        nav.append(InlineKeyboardButton(text="Дальше ›", callback_data=f"set:methods:{page + 1}"))
+    if nav:
+        kb.row(*nav)
+    kb.row(InlineKeyboardButton(text="‹ Настройки", callback_data="nav:settings"))
+    hint = "Выбери способ, чтобы убрать его из платежей." if ordered else "Здесь появятся способы, которые ты укажешь в платежах."
+    return f"<b>Способы оплаты</b>\n{hint}", kb.as_markup()
+
+
+@router.callback_query(F.data.startswith(("set:methods:", "set:method:", "set:method_del:")))
+async def cb_payment_methods(call: CallbackQuery, db: Database, bot: Bot) -> None:
+    assert isinstance(call.message, Message) and call.data
+    space = await ensure_chat_space(db, call.message)
+    if not space.is_active or not await can_manage_settings(bot, space, call.from_user.id):
+        await call.answer("Нет прав менять настройки этого чата.", show_alert=True)
+        return
+    _, action, token, *args = call.data.split(":")
+    methods = {}
+    for sub_id, raw in await db.payment_method_rows(space.chat_id):
+        label = parse_payment_method(raw)
+        if label:
+            key = payment_method_token(label)
+            _, rows = methods.setdefault(key, (label, []))
+            rows.append((sub_id, raw))
+    if action == "methods":
+        text, markup = _methods_panel(methods, int(token))
+        await safe_edit_or_send(db, call, text, reply_markup=markup)
+        await call.answer()
+        return
+    if token not in methods:
+        await call.answer("Этот способ уже убран.", show_alert=True)
+        return
+    label, rows = methods[token]
+    snapshot = json.dumps([space.chat_id, rows]).encode()
+    stamp = blake2s(snapshot, digest_size=8).hexdigest()
+    if action == "method":
+        markup = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(
+                text="Убрать из платежей",
+                callback_data=f"set:method_del:{token}:{stamp}",
+                style="danger",
+            )],
+            [InlineKeyboardButton(text="Отмена", callback_data="set:methods:0")],
+        ])
+        await safe_edit_or_send(
+            db, call, f"<b>{esc(label)}</b>\n\n"
+            f"Убрать этот способ оплаты? Связанных платежей: {len(rows)}, включая архив. "
+            "Сами платежи сохранятся.",
+            reply_markup=markup,
+        )
+        await call.answer()
+        return
+    if args != [stamp] or not await db.clear_payment_method(space.chat_id, label, rows):
+        await call.answer("Список платежей изменился. Открой способ оплаты заново.", show_alert=True)
+        text, markup = _methods_panel(methods, 0)
+        await safe_edit_or_send(db, call, text, reply_markup=markup)
+        return
+    del methods[token]
+    text, markup = _methods_panel(methods, 0)
+    await safe_edit_or_send(db, call, text, reply_markup=markup)
+    await call.answer("Способ оплаты убран")
 
 
 @router.callback_query(F.data == "set:tz")
