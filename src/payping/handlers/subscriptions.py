@@ -12,7 +12,12 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 
 from payping.dates import format_date_ru, format_remind_days_ru, roll_forward_to_date, space_zone
 from payping.db import Database
-from payping.formatting import esc, format_list_text, format_subscription_card
+from payping.formatting import (
+    esc,
+    format_list_text,
+    format_subscription_card,
+    format_subscription_menu,
+)
 from payping.handlers.helpers import (
     ensure_chat_space,
     get_bot_username,
@@ -118,7 +123,7 @@ async def cb_list(call: CallbackQuery, db: Database, bot: Bot) -> None:
 
 
 @router.callback_query(F.data.startswith("sub:view:"))
-@router.callback_query(F.data.startswith("sub:manage:"))
+@router.callback_query(F.data.startswith(("sub:manage:", "sub:details:", "sub:actions:")))
 async def cb_view_sub(call: CallbackQuery, state: FSMContext, db: Database) -> None:
     await state.clear()
     if not isinstance(call.message, Message):
@@ -134,14 +139,14 @@ async def cb_view_sub(call: CallbackQuery, state: FSMContext, db: Database) -> N
     if sub is None:
         await call.answer("Платёж не найден или уже удалён", show_alert=True)
         return
-    await safe_edit_or_send(
-        db,
-        call,
-        format_subscription_card(sub, space_today(space)),
-        reply_markup=subscription_manage_kb(sub)
-        if action == "manage" and not sub.is_archived
-        else subscription_card_kb(sub, page),
-    )
+    today = space_today(space)
+    if action in {"manage", "details", "actions"} and not sub.is_archived:
+        text = format_subscription_menu(sub, today, action)
+        markup = subscription_manage_kb(sub, action)
+    else:
+        text = format_subscription_card(sub, today)
+        markup = subscription_card_kb(sub, page)
+    await safe_edit_or_send(db, call, text, reply_markup=markup)
     await call.answer()
 
 
@@ -163,9 +168,10 @@ async def cb_payment_history(call: CallbackQuery, db: Database) -> None:
         )
     else:
         rows.append("Отметок об оплате пока нет.")
+    section = "view" if sub.is_archived else "actions"
     back = InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="‹ К платежу", callback_data=f"sub:view:{sub.id}")]
+            [InlineKeyboardButton(text="‹ Назад", callback_data=f"sub:{section}:{sub.id}")]
         ]
     )
     await safe_edit_or_send(db, call, "\n".join(rows), reply_markup=back)
@@ -466,7 +472,7 @@ async def cb_edit_field(
                 sub.remind_days,
                 toggle_prefix=f"sub:erem:{sub.id}",
                 custom_cb=f"sub:eremc:{sub.id}",
-                done_cb=f"sub:view:{sub.id}",
+                done_cb=f"sub:details:{sub.id}",
             ),
         )
         await call.answer()
@@ -502,13 +508,14 @@ async def cb_edit_field(
         await call.answer()
         return
     target_state, prompt_text = prompts[field]
+    section = "manage" if field in {"amount", "date"} else "details"
     await state.set_state(target_state)
     await input_prompt(
         db,
         call,
         state,
         prompt_text,
-        cancel_markup=edit_cancel_kb(f"sub:manage:{sub.id}"),
+        cancel_markup=edit_cancel_kb(f"sub:{section}:{sub.id}"),
     )
     await call.answer()
 
@@ -601,7 +608,7 @@ async def cb_edit_remind_toggle(call: CallbackQuery, db: Database, bot: Bot) -> 
             updated.remind_days,
             toggle_prefix=f"sub:erem:{updated.id}",
             custom_cb=f"sub:eremc:{updated.id}",
-            done_cb=f"sub:view:{updated.id}",
+            done_cb=f"sub:details:{updated.id}",
         ),
     )
     await call.answer()
@@ -646,7 +653,6 @@ async def _finish_edit(
     data = await state.get_data()
     panel_id = data.get("panel_id") if message.chat.type == "private" else None
     await state.clear()
-    await try_delete_user_message(message)
     updated = await db.update_subscription(sub.id, expected=sub, **changes)
     if updated is None:
         await render_panel(db, message, panel_id, "Платёж уже изменился. Открой его через /list.")
@@ -659,6 +665,7 @@ async def _finish_edit(
         "<i>✓ Изменения сохранены</i>\n\n" + format_subscription_card(updated, space_today(space)),
         reply_markup=subscription_card_kb(updated),
     )
+    await try_delete_user_message(message)
 
 
 @router.message(EditSubStates.period_custom, F.text, ~F.text.startswith("/"))

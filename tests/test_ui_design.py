@@ -12,6 +12,7 @@ from payping.formatting import (
     format_settings_text,
     format_snooze_reminder,
     format_subscription_card,
+    format_subscription_menu,
     format_totals_pages,
 )
 from payping.keyboards import (
@@ -110,6 +111,8 @@ def test_all_keyboards_have_no_colored_emojis_and_safe_button_widths() -> None:
         subscriptions_list_kb([sub1, sub2], dm, 0, 6, "pay_ping_bot"),
         subscription_card_kb(sub1),
         subscription_manage_kb(sub1),
+        subscription_manage_kb(sub1, "details"),
+        subscription_manage_kb(sub1, "actions"),
         delete_confirm_kb(1),
         reminder_actions_kb([sub1]),
         reminder_actions_kb([sub1, sub2]),
@@ -160,6 +163,7 @@ def test_all_screens_are_monochrome_and_balanced_html() -> None:
         format_home_text(grp, [], today, "PayPing"),
         format_list_text([sub], dm, 0, 6),
         format_subscription_card(sub, today),
+        *(format_subscription_menu(sub, today, section) for section in ("manage", "details", "actions")),
         format_draft_card(draft, today),
         *format_totals_pages(report, dm),
         format_settings_text(dm),

@@ -121,12 +121,16 @@ async def test_quick_add_stale_save_paid_pause_delete(dialog):
         assert (await cur.fetchone())[0] == 1
     card = await d.tap(paid, f"sub:view:{sub.id}")
     manage = await d.tap(card, f"sub:manage:{sub.id}")
+    details = await d.tap(manage, f"sub:details:{sub.id}")
+    actions = await d.tap(details, f"sub:actions:{sub.id}")
     pause = f"sub:pause:{sub.id}:0"
-    paused = await d.tap(manage, pause)
-    await d.tap(manage, pause)
+    paused = await d.tap(actions, pause)
+    await d.tap(actions, pause)
     assert (await d.db.get_subscription(sub.id)).is_paused
     manage = await d.tap(paused, f"sub:manage:{sub.id}")
-    archived = await d.tap(manage, f"sub:archive:{sub.id}:1")
+    details = await d.tap(manage, f"sub:details:{sub.id}")
+    actions = await d.tap(details, f"sub:actions:{sub.id}")
+    archived = await d.tap(actions, f"sub:archive:{sub.id}:1")
     assert await d.db.list_subscriptions(d.dm.id) == []
     history = await d.tap(archived, f"sub:history:{sub.id}")
     assert "История" in history.text and "20" in history.text
@@ -208,6 +212,8 @@ async def test_group_edit_rechecks_after_role_change(dialog, field, value):
     card = await d.tap(panel, "add:save")
     (sub,) = await d.db.list_subscriptions(d.group.id)
     card = await d.tap(card, f"sub:manage:{sub.id}")
+    if field not in {"amount", "date"}:
+        card = await d.tap(card, f"sub:details:{sub.id}")
     if field == "remind_custom":
         rem = await d.tap(card, f"sub:edit:{sub.id}:remind")
         await d.tap(rem, f"sub:eremc:{sub.id}")
@@ -224,7 +230,8 @@ async def test_commands_exit_edit_and_do_not_become_note(dialog):
     card = await d.tap(await d.say("/add Дом 10₽ 16"), "add:save")
     (sub,) = await d.db.list_subscriptions(d.dm.id)
     manage = await d.tap(card, f"sub:manage:{sub.id}")
-    await d.tap(manage, f"sub:edit:{sub.id}:note")
+    details = await d.tap(manage, f"sub:details:{sub.id}")
+    await d.tap(details, f"sub:edit:{sub.id}:note")
     report = await d.say("/total")
     assert "Сводка расходов" in report.text
     await d.say("не заметка")
@@ -266,7 +273,8 @@ async def test_edit_currency_stale_panel_and_cancel(dialog):
     updated = await d.db.get_subscription(sub.id)
     assert (updated.amount_minor, updated.currency) == (2500, "USD")
     manage = await d.tap(card, f"sub:manage:{sub.id}")
-    await d.tap(manage, f"sub:edit:{sub.id}:note")
+    details = await d.tap(manage, f"sub:details:{sub.id}")
+    await d.tap(details, f"sub:edit:{sub.id}:note")
     await d.say("/cancel")
     await d.say("это уже не заметка")
     assert await d.db.get_subscription(sub.id) == updated
@@ -277,11 +285,16 @@ async def test_group_scope_and_admin_controls(dialog):
     card = await d.tap(await d.say("/add Личный 10₽ 16"), "add:save")
     (sub,) = await d.db.list_subscriptions(d.dm.id)
     manage = await d.tap(card, f"sub:manage:{sub.id}")
+    details = await d.tap(manage, f"sub:details:{sub.id}")
+    actions = await d.tap(details, f"sub:actions:{sub.id}")
     listing = await d.say("/list")
     await d.tap(listing.model_copy(update={"chat": d.group}), f"sub:view:{sub.id}")
     assert d.answers[-1].show_alert
-    for key in ("archive", "manual", "pause", "paid", "edit", "manage"):
-        screen = card if key in {"paid", "manage"} else manage
+    for key, screen in (
+        ("archive", actions), ("pause", actions), ("actions", details),
+        ("details", manage), ("manual", manage), ("edit", manage),
+        ("paid", card), ("manage", card),
+    ):
         other_chat_card = screen.model_copy(update={"chat": d.group})
         button = next(
             b.callback_data
@@ -343,7 +356,8 @@ async def test_resume_one_time_requires_unpaid_date_and_supports_rename(dialog):
     card = await d.tap(await d.say("/add Дом 100₽ сегодня разово"), "add:save")
     (sub,) = await d.db.list_subscriptions(d.dm.id)
     manage = await d.tap(card, f"sub:manage:{sub.id}")
-    await d.tap(manage, f"sub:edit:{sub.id}:name")
+    details = await d.tap(manage, f"sub:details:{sub.id}")
+    await d.tap(details, f"sub:edit:{sub.id}:name")
     card = await d.say("Дом & сад")
     assert "Дом &amp; сад" in card.text
     paid = await d.tap(card, f"sub:paid:{sub.id}:{sub.next_billing_date}")
@@ -381,7 +395,8 @@ async def test_abandoned_edit_expires(dialog, monkeypatch):
     card = await d.tap(await d.say("/add Дом 100₽ 16"), "add:save")
     (sub,) = await d.db.list_subscriptions(d.dm.id)
     manage = await d.tap(card, f"sub:manage:{sub.id}")
-    await d.tap(manage, f"sub:edit:{sub.id}:note")
+    details = await d.tap(manage, f"sub:details:{sub.id}")
+    await d.tap(details, f"sub:edit:{sub.id}:note")
     monkeypatch.setattr("payping.handlers.guards.time", lambda: time() + 86401)
     notice = await d.say("текст на следующий день")
     assert "Прошли сутки" in notice.text
@@ -402,7 +417,8 @@ async def test_group_reply_in_different_topic_and_private_stale_reply(dialog):
     card = await d.tap(await d.say("/add Дом 100₽ 16", chat=d.group), "add:save")
     (sub,) = await d.db.list_subscriptions(d.group.id)
     manage = await d.tap(card, f"sub:manage:{sub.id}")
-    await d.tap(manage, f"sub:edit:{sub.id}:note")
+    details = await d.tap(manage, f"sub:details:{sub.id}")
+    await d.tap(details, f"sub:edit:{sub.id}:note")
     wrong_topic = d.message(d.group, d.user, "другая тема", reply_to_message=d.prompt)
     await d.feed(message=wrong_topic.model_copy(update={"message_thread_id": 88}))
     assert (await d.db.get_subscription(sub.id)).note == ""
@@ -436,7 +452,7 @@ async def test_one_line_from_menu_updates_original_card_and_saves_in_one_tap(dia
     saved = await d.tap(draft, "add:save")
     assert saved.message_id == home.message_id
     assert len(_buttons(saved)) == 3
-    assert len(d.deleted) == 1
+    assert len(d.deleted) == 2
     (sub,) = await d.db.list_subscriptions(d.dm.id)
     assert (sub.amount_minor, sub.currency, sub.anchor_day, sub.billing_period) == (
         2000,
@@ -642,7 +658,9 @@ async def test_archive_roundtrip_and_group_settings_are_admin_only(dialog):
     card = await d.tap(await d.say("/add Дом 100₽ завтра", chat=d.group), "add:save")
     (sub,) = await d.db.list_subscriptions(d.group.id)
     manage = await d.tap(card, f"sub:manage:{sub.id}")
-    archived = await d.tap(manage, f"sub:archive:{sub.id}:1")
+    details = await d.tap(manage, f"sub:details:{sub.id}")
+    actions = await d.tap(details, f"sub:actions:{sub.id}")
+    archived = await d.tap(actions, f"sub:archive:{sub.id}:1")
     assert await d.db.list_subscriptions(d.group.id) == []
     listing = await d.tap(archived, "nav:archive:0")
     card = await d.tap(listing, f"sub:view:{sub.id}")
@@ -735,3 +753,42 @@ async def test_missing_rate_does_not_show_partial_ruble_total(dialog):
     home = await d.say("/start")
     assert "В среднем за месяц · курс недоступен" in home.text
     assert "990\u00a0₸" in home.text
+
+
+async def test_edit_menu_and_reminders_reuse_payment_panel(dialog):
+    d = dialog
+    card = await d.tap(await d.say("/add Кинопаб 700₽ 05.01.2027 90д"), "add:save")
+    (sub,) = await d.db.list_subscriptions(d.dm.id)
+    manage = await d.tap(card, f"sub:manage:{sub.id}")
+    assert [len(row) for row in manage.reply_markup.inline_keyboard] == [2, 2, 2]
+    assert "<blockquote>" not in manage.text
+    details = await d.tap(manage, f"sub:details:{sub.id}")
+    reminders = await d.tap(details, f"sub:edit:{sub.id}:remind")
+    rows = reminders.reply_markup.inline_keyboard
+    assert all(len(row) <= 2 for row in rows)
+    assert rows[0][0].text == "✓ В день"
+    assert rows[1][0].text == "✓ 2 дня"
+    updated = await d.tap(reminders, f"sub:erem:{sub.id}:3")
+    assert updated.reply_markup.inline_keyboard[1][1].text == "✓ 3 дня"
+    assert (await d.db.get_subscription(sub.id)).remind_days == [7, 3, 2, 0]
+    back = await d.tap(updated, f"sub:details:{sub.id}")
+    assert back.text == details.text
+    assert all(panel.message_id == card.message_id for panel in (manage, details, reminders, updated, back))
+
+
+@pytest.mark.parametrize("private", [True, False])
+async def test_add_command_cleanup_follows_render_and_is_private(dialog, private):
+    d = dialog
+    chat = d.dm if private else d.group
+    home = await d.say("/start", chat=chat)
+    command = d.message(chat, d.user, "/add Кинопаб 700₽ 05.01.2027 90д")
+    d.bot.session.reset_mock()
+    await d.feed(message=command)
+    methods = [call.args[1] for call in d.bot.session.await_args_list]
+    assert "Кинопаб" in d.messages[-1].text
+    if private:
+        assert len(methods) == 2
+        assert isinstance(methods[0], EditMessageText) and methods[0].message_id == home.message_id
+        assert isinstance(methods[1], DeleteMessage) and methods[1].message_id == command.message_id
+    else:
+        assert not any(isinstance(method, DeleteMessage) for method in methods)

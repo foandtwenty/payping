@@ -7,7 +7,7 @@ from typing import Any
 
 from aiogram.types import CallbackQuery, Message
 
-from payping.handlers.helpers import render_panel, topic_id
+from payping.handlers.helpers import render_panel, topic_id, try_delete_user_message
 from payping.models import CURRENCIES, TIMEZONE_PRESETS, is_valid_period
 from payping.permissions import can_edit_space, can_manage_settings
 
@@ -68,7 +68,7 @@ def valid_callback(value: str) -> bool:
             }
         if action == "view":
             return not args or (len(args) == 1 and args[0].isdecimal())
-        return not args and action in {"manage", "history", "del", "del_ok", "eremc"}
+        return not args and action in {"manage", "details", "actions", "history", "del", "del_ok", "eremc"}
     if value.startswith("set:curp:"):
         return parts[-1] in CURRENCIES and len(parts) == 3
     if value.startswith("set:tzp:"):
@@ -186,7 +186,10 @@ async def guard_message(handler: Handler, message: Message, data: dict[str, Any]
     if "command" in data:
         if data["command"].command != "cancel":
             await state.clear()
-    elif (
+        result = await handler(message, data)
+        await try_delete_user_message(message)
+        return result
+    if (
         data.get("raw_state")
         and not (message.text or "").startswith("/")
         and not (message.migrate_to_chat_id or message.migrate_from_chat_id)

@@ -341,8 +341,8 @@ async def msg_private_quick_or_hint(message: Message, state: FSMContext, db: Dat
     raw = (message.text or "").strip()
     quick = parse_quick_add(raw, space_today(space), space.base_currency)
     if quick is not None:
-        await try_delete_user_message(message)
         await _start_card(db, message, state, space, quick=quick)
+        await try_delete_user_message(message)
         return
     await render_panel(
         db,

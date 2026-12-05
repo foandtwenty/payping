@@ -142,6 +142,21 @@ def format_subscription_card(
     return "\n".join(lines)
 
 
+def format_subscription_menu(sub: Subscription, today: date, section: str) -> str:
+    name = esc(sub.name)
+    if section == "details":
+        return f"<b>Ещё настройки</b>\n{name}"
+    if section == "actions":
+        return f"<b>Действия с платежом</b>\n{name}"
+    period = esc(format_period_label(sub.billing_period).lower())
+    money = _money_html(sub.amount_minor, sub.currency)
+    next_payment = format_date_ru(sub.next_billing_date, today)
+    mode = ""
+    if sub.is_recurring:
+        mode = " · ручная оплата" if sub.manual_payment else " · автосписание"
+    return f"<b>{name}</b>\n{money} · {period}\nБлижайшая оплата · {next_payment}{mode}"
+
+
 def format_draft_card(draft: dict[str, Any], today: date) -> str:
     next_dt = draft.get("next_billing_date")
     if next_dt:
