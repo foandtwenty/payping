@@ -4,10 +4,9 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from payping.models import (
+    PERIOD_LABELS,
     POPULAR_CURRENCIES,
-    SERVICE_PRESETS,
     TIMEZONE_PRESETS,
-    BillingPeriod,
     Space,
     Subscription,
     currency_symbol,
@@ -66,69 +65,69 @@ def group_add_launch_kb(space: Space, bot_username: str, topic: int | None = Non
     return kb.as_markup()
 
 
-def add_presets_kb() -> InlineKeyboardMarkup:
+def period_kb(prefix: str, back_cb: str) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
-    for idx, (label, _val) in enumerate(SERVICE_PRESETS):
-        kb.button(text=label, callback_data=f"add:preset:{idx}")
+    for period, label in PERIOD_LABELS.items():
+        kb.button(text=label, callback_data=f"{prefix}:{period}")
     kb.adjust(2)
-    kb.row(InlineKeyboardButton(text="❌ Отмена", callback_data="add:cancel"))
+    kb.row(InlineKeyboardButton(text="← Назад", callback_data=back_cb))
     return kb.as_markup()
 
 
-def add_currency_kb(amount_minor: int) -> InlineKeyboardMarkup:
-    kb = InlineKeyboardBuilder()
-    for code in POPULAR_CURRENCIES:
-        kb.button(text=format_money(amount_minor, code), callback_data=f"add:cur:{code}")
-    kb.adjust(2)
-    kb.row(
-        InlineKeyboardButton(text="← Назад", callback_data="add:back:amount"),
-        InlineKeyboardButton(text="❌ Отмена", callback_data="add:cancel"),
-    )
-    return kb.as_markup()
-
-
-def add_period_kb(*, prefix: str = "add:per", include_back: bool = True, back_cb: str = "add:back:amount") -> InlineKeyboardMarkup:
-    kb = InlineKeyboardBuilder()
-    kb.button(text="📅 Каждый месяц", callback_data=f"{prefix}:{BillingPeriod.MONTHLY}")
-    kb.button(text="📱 Раз в 30 дней", callback_data=f"{prefix}:{BillingPeriod.EVERY_30D}")
-    kb.button(text="Раз в 28 дней", callback_data=f"{prefix}:{BillingPeriod.EVERY_28D}")
-    kb.button(text="🗓 Раз в год", callback_data=f"{prefix}:{BillingPeriod.YEARLY}")
-    kb.button(text="📆 Раз в 3 мес", callback_data=f"{prefix}:{BillingPeriod.QUARTERLY}")
-    kb.button(text="🔄 Каждую неделю", callback_data=f"{prefix}:{BillingPeriod.WEEKLY}")
-    kb.button(text="1️⃣ Разовый платёж", callback_data=f"{prefix}:{BillingPeriod.ONCE}")
-    kb.adjust(2)
-    if include_back:
-        kb.row(
-            InlineKeyboardButton(text="← Назад", callback_data=back_cb),
-            InlineKeyboardButton(text="❌ Отмена", callback_data="add:cancel"),
+def add_card_kb(
+    mode: str, field: str | None, period: str, remind_days: list[int]
+) -> InlineKeyboardMarkup:
+    if mode == "period":
+        return period_kb("add:per", "add:show:review")
+    if mode == "reminders":
+        return remind_days_kb(
+            remind_days,
+            toggle_prefix="add:rem:t",
+            custom_cb="add:show:remind_text",
+            done_cb="add:show:options",
         )
-    elif prefix.startswith("sub:eper:"):
-        kb.row(InlineKeyboardButton(text="← К платежу", callback_data=f"sub:view:{prefix.split(':')[-1]}"))
-    return kb.as_markup()
-
-
-def add_date_quick_kb() -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
-    kb.button(text="Сегодня", callback_data="add:date:today")
-    kb.button(text="Завтра", callback_data="add:date:tomorrow")
-    kb.button(text="1-го числа", callback_data="add:date:d1")
-    kb.button(text="15-го числа", callback_data="add:date:d15")
-    kb.adjust(2)
-    kb.row(
-        InlineKeyboardButton(text="← Назад", callback_data="add:back:period"),
-        InlineKeyboardButton(text="❌ Отмена", callback_data="add:cancel"),
-    )
+    if mode == "options":
+        for label, key in (
+            ("Название", "name"),
+            ("Сумма и валюта", "amount"),
+            ("Дата", "date"),
+            ("Напоминания", "reminders"),
+            ("Способ оплаты", "method"),
+            ("Заметка", "note"),
+            ("Промо", "promo"),
+        ):
+            kb.button(text=label, callback_data=f"add:show:{key}")
+        kb.adjust(2)
+        kb.row(InlineKeyboardButton(text="← К карточке", callback_data="add:show:review"))
+        return kb.as_markup()
+
+    if mode == "review" and field is None:
+        kb.row(InlineKeyboardButton(text="Сохранить", callback_data="add:save", style="primary"))
+    if field == "date":
+        kb.row(
+            InlineKeyboardButton(text="Сегодня", callback_data="add:date:today"),
+            InlineKeyboardButton(text="Завтра", callback_data="add:date:tomorrow"),
+        )
+    if mode == "review":
+        if field != "name":
+            kb.row(
+                InlineKeyboardButton(text=PERIOD_LABELS[period], callback_data="add:show:period"),
+                InlineKeyboardButton(text="Параметры", callback_data="add:show:options"),
+            )
+        kb.row(InlineKeyboardButton(text="Отмена", callback_data="add:cancel"))
+    else:
+        back = "reminders" if mode == "remind_text" else "options"
+        kb.row(InlineKeyboardButton(text="← Назад", callback_data=f"add:show:{back}"))
     return kb.as_markup()
 
 
 def remind_days_kb(
     selected: list[int],
     *,
-    toggle_prefix: str = "add:rem:t",
-    custom_cb: str = "add:rem:custom",
-    done_cb: str = "add:rem:next",
-    back_cb: str | None = "add:back:date",
-    cancel_cb: str | None = "add:cancel",
+    toggle_prefix: str,
+    custom_cb: str,
+    done_cb: str,
 ) -> InlineKeyboardMarkup:
     selected_set = set(selected)
     kb = InlineKeyboardBuilder()
@@ -144,46 +143,6 @@ def remind_days_kb(
         InlineKeyboardButton(text="✏️ Свой интервал", callback_data=custom_cb),
         InlineKeyboardButton(text="✅ Готово", callback_data=done_cb),
     )
-    footer: list[InlineKeyboardButton] = []
-    if back_cb:
-        footer.append(InlineKeyboardButton(text="← Назад", callback_data=back_cb))
-    if cancel_cb:
-        footer.append(InlineKeyboardButton(text="❌ Отмена", callback_data=cancel_cb))
-    if footer:
-        kb.row(*footer)
-    return kb.as_markup()
-
-
-def add_confirm_kb(has_method: bool, has_promo: bool, has_note: bool) -> InlineKeyboardMarkup:
-    kb = InlineKeyboardBuilder()
-    kb.row(InlineKeyboardButton(text="✅ Сохранить платёж", callback_data="add:save"))
-    kb.row(
-        InlineKeyboardButton(
-            text="💳 Изм. карту" if has_method else "💳 Способ оплаты",
-            callback_data="add:opt:method",
-        ),
-        InlineKeyboardButton(
-            text="🏷 Изм. промо" if has_promo else "🏷 Промо-цена",
-            callback_data="add:opt:promo",
-        ),
-    )
-    kb.row(
-        InlineKeyboardButton(
-            text="📝 Изм. заметку" if has_note else "📝 Заметка",
-            callback_data="add:opt:note",
-        ),
-        InlineKeyboardButton(text="← Назад", callback_data="add:back:remind"),
-    )
-    kb.row(InlineKeyboardButton(text="❌ Отмена", callback_data="add:cancel"))
-    return kb.as_markup()
-
-
-def cancel_only_kb(back_cb: str | None = None) -> InlineKeyboardMarkup:
-    kb = InlineKeyboardBuilder()
-    if back_cb:
-        kb.button(text="← Назад", callback_data=back_cb)
-    kb.button(text="❌ Отмена", callback_data="add:cancel")
-    kb.adjust(2)
     return kb.as_markup()
 
 
@@ -244,6 +203,17 @@ def subscription_card_kb(sub: Subscription) -> InlineKeyboardMarkup:
         kb.row(
             InlineKeyboardButton(text="✅ Оплачено", callback_data=f"sub:paid:{sub.id}:{sub.next_billing_date.isoformat()}")
         )
+    if sub.is_paused:
+        kb.row(InlineKeyboardButton(text="Возобновить", callback_data=f"sub:pause:{sub.id}:1"))
+    kb.row(
+        InlineKeyboardButton(text="Изменить", callback_data=f"sub:manage:{sub.id}"),
+        InlineKeyboardButton(text="К списку", callback_data="nav:list:0"),
+    )
+    return kb.as_markup()
+
+
+def subscription_manage_kb(sub: Subscription) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
     kb.row(
         InlineKeyboardButton(text="💰 Сумма", callback_data=f"sub:edit:{sub.id}:amount"),
         InlineKeyboardButton(text="📅 Дата", callback_data=f"sub:edit:{sub.id}:date"),
@@ -263,7 +233,7 @@ def subscription_card_kb(sub: Subscription) -> InlineKeyboardMarkup:
         InlineKeyboardButton(text=pause_label, callback_data=f"sub:pause:{sub.id}:{int(sub.is_paused)}"),
         InlineKeyboardButton(text="🗑 Удалить", callback_data=f"sub:del:{sub.id}"),
     )
-    kb.row(InlineKeyboardButton(text="← К списку", callback_data="nav:list:0"))
+    kb.row(InlineKeyboardButton(text="← К платежу", callback_data=f"sub:view:{sub.id}"))
     return kb.as_markup()
 
 

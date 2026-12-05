@@ -7,7 +7,7 @@ from typing import Any
 
 from aiogram.types import CallbackQuery, Message
 
-from payping.models import CURRENCIES, SERVICE_PRESETS, TIMEZONE_PRESETS, BillingPeriod
+from payping.models import CURRENCIES, TIMEZONE_PRESETS, BillingPeriod
 from payping.permissions import can_edit_space
 
 STALE = "Эта кнопка устарела. Открой /list, /settings или начни добавление через /add."
@@ -58,16 +58,29 @@ def valid_callback(value: str) -> bool:
                 "remind",
                 "promo",
             }
-        return not args and action in {"view", "del", "del_ok", "eremc"}
-    if value.startswith(("set:curp:", "add:cur:")):
+        return not args and action in {"view", "manage", "del", "del_ok", "eremc"}
+    if value.startswith("set:curp:"):
         return parts[-1] in CURRENCIES and len(parts) == 3
     if value.startswith("set:tzp:"):
         return parts[-1] in {zone for _, zone in TIMEZONE_PRESETS} and len(parts) == 3
     if value.startswith("add:per:"):
         return parts[-1] in BillingPeriod and len(parts) == 3
-    if value.startswith(("add:preset:", "set:hour:")):
-        limit = len(SERVICE_PRESETS) if parts[0] == "add" else 24
-        return len(parts) == 3 and parts[-1].isdecimal() and int(parts[-1]) < limit
+    if value.startswith("set:hour:"):
+        return len(parts) == 3 and parts[-1].isdecimal() and int(parts[-1]) < 24
+    if value.startswith("add:show:"):
+        return len(parts) == 3 and parts[-1] in {
+            "review",
+            "options",
+            "name",
+            "amount",
+            "date",
+            "period",
+            "method",
+            "note",
+            "promo",
+            "reminders",
+            "remind_text",
+        }
     if value.startswith(("nav:list:", "nav:total:")):
         return len(parts) == 3 and parts[-1].isdecimal()
     if value.startswith("add:rem:t:"):
@@ -89,22 +102,8 @@ def valid_callback(value: str) -> bool:
         "add:start",
         "add:cancel",
         "add:save",
-        "add:opt:method",
-        "add:opt:note",
-        "add:opt:promo",
-        "add:rem:custom",
-        "add:rem:next",
         "add:date:today",
         "add:date:tomorrow",
-        "add:date:d1",
-        "add:date:d15",
-        "add:back:name",
-        "add:back:amount",
-        "add:back:currency",
-        "add:back:period",
-        "add:back:date",
-        "add:back:remind",
-        "add:back:confirm",
     }
 
 
@@ -127,7 +126,7 @@ async def guard_callback(handler: Handler, call: CallbackQuery, data: dict[str, 
         draft = await state.get_data()
         if draft.get("panel_id") != message.message_id or (
             value.startswith("add:")
-            and not (data.get("raw_state") or "").startswith("AddSubStates:")
+            and (data.get("raw_state") != "AddSubStates:card" or value not in draft.get("panel_buttons", ()))
         ):
             await call.answer(STALE, show_alert=True)
             return
@@ -146,6 +145,7 @@ async def guard_callback(handler: Handler, call: CallbackQuery, data: dict[str, 
                 await state.clear()
                 await call.answer("Нет доступа к этому чату.", show_alert=True)
                 return
+            data["add_space"] = target
     elif value.startswith(("nav:", "set:", "sub:", "add:start")):
         await state.clear()
     return await handler(call, data)
@@ -193,6 +193,8 @@ async def guard_message(handler: Handler, message: Message, data: dict[str, Any]
             await state.clear()
             await message.answer("Доступ к платежу изменился. Открой список через /list.")
             return
+        if data.get("raw_state") == "AddSubStates:card":
+            data["add_space"] = space
         if "edit_version" in draft:
             sub = await data["db"].get_subscription(draft["edit_sub_id"])
             if not sub or sub.chat_id != chat_id or sub.updated_at != draft["edit_version"]:

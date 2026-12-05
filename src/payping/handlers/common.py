@@ -11,10 +11,11 @@ from aiogram.types import CallbackQuery, ChatMemberUpdated, Message
 from payping.config import Settings
 from payping.db import Database
 from payping.formatting import esc, format_help_text, format_home_text
-from payping.handlers.add_flow import start_add_wizard
+from payping.handlers.add_flow import AddSubStates, start_add_card
 from payping.handlers.helpers import (
     ensure_chat_space,
     get_bot_username,
+    render_panel,
     safe_edit_or_send,
     space_today,
 )
@@ -58,7 +59,7 @@ async def cmd_start(
                 "и её настройки разрешают тебе менять платежи."
             )
             return
-        await start_add_wizard(message, state, target_space, source_topic=int(topic) if topic else None)
+        await start_add_card(message, state, target_space, source_topic=int(topic) if topic else None)
         return
 
     subs = await db.list_subscriptions(space.chat_id)
@@ -93,14 +94,19 @@ async def cmd_cancel(
     settings: Settings,
 ) -> None:
     current = await state.get_state()
+    panel_id = (await state.get_data()).get("panel_id") if current == AddSubStates.card.state else None
     await state.clear()
     space = await ensure_chat_space(db, message)
     subs = await db.list_subscriptions(space.chat_id)
     username = await get_bot_username(bot)
     prefix = "Действие отменено.\n\n" if current else ""
-    await message.answer(
+    await render_panel(
+        message,
+        panel_id,
         prefix + format_home_text(space, subs, space_today(space), settings.bot_display_name),
-        reply_markup=main_menu_kb(space, username, message.message_thread_id if message.is_topic_message else None),
+        reply_markup=main_menu_kb(
+            space, username, message.message_thread_id if message.is_topic_message else None
+        ),
     )
 
 

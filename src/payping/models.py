@@ -54,21 +54,6 @@ CURRENCIES: dict[str, str] = {
 
 POPULAR_CURRENCIES: tuple[str, ...] = ("RUB", "USD", "EUR", "KZT", "BYN", "RSD", "TRY", "GBP")
 
-SERVICE_PRESETS: tuple[tuple[str, str], ...] = (
-    ("ChatGPT", "ChatGPT"),
-    ("Claude", "Claude"),
-    ("Gemini / Google One", "Google One"),
-    ("Spotify", "Spotify"),
-    ("iCloud", "iCloud"),
-    ("YouTube Premium", "YouTube Premium"),
-    ("Telegram Premium", "Telegram Premium"),
-    ("Яндекс Плюс", "Яндекс Плюс"),
-    ("Мобильная связь", "Мобильная связь"),
-    ("Домашний интернет", "Домашний интернет"),
-    ("Сервер / VPS", "VPS-сервер"),
-    ("Домен", "Домен"),
-)
-
 TIMEZONE_PRESETS: tuple[tuple[str, str], ...] = (
     ("Москва (UTC+3)", "Europe/Moscow"),
     ("Минск (UTC+3)", "Europe/Minsk"),

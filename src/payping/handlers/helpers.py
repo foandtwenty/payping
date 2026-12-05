@@ -50,21 +50,39 @@ async def ensure_chat_space(db: Database, message: Message) -> Space:
     )
 
 
+async def render_panel(
+    message: Message,
+    panel_id: int | None,
+    text: str,
+    reply_markup: InlineKeyboardMarkup | None = None,
+) -> int:
+    if panel_id is not None:
+        assert message.bot is not None
+        try:
+            await message.bot.edit_message_text(
+                chat_id=message.chat.id, message_id=panel_id, text=text, reply_markup=reply_markup
+            )
+            return panel_id
+        except TelegramBadRequest as exc:
+            reason = str(exc).lower()
+            if "message is not modified" in reason:
+                return panel_id
+            if (
+                "message to edit not found" not in reason
+                and "message can't be edited" not in reason
+            ):
+                raise
+    panel = await message.answer(text, reply_markup=reply_markup)
+    return panel.message_id
+
+
 async def safe_edit_or_send(
     call: CallbackQuery,
     text: str,
     reply_markup: InlineKeyboardMarkup | None = None,
-) -> Message | None:
-    msg = call.message
-    if not isinstance(msg, Message):
-        return
-    try:
-        edited = await msg.edit_text(text, reply_markup=reply_markup)
-        return edited if isinstance(edited, Message) else msg
-    except TelegramBadRequest as exc:
-        if "message is not modified" in str(exc).lower():
-            return msg
-        return await msg.answer(text, reply_markup=reply_markup)
+) -> None:
+    if isinstance(call.message, Message):
+        await render_panel(call.message, call.message.message_id, text, reply_markup)
 
 
 async def input_prompt(target: Message | CallbackQuery, state: FSMContext, text: str) -> None:

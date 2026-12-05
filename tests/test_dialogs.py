@@ -105,11 +105,13 @@ async def test_quick_add_stale_save_paid_pause_delete(dialog):
     assert (await d.db.get_subscription(sub.id)).next_billing_date != sub.next_billing_date
     async with d.db.conn.execute("SELECT COUNT(*) FROM payment_history") as cur:
         assert (await cur.fetchone())[0] == 1
+    manage = await d.tap(paid, f"sub:manage:{sub.id}")
     pause = f"sub:pause:{sub.id}:0"
-    paused = await d.tap(paid, pause)
-    await d.tap(paid, pause)
+    paused = await d.tap(manage, pause)
+    await d.tap(manage, pause)
     assert (await d.db.get_subscription(sub.id)).is_paused
-    confirm = await d.tap(paused, f"sub:del:{sub.id}")
+    manage = await d.tap(paused, f"sub:manage:{sub.id}")
+    confirm = await d.tap(manage, f"sub:del:{sub.id}")
     await d.tap(confirm, f"sub:del_ok:{sub.id}")
     assert await d.db.list_subscriptions(d.dm.id) == []
 
@@ -122,21 +124,19 @@ async def test_deep_link_wizard_group_destination_and_private_return(dialog):
     link = launch.reply_markup.inline_keyboard[0][0].url
     panel = await d.say("/start " + link.split("start=")[1])
     assert "Дом &lt;3" in panel.text
-    await d.tap(panel, "add:preset:0")
-    currency = await d.say("100")
-    period = await d.tap(currency, "add:cur:RUB")
-    dates = await d.tap(period, "add:per:monthly")
-    period = await d.tap(dates, "add:back:period")
-    dates = await d.tap(period, "add:per:every_28d")
-    reminder = await d.tap(dates, "add:date:tomorrow")
-    confirm = await d.tap(reminder, "add:rem:next")
-    await d.tap(confirm, "add:opt:note")
+    await d.say("ChatGPT")
+    await d.say("100")
+    filled = await d.say("завтра")
+    period = await d.tap(filled, "add:show:period")
+    filled = await d.tap(period, "add:per:every_28d")
+    options = await d.tap(filled, "add:show:options")
+    await d.tap(options, "add:show:note")
     confirm = await d.say("<дом>")
+    assert confirm.message_id == panel.message_id
     assert "&lt;дом&gt;" in confirm.text
     await d.tap(confirm, "add:save")
-    announcement = d.messages[-1]
+    announcement, receipt = d.messages[-2:]
     assert announcement.chat.id == space.chat_id
-    receipt = d.messages[-2]
     assert receipt.chat.id == d.dm.id and "Дом &lt;3" in receipt.text
     await d.tap(receipt, "nav:list:0")
     assert "Список пока пуст" in d.messages[-1].text
@@ -186,6 +186,7 @@ async def test_group_edit_rechecks_after_role_change(dialog, field, value):
     panel = await d.say("/add Дом 100₽ 15", chat=d.group)
     card = await d.tap(panel, "add:save")
     (sub,) = await d.db.list_subscriptions(d.group.id)
+    card = await d.tap(card, f"sub:manage:{sub.id}")
     if field == "remind_custom":
         rem = await d.tap(card, f"sub:edit:{sub.id}:remind")
         await d.tap(rem, f"sub:eremc:{sub.id}")
@@ -201,7 +202,8 @@ async def test_commands_exit_edit_and_do_not_become_note(dialog):
     d = dialog
     card = await d.tap(await d.say("/add Дом 10₽ 16"), "add:save")
     (sub,) = await d.db.list_subscriptions(d.dm.id)
-    await d.tap(card, f"sub:edit:{sub.id}:note")
+    manage = await d.tap(card, f"sub:manage:{sub.id}")
+    await d.tap(manage, f"sub:edit:{sub.id}:note")
     report = await d.say("/total")
     assert "Сводка расходов" in report.text
     await d.say("не заметка")
@@ -233,7 +235,8 @@ async def test_edit_currency_stale_panel_and_cancel(dialog):
     d = dialog
     card = await d.tap(await d.say("/add Дом 10₽ 16"), "add:save")
     (sub,) = await d.db.list_subscriptions(d.dm.id)
-    await d.tap(card, f"sub:edit:{sub.id}:amount")
+    manage = await d.tap(card, f"sub:manage:{sub.id}")
+    await d.tap(manage, f"sub:edit:{sub.id}:amount")
     old = await d.say("15")
     fresh = await d.say("25")
     await d.tap(old, f"sub:ecur:{sub.id}:USD")
@@ -241,7 +244,8 @@ async def test_edit_currency_stale_panel_and_cancel(dialog):
     card = await d.tap(fresh, f"sub:ecur:{sub.id}:USD")
     updated = await d.db.get_subscription(sub.id)
     assert (updated.amount_minor, updated.currency) == (2500, "USD")
-    await d.tap(card, f"sub:edit:{sub.id}:note")
+    manage = await d.tap(card, f"sub:manage:{sub.id}")
+    await d.tap(manage, f"sub:edit:{sub.id}:note")
     await d.say("/cancel")
     await d.say("это уже не заметка")
     assert await d.db.get_subscription(sub.id) == updated
@@ -251,14 +255,16 @@ async def test_group_scope_and_admin_controls(dialog):
     d = dialog
     card = await d.tap(await d.say("/add Личный 10₽ 16"), "add:save")
     (sub,) = await d.db.list_subscriptions(d.dm.id)
-    other_chat_card = card.model_copy(update={"chat": d.group})
+    manage = await d.tap(card, f"sub:manage:{sub.id}")
     listing = await d.say("/list")
     await d.tap(listing.model_copy(update={"chat": d.group}), f"sub:view:{sub.id}")
     assert d.answers[-1].show_alert
-    for key in ("del", "pause", "paid", "edit"):
+    for key in ("del", "pause", "paid", "edit", "manage"):
+        screen = card if key in {"paid", "manage"} else manage
+        other_chat_card = screen.model_copy(update={"chat": d.group})
         button = next(
             b.callback_data
-            for row in card.reply_markup.inline_keyboard
+            for row in screen.reply_markup.inline_keyboard
             for b in row
             if b.callback_data.startswith(f"sub:{key}:")
         )
@@ -308,14 +314,15 @@ async def test_restricted_former_member_cannot_open_deep_link(dialog):
     assert "Не удалось подтвердить" in denied.text
     d.bot.get_chat_member.return_value = SimpleNamespace(status="restricted", is_member=True)
     wizard = await d.say(f"/start add_{space.invite_token}")
-    assert "Шаг 1" in wizard.text
+    assert "Новый платёж" in wizard.text
 
 
 async def test_resume_one_time_requires_unpaid_date_and_supports_rename(dialog):
     d = dialog
     card = await d.tap(await d.say("/add Дом 100₽ сегодня разово"), "add:save")
     (sub,) = await d.db.list_subscriptions(d.dm.id)
-    await d.tap(card, f"sub:edit:{sub.id}:name")
+    manage = await d.tap(card, f"sub:manage:{sub.id}")
+    await d.tap(manage, f"sub:edit:{sub.id}:name")
     card = await d.say("Дом & сад")
     assert "Дом &amp; сад" in card.text
     paid = await d.tap(card, f"sub:paid:{sub.id}:{sub.next_billing_date}")
@@ -327,25 +334,22 @@ async def test_resume_one_time_requires_unpaid_date_and_supports_rename(dialog):
     assert not (await d.db.get_subscription(sub.id)).is_paused
 
 
-async def test_back_from_currency_and_unfinished_promo(dialog):
+async def test_card_edit_keeps_values_and_discards_unfinished_promo(dialog):
     d = dialog
-    await d.say("/add")
-    await d.say("Дом")
-    currencies = await d.say("15")
-    period = await d.tap(currencies, "add:cur:USD")
-    currencies = await d.tap(period, "add:back:currency")
-    assert any(
-        b.callback_data == "add:cur:EUR"
-        for row in currencies.reply_markup.inline_keyboard
-        for b in row
-    )
-    confirm = await d.say("/add Дом 20₽ 16")
-    await d.tap(confirm, "add:opt:promo")
+    panel = await d.say("/add Дом 20₽ 16")
+    options = await d.tap(panel, "add:show:options")
+    await d.tap(options, "add:show:amount")
+    draft = await d.say("15 EUR")
+    options = await d.tap(draft, "add:show:options")
+    await d.tap(options, "add:show:promo")
     amount = await d.say("завтра")
-    confirm = await d.tap(amount, "add:back:confirm")
+    options = await d.tap(amount, "add:show:options")
+    confirm = await d.tap(options, "add:show:review")
+    assert confirm.message_id == panel.message_id
     await d.tap(confirm, "add:save")
     (sub,) = await d.db.list_subscriptions(d.dm.id)
     assert sub.promo_end_date is None
+    assert (sub.amount_minor, sub.currency) == (1500, "EUR")
 
 
 async def test_abandoned_edit_expires(dialog, monkeypatch):
@@ -354,7 +358,8 @@ async def test_abandoned_edit_expires(dialog, monkeypatch):
     d = dialog
     card = await d.tap(await d.say("/add Дом 100₽ 16"), "add:save")
     (sub,) = await d.db.list_subscriptions(d.dm.id)
-    await d.tap(card, f"sub:edit:{sub.id}:note")
+    manage = await d.tap(card, f"sub:manage:{sub.id}")
+    await d.tap(manage, f"sub:edit:{sub.id}:note")
     monkeypatch.setattr("payping.handlers.guards.monotonic", lambda: monotonic() + 86401)
     notice = await d.say("текст на следующий день")
     assert "Прошли сутки" in notice.text
@@ -374,7 +379,8 @@ async def test_group_reply_in_different_topic_and_private_stale_reply(dialog):
     d = dialog
     card = await d.tap(await d.say("/add Дом 100₽ 16", chat=d.group), "add:save")
     (sub,) = await d.db.list_subscriptions(d.group.id)
-    await d.tap(card, f"sub:edit:{sub.id}:note")
+    manage = await d.tap(card, f"sub:manage:{sub.id}")
+    await d.tap(manage, f"sub:edit:{sub.id}:note")
     wrong_topic = d.message(d.group, d.user, "другая тема", reply_to_message=d.prompt)
     await d.feed(message=wrong_topic.model_copy(update={"message_thread_id": 88}))
     assert (await d.db.get_subscription(sub.id)).note == ""
@@ -384,3 +390,129 @@ async def test_group_reply_in_different_topic_and_private_stale_reply(dialog):
     await d.say("/add")
     error = await d.say("устаревший ответ", reply=first)
     assert "старый вопрос" in error.text
+
+
+def _buttons(message):
+    return [button.callback_data for row in message.reply_markup.inline_keyboard for button in row]
+
+
+async def test_one_line_from_menu_updates_original_card_and_saves_in_one_tap(dialog):
+    d = dialog
+    home = await d.say("/start")
+    panel = await d.tap(home, "add:start")
+    assert panel.message_id == home.message_id
+    assert _buttons(panel) == ["add:cancel"]
+    draft = await d.say("ChatGPT 20$ 16")
+    assert "<b>ChatGPT</b>" in draft.text and "20\u00a0$" in draft.text
+    assert draft.message_id == panel.message_id
+    assert not await d.db.list_subscriptions(d.dm.id)
+    assert _buttons(draft)[:1] == ["add:save"]
+    saved = await d.tap(draft, "add:save")
+    assert saved.message_id == home.message_id
+    assert len(_buttons(saved)) == 3
+    (sub,) = await d.db.list_subscriptions(d.dm.id)
+    assert (sub.amount_minor, sub.currency, sub.anchor_day, sub.billing_period) == (
+        2000,
+        "USD",
+        16,
+        "monthly",
+    )
+    assert sum(isinstance(c.args[1], SendMessage) for c in d.bot.session.await_args_list) == 1
+
+
+async def test_guided_input_and_errors_keep_the_same_panel(dialog):
+    d = dialog
+    space = await d.db.ensure_space(d.dm.id, "private")
+    await d.db.update_space(space.chat_id, base_currency="EUR")
+    panel = await d.say("/add")
+    screens = [
+        await d.say(value) for value in ("Интернет", "бесплатно", "20", "31.04", "16 декабря")
+    ]
+    assert all(screen.message_id == panel.message_id for screen in screens)
+    assert "Без валюты — EUR" in screens[0].text
+    assert "прочитать сумму" in screens[1].text
+    assert "20\u00a0€" in screens[2].text
+    assert "прочитать дату" in screens[3].text
+    assert "add:save" in _buttons(screens[4])
+    cancelled = await d.say("/cancel")
+    assert cancelled.message_id == panel.message_id
+    await d.tap(screens[4], "add:save")
+    assert not await d.db.list_subscriptions(d.dm.id)
+    assert sum(isinstance(c.args[1], SendMessage) for c in d.bot.session.await_args_list) == 1
+
+
+async def test_group_fast_add_uses_reply_to_same_card_for_corrections(dialog):
+    d = dialog
+    panel = await d.say("/add Дом 100₽ 16", chat=d.group)
+    options = await d.tap(panel, "add:show:options")
+    await d.tap(panel, "add:save")  # Old version of the same message.
+    assert not await d.db.list_subscriptions(d.group.id)
+    amount = await d.tap(options, "add:show:amount")
+    assert "Ответь на эту карточку" in amount.text
+    await d.say("200₽", chat=d.group)
+    assert d.messages[-1] == amount
+    changed = await d.say("300₽", chat=d.group, reply=amount)
+    assert changed.message_id == panel.message_id
+    await d.tap(changed, "add:save")
+    (sub,) = await d.db.list_subscriptions(d.group.id)
+    assert sub.amount_minor == 30000
+    assert sum(isinstance(c.args[1], SendMessage) for c in d.bot.session.await_args_list) == 1
+
+
+async def test_deleted_draft_recovers_once_with_a_new_card(dialog):
+    from aiogram.exceptions import TelegramBadRequest
+
+    d = dialog
+    panel = await d.say("/add")
+
+    async def transport(bot, method, **kwargs):
+        if isinstance(method, EditMessageText) and method.message_id == panel.message_id:
+            raise TelegramBadRequest(method=method, message="message to edit not found")
+        return await d.transport(bot, method, **kwargs)
+
+    d.bot.session.side_effect = transport
+    recovered = await d.say("Spotify")
+    assert recovered.message_id != panel.message_id
+    await d.say("20$")
+    draft = await d.say("16")
+    assert draft.message_id == recovered.message_id
+    assert "add:save" in _buttons(draft)
+
+
+async def test_custom_reminders_remain_on_card_after_period_change(dialog):
+    d = dialog
+    panel = await d.say("/add Spotify 10$ 16")
+    options = await d.tap(panel, "add:show:options")
+    reminders = await d.tap(options, "add:show:reminders")
+    await d.tap(reminders, "add:show:remind_text")
+    reminders = await d.say("21, 0")
+    reminders = await d.tap(reminders, "add:rem:t:0")
+    options = await d.tap(reminders, "add:show:options")
+    draft = await d.tap(options, "add:show:review")
+    period = await d.tap(draft, "add:show:period")
+    draft = await d.tap(period, "add:per:yearly")
+    assert draft.message_id == panel.message_id
+    assert "за 21 день" in draft.text
+    await d.tap(draft, "add:save")
+    (sub,) = await d.db.list_subscriptions(d.dm.id)
+    assert (sub.remind_days, sub.billing_period) == ([21], "yearly")
+
+
+async def test_group_announcement_failure_is_shown_on_private_card(dialog):
+    from aiogram.exceptions import TelegramForbiddenError
+
+    d = dialog
+    group = await d.db.ensure_space(d.group.id, "supergroup", "Дом")
+    panel = await d.say(f"/start add_{group.invite_token}")
+    draft = await d.say("Spotify 10$ 16")
+
+    async def transport(bot, method, **kwargs):
+        if isinstance(method, SendMessage) and method.chat_id == d.group.id:
+            raise TelegramForbiddenError(method=method, message="bot was removed")
+        return await d.transport(bot, method, **kwargs)
+
+    d.bot.session.side_effect = transport
+    receipt = await d.tap(draft, "add:save")
+    assert receipt.message_id == panel.message_id and receipt.chat.id == d.dm.id
+    assert "Платёж уже есть в /list группы" in receipt.text
+    assert len(await d.db.list_subscriptions(d.group.id)) == 1

@@ -70,8 +70,8 @@ def format_home_text(
                 "• 👨‍👩‍👧 Работаю и в <b>семейных чатах</b> (переписку не читаю)",
                 "",
                 "<b>Как добавить первый платёж:</b>",
-                "1️⃣ Нажми <b>«➕ Добавить платёж»</b> ниже — проведу по шагам за 15 секунд",
-                "2️⃣ Или отправь одной строкой: <code>/add ChatGPT 20$ 16</code>",
+                "Нажми <b>«➕ Добавить платёж»</b> и отправь название, сумму и дату.",
+                "Или отправь команду <code>/add ChatGPT 20$ 16</code>",
             ]
         )
     else:
@@ -188,24 +188,25 @@ def format_subscription_card(
 
 
 def format_draft_card(draft: dict[str, Any], today: date) -> str:
-    next_dt = date.fromisoformat(draft["next_billing_date"])
-    d_left = days_until(next_dt, today)
-    period_label = PERIOD_LABELS.get(draft["billing_period"], draft["billing_period"])
+    next_dt = draft.get("next_billing_date")
+    date_label = format_date_ru(date.fromisoformat(next_dt), today) if next_dt else "—"
+    amount = draft.get("amount_minor")
+    money = _money_html(amount, draft["currency"]) if amount is not None else "—"
+    period_label = PERIOD_LABELS[draft["billing_period"]].lower()
 
-    lines = ["✅ <b>Проверь платёж перед сохранением</b>"]
+    lines = ["<b>Новый платёж</b>"]
     if draft.get("target_chat_title"):
-        lines.append(f"👥 Будет добавлен в чат: <b>{esc(draft['target_chat_title'])}</b>")
-    lines.append("")
-    lines.append(f"📌 Название: <b>{esc(draft['name'])}</b>")
-    lines.append(
-        f"💰 Сумма: <b>{_money_html(draft['amount_minor'], draft['currency'])}</b>"
+        lines.append(f"В чат «{esc(draft['target_chat_title'])}»")
+    lines.extend(
+        (
+            "",
+            f"Название · <b>{esc(draft.get('name', '—'))}</b>",
+            f"Сумма · <b>{money}</b> · {period_label}",
+            f"Ближайшая оплата · <b>{date_label}</b>",
+        )
     )
-    lines.append(f"🔄 Период: {esc(period_label)}")
-    lines.append(
-        f"📅 Ближайшая оплата: <b>{format_date_ru(next_dt, today, full=True)}</b> "
-        f"<i>({format_days_left_ru(d_left)})</i>"
-    )
-    lines.append(f"🔔 Напоминания: {format_remind_days_ru(draft['remind_days'])}")
+    if next_dt or draft["mode"] in {"options", "reminders", "remind_text"}:
+        lines.append(f"Напоминания · {format_remind_days_ru(draft['remind_days'])}")
 
     if draft.get("payment_method"):
         lines.append(f"💳 Способ оплаты: {esc(draft['payment_method'])}")
@@ -348,7 +349,7 @@ def format_help_text(bot_name: str, *, is_group: bool) -> str:
         f"❓ <b>Как пользоваться {esc(bot_name)}</b>",
         "",
         "<b>Команды:</b>",
-        "• /add — добавить подписку или регулярный платёж",
+        "• /add — открыть карточку добавления платежа",
         "• /list — список всех платежей (просмотр, правка, удаление)",
         "• /total — подсчёт общих расходов по валютам и картам",
         "• /settings — часовой пояс, время напоминаний, валюта",

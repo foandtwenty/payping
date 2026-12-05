@@ -21,11 +21,12 @@ from payping.handlers.helpers import (
     space_today,
 )
 from payping.keyboards import (
-    add_period_kb,
     delete_confirm_kb,
     edit_currency_kb,
+    period_kb,
     remind_days_kb,
     subscription_card_kb,
+    subscription_manage_kb,
     subscriptions_list_kb,
 )
 from payping.models import Space, Subscription
@@ -101,12 +102,13 @@ async def cb_list(call: CallbackQuery, db: Database, bot: Bot) -> None:
 
 
 @router.callback_query(F.data.startswith("sub:view:"))
+@router.callback_query(F.data.startswith("sub:manage:"))
 async def cb_view_sub(call: CallbackQuery, state: FSMContext, db: Database) -> None:
     await state.clear()
     if not isinstance(call.message, Message):
         await call.answer()
         return
-    sub_id_s = (call.data or "").removeprefix("sub:view:")
+    _, action, sub_id_s = (call.data or "").split(":")
     if not sub_id_s.isdigit():
         await call.answer()
         return
@@ -118,7 +120,7 @@ async def cb_view_sub(call: CallbackQuery, state: FSMContext, db: Database) -> N
     await safe_edit_or_send(
         call,
         format_subscription_card(sub, space_today(space)),
-        reply_markup=subscription_card_kb(sub),
+        reply_markup=subscription_manage_kb(sub) if action == "manage" else subscription_card_kb(sub),
     )
     await call.answer()
 
@@ -318,7 +320,7 @@ async def cb_edit_field(
         await safe_edit_or_send(
             call,
             f"🔄 Выбери новый период для <b>{esc(sub.name)}</b>:",
-            reply_markup=add_period_kb(prefix=f"sub:eper:{sub.id}", include_back=False),
+            reply_markup=period_kb(f"sub:eper:{sub.id}", f"sub:manage:{sub.id}"),
         )
         await call.answer()
         return
@@ -333,8 +335,6 @@ async def cb_edit_field(
                 toggle_prefix=f"sub:erem:{sub.id}",
                 custom_cb=f"sub:eremc:{sub.id}",
                 done_cb=f"sub:view:{sub.id}",
-                back_cb=None,
-                cancel_cb=None,
             ),
         )
         await call.answer()
@@ -452,18 +452,16 @@ async def cb_edit_remind_toggle(call: CallbackQuery, db: Database, bot: Bot) -> 
         await call.answer("Платёж уже изменился. Открой его через /list.", show_alert=True)
         return
     await safe_edit_or_send(
-            call,
-            f"🔔 Напоминания для <b>{esc(updated.name)}</b>\n"
-            f"Сейчас: <b>{format_remind_days_ru(updated.remind_days)}</b>",
-            reply_markup=remind_days_kb(
-                updated.remind_days,
-                toggle_prefix=f"sub:erem:{updated.id}",
-                custom_cb=f"sub:eremc:{updated.id}",
-                done_cb=f"sub:view:{updated.id}",
-                back_cb=None,
-                cancel_cb=None,
-            ),
-        )
+        call,
+        f"🔔 Напоминания для <b>{esc(updated.name)}</b>\n"
+        f"Сейчас: <b>{format_remind_days_ru(updated.remind_days)}</b>",
+        reply_markup=remind_days_kb(
+            updated.remind_days,
+            toggle_prefix=f"sub:erem:{updated.id}",
+            custom_cb=f"sub:eremc:{updated.id}",
+            done_cb=f"sub:view:{updated.id}",
+        ),
+    )
     await call.answer()
 
 
