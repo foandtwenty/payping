@@ -176,3 +176,32 @@ def test_custom_periods_count_toward_average_and_upcoming():
     report = compute_totals([parking], "RUB", today, None)
     assert report.upcoming_7d.count == 3
     assert report.upcoming_30d.count == 10
+
+
+async def test_payment_methods_group_labels_and_convert_without_partial_totals(db):
+    from dataclasses import replace
+
+    from payping.formatting import format_subscription_card
+
+    today = date(2026, 12, 5)
+    first = _make_sub(1, "Spotify", 1200, "USD", "monthly", today, "Visa 4029 (BY)")
+    subs = [
+        first,
+        replace(first, id=2, amount_minor=99000, currency="KZT", payment_method="visa  4029 (by)"),
+        replace(first, id=3, amount_minor=10000, currency="RUB", payment_method="180д"),
+        replace(first, id=4, amount_minor=9000, currency="RUB", payment_method="Visa 1234"),
+    ]
+    fx = FxRatesSnapshot("USD", {"USD": 1.0, "RUB": 100.0, "KZT": 500.0}, datetime.now(UTC))
+    space = await db.ensure_space(1, "private", "User")
+    report = compute_totals(subs, "RUB", today, fx)
+    assert report.monthly_base_by_payment_method == {"Visa 1234": 9000, "Visa 4029 (BY)": 139800}
+    assert report.total_base_monthly == 158800
+    rendered = format_totals_text(report, space).split("По способам оплаты (в месяц)")[1]
+    assert "Visa 4029 (BY)  ·  <b>≈ 1\u00a0398\u00a0₽</b>" in rendered
+    assert "180д" not in rendered and "$" not in rendered and "₸" not in rendered
+    assert "проверь в настройках платежа" in format_subscription_card(subs[2], today)
+
+    report = compute_totals(subs, "RUB", today, None)
+    rendered = format_totals_text(report, space).split("По способам оплаты (в месяц)")[1]
+    assert "Visa 1234  ·  <b>90\u00a0₽</b>" in rendered
+    assert "Visa 4029 (BY)  ·  курс недоступен" in rendered

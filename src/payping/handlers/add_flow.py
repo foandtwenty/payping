@@ -43,10 +43,12 @@ from payping.models import (
     format_period_short,
 )
 from payping.parsing import (
+    PAYMENT_METHOD_HINT,
     PERIOD_INPUT_HINT,
     QuickAddDraft,
     parse_amount_and_currency,
     parse_date_input,
+    parse_payment_method,
     parse_period_input,
     parse_quick_add,
     parse_remind_days,
@@ -87,7 +89,7 @@ async def _render_card(
         "date": "Напиши дату, например <code>16</code> или <code>16 декабря</code>.",
         "period": "Как часто списывается платёж?",
         "period_custom": PERIOD_INPUT_HINT,
-        "method": "Напиши способ оплаты или отправь <code>-</code>, чтобы очистить.",
+        "method": "Напиши название, например <code>Visa 4029</code>. Чтобы очистить, отправь <code>-</code>.",
         "note": "Напиши заметку или отправь <code>-</code>, чтобы очистить.",
         "promo": "Напиши дату окончания промо или отправь <code>-</code>, чтобы убрать его.",
         "promo_amount": f"Напиши цену после промо в {currency} или отправь <code>-</code>, чтобы пропустить.",
@@ -189,7 +191,7 @@ async def cmd_add(
                 None,
                 "Не получилось разобрать строку. Попробуй так:\n"
                 "<code>/add ChatGPT 20$ 16</code>\n"
-                "<code>/add Spotify Duo 7.49$ 18.12 Основная карта</code>\n"
+                "<code>/add Spotify Duo 7.49$ 18.12 | Основная карта</code>\n"
                 "<code>/add Домен 11.84$ 19.11.2027 год</code>\n\n"
                 "Или просто напиши /add без аргументов для карточки добавления.",
             )
@@ -366,12 +368,16 @@ def _parse_field(
             return {}, PERIOD_INPUT_HINT
         days = data["remind_days"] if data.get("custom_reminders") else default_remind_days(period)
         return {"billing_period": period, "remind_days": days}, ""
-    if field in {"name", "method", "note"}:
+    if field == "method":
+        method = parse_payment_method(raw)
+        if method is None:
+            return {}, PAYMENT_METHOD_HINT
+        return {"payment_method": method}, ""
+    if field in {"name", "note"}:
         limit = 200 if field == "note" else 80
         if not raw or len(raw) > limit:
             return {}, f"Введи текст до {limit} символов."
-        key = "payment_method" if field == "method" else field
-        return {key: "" if field != "name" and raw == "-" else raw}, ""
+        return {field: "" if field != "name" and raw == "-" else raw}, ""
     if field in {"amount", "promo_amount"}:
         if field == "promo_amount" and raw == "-":
             return {

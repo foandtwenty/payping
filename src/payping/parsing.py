@@ -231,6 +231,29 @@ def parse_period_input(text: str) -> str | None:
     return make_custom_period(int(num_s), unit)
 
 
+def _looks_like_period(text: str) -> bool:
+    if parse_period_input(text) is not None:
+        return True
+    match = _CUSTOM_PERIOD_RE.fullmatch(text.lower().rstrip(",.;:"))
+    return bool(match and match[1] and match[2].rstrip(".") in _PERIOD_UNIT_MAP)
+
+
+def parse_payment_method(text: str) -> str | None:
+    """Normalize a payment label. None marks input that belongs in a different field."""
+    label = " ".join(text.split())
+    if label == "-":
+        return ""
+    if len(label) > 80 or _looks_like_period(label):
+        return None
+    return label
+
+
+PAYMENT_METHOD_HINT = (
+    "Укажи название, например <code>Visa 4029</code>, до 80 символов. "
+    "Интервал списания укажи в поле «Период»."
+)
+
+
 _AMOUNT_RE = re.compile(
     r"^\s*([^\d\s.,-]+)?\s*(\d+(?:[\s\u00a0]\d{3})*(?:[.,]\d{1,2})?)\s*([^\d\s]+)?\s*$"
 )
@@ -404,7 +427,8 @@ class QuickAddDraft:
 
 def parse_quick_add(text: str, today: date, default_currency: str) -> QuickAddDraft | None:
     """Find a complete amount/date pair so numbers in a service name stay in its name."""
-    tokens = text.split()
+    payment_text, separator, method_text = text.partition("|")
+    tokens = payment_text.split()
     best_score = None
     best_match = None
     for idx in range(1, len(tokens) - 1):
@@ -446,36 +470,32 @@ def parse_quick_add(text: str, today: date, default_currency: str) -> QuickAddDr
     name, amount_minor, final_currency, (next_date, anchor_day), rest = best_match
 
     period = BillingPeriod.MONTHLY
-    for span in range(min(4, len(rest)), 0, -1):
-        phrase = " ".join(rest[:span]).lower().rstrip(",.;:")
-        match = _CUSTOM_PERIOD_RE.fullmatch(phrase)
-        if match and match[1] and match[2] in _PERIOD_UNIT_MAP and not parse_period_input(phrase):
-            return None
-    note_tokens: list[str] = []
-    i = 0
+    method_tokens: list[str] = []
+    cursor = 0
     found_period = False
-    while i < len(rest):
-        matched: str | None = None
-        matched_span = 0
-        if not found_period:
-            for span in (4, 3, 2, 1):
-                if i + span > len(rest):
-                    continue
-                candidate = " ".join(rest[i : i + span])
-                parsed_p = parse_period_input(candidate)
-                if parsed_p is not None:
-                    matched = parsed_p
-                    matched_span = span
-                    break
-        if matched is not None:
-            period = matched
+    while cursor < len(rest):
+        for span in range(min(4, len(rest) - cursor), 0, -1):
+            candidate = " ".join(rest[cursor : cursor + span])
+            parsed = parse_period_input(candidate)
+            if parsed is None:
+                if _looks_like_period(candidate):
+                    return None
+                continue
+            if found_period:
+                return None
+            period = parsed
             found_period = True
-            i += matched_span
+            cursor += span
+            break
         else:
-            note_tokens.append(rest[i])
-            i += 1
+            method_tokens.append(rest[cursor])
+            cursor += 1
 
-    payment_method = " ".join(note_tokens).strip()[:80]
+    if separator and method_tokens:
+        return None
+    payment_method = parse_payment_method(method_text if separator else " ".join(method_tokens))
+    if payment_method is None:
+        return None
     return QuickAddDraft(
         name=name,
         amount_minor=amount_minor,

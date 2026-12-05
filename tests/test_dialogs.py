@@ -792,3 +792,20 @@ async def test_add_command_cleanup_follows_render_and_is_private(dialog, private
         assert isinstance(methods[1], DeleteMessage) and methods[1].message_id == command.message_id
     else:
         assert not any(isinstance(method, DeleteMessage) for method in methods)
+
+
+async def test_payment_method_input_rejects_billing_interval(dialog):
+    d = dialog
+    card = await d.tap(await d.say("/add VPN 990₽ завтра 180д"), "add:save")
+    (sub,) = await d.db.list_subscriptions(d.dm.id)
+    manage = await d.tap(card, f"sub:manage:{sub.id}")
+    details = await d.tap(manage, f"sub:details:{sub.id}")
+    prompt = await d.tap(details, f"sub:edit:{sub.id}:method")
+    rejected = await d.say("180д")
+    assert "укажи в поле «Период»" in rejected.text
+    assert (await d.db.get_subscription(sub.id)).payment_method == ""
+    saved = await d.say("Visa    4029")
+    assert saved.message_id == prompt.message_id == card.message_id
+    updated = await d.db.get_subscription(sub.id)
+    assert updated.payment_method == "Visa 4029"
+    assert updated.billing_period == "every:180:days"

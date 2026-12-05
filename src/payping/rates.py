@@ -18,6 +18,7 @@ from payping.models import (
     period_spec,
     validated_rates,
 )
+from payping.parsing import parse_payment_method
 
 if TYPE_CHECKING:
     from payping.db import Database
@@ -210,39 +211,33 @@ def compute_totals(
         y_minor = yearly_equivalent_minor(sub.amount_minor, sub.billing_period)
         yearly_by_currency[sub.currency] += y_minor
 
-        if sub.payment_method.strip():
-            key = sub.payment_method.strip().lower()
-            method_labels.setdefault(key, sub.payment_method.strip())
+        method = parse_payment_method(sub.payment_method)
+        if method:
+            key = method.casefold()
+            method_labels.setdefault(key, method)
             method_totals[key][sub.currency] += y_minor
 
     monthly_by_currency = {cur: round(value / 12) for cur, value in yearly_by_currency.items()}
-    unconverted: list[str] = []
-    total_base_yearly: int | None = None
-    total_base_monthly: int | None = None
-
-    if yearly_by_currency:
-        if len(yearly_by_currency) == 1 and base_currency in yearly_by_currency:
-            total_base_yearly = yearly_by_currency[base_currency]
-            total_base_monthly = round(total_base_yearly / 12)
-        elif fx is not None:
-            acc_yearly = 0
-            for cur, y_amount in yearly_by_currency.items():
-                conv = convert_minor(y_amount, cur, base_currency, fx.rates)
-                if conv is None:
-                    unconverted.append(cur)
-                else:
-                    acc_yearly += conv
-            if not unconverted:
-                total_base_yearly = acc_yearly
-                total_base_monthly = round(acc_yearly / 12)
-    else:
-        total_base_yearly = 0
-        total_base_monthly = 0
-
-    by_payment_method = {
-        method_labels[k]: {cur: round(value / 12) for cur, value in sorted(v.items())}
-        for k, v in method_totals.items()
+    rates = fx.rates if fx else {}
+    converted_yearly = {
+        cur: convert_minor(value, cur, base_currency, rates)
+        for cur, value in yearly_by_currency.items()
     }
+    unconverted = sorted(cur for cur, value in converted_yearly.items() if value is None)
+    total_base_yearly = (
+        None if unconverted else sum(value for value in converted_yearly.values() if value is not None)
+    )
+    total_base_monthly = None if total_base_yearly is None else round(total_base_yearly / 12)
+
+    by_payment_method = {}
+    monthly_base_by_payment_method = {}
+    for key in sorted(method_totals):
+        label = method_labels[key]
+        yearly = method_totals[key]
+        by_payment_method[label] = {cur: round(value / 12) for cur, value in sorted(yearly.items())}
+        converted = [convert_minor(value, cur, base_currency, rates) for cur, value in yearly.items()]
+        yearly_base = sum(value for value in converted if value is not None)
+        monthly_base_by_payment_method[label] = None if None in converted else round(yearly_base / 12)
 
     return TotalsReport(
         active_recurring_count=active_recurring_count,
@@ -253,10 +248,11 @@ def compute_totals(
         yearly_by_currency=dict(sorted(yearly_by_currency.items())),
         total_base_monthly=total_base_monthly,
         total_base_yearly=total_base_yearly,
-        unconverted_currencies=sorted(unconverted),
+        unconverted_currencies=unconverted,
         upcoming_7d=upcoming_7d,
         upcoming_30d=upcoming_30d,
         by_payment_method=by_payment_method,
+        monthly_base_by_payment_method=monthly_base_by_payment_method,
         rates_date=fx.fetched_at_utc.date() if fx else None,
         rates_is_fallback=fx.is_fallback if fx else False,
     )

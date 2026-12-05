@@ -40,9 +40,11 @@ from payping.keyboards import (
 )
 from payping.models import Space, Subscription, format_money
 from payping.parsing import (
+    PAYMENT_METHOD_HINT,
     PERIOD_INPUT_HINT,
     parse_amount_and_currency,
     parse_date_input,
+    parse_payment_method,
     parse_period_input,
     parse_remind_days,
 )
@@ -833,6 +835,18 @@ async def msg_edit_text(
         EditSubStates.method.state: ("payment_method", 80),
     }[await state.get_state()]
     value = (message.text or "").strip()
+    if field == "payment_method":
+        method = parse_payment_method(value)
+        if method is None:
+            await input_prompt(
+                db,
+                message,
+                state,
+                PAYMENT_METHOD_HINT,
+                cancel_markup=edit_cancel_kb(f"sub:details:{edit_sub.id}"),
+            )
+            return
+        value = method
     if field == "name" and not value:
         await try_delete_user_message(message)
         await input_prompt(

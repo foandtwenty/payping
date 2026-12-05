@@ -20,6 +20,7 @@ from payping.models import (
     format_money,
     format_period_label,
 )
+from payping.parsing import parse_payment_method
 
 
 def esc(text: str) -> str:
@@ -128,8 +129,11 @@ def format_subscription_card(
     ]
     if sub.is_recurring:
         details.append("Режим  ·  " + ("плачу сам" if sub.manual_payment else "автосписание"))
-    if sub.payment_method:
-        details.append(f"Способ оплаты  ·  {esc(sub.payment_method)}")
+    method = parse_payment_method(sub.payment_method)
+    if method:
+        details.append(f"Способ оплаты  ·  {esc(method)}")
+    elif method is None:
+        details.append("Способ оплаты  ·  проверь в настройках платежа")
     if sub.promo_end_date:
         promo_line = f"Промо до  ·  <b>{format_date_ru(sub.promo_end_date, today, full=True)}</b>"
         if sub.promo_after_amount_minor:
@@ -285,42 +289,25 @@ def format_totals_pages(report: TotalsReport, space: Space, *, paid_this_month: 
     )
     intro = [title, meta]
     sections: list[tuple[str, list[str]]] = []
-    if paid_this_month is not None:
-        marked = _join_currency_map(paid_this_month) if paid_this_month else "Пока нет отметок"
-        sections.append(("Отмечено оплаченным в этом месяце", [marked]))
+    if paid_this_month:
+        sections.append(("Отмечено оплаченным в этом месяце", [_join_currency_map(paid_this_month)]))
 
     if report.monthly_by_currency:
-        cur_lines: list[str] = []
-        for cur, m_val in report.monthly_by_currency.items():
-            y_val = report.yearly_by_currency.get(cur, m_val * 12)
-            cur_lines.append(
-                f"<b>{_money_html(m_val, cur)}</b> / мес  ·  <i>{_money_html(y_val, cur)} / год</i>"
-            )
-        if report.total_base_monthly is not None and report.total_base_yearly is not None:
-            single_same = (
-                len(report.monthly_by_currency) == 1
-                and report.base_currency in report.monthly_by_currency
-            )
-            if not single_same:
-                rate_note = ""
-                if report.rates_is_fallback:
-                    rate_note = " · ориентировочный курс"
-                elif report.rates_date:
-                    rate_note = f" · курс от {report.rates_date.strftime('%d.%m.%Y')}"
-                cur_lines.append("")
-                cur_lines.append(
-                    f"Всего в {esc(report.base_currency)} ({esc(currency_symbol(report.base_currency))})\n"
-                    f"<b>≈ {_money_html(report.total_base_monthly, report.base_currency)}</b> / мес  ·  "
-                    f"<b>≈ {_money_html(report.total_base_yearly, report.base_currency)}</b> / год"
-                )
-                if rate_note:
-                    cur_lines.append(f"<i>{rate_note.lstrip(' ·')}</i>")
-        elif report.unconverted_currencies:
-            cur_lines.append("")
-            cur_lines.append(
-                f"<i>Без пересчёта в {esc(report.base_currency)}: "
-                f"{esc(', '.join(report.unconverted_currencies))}</i>"
-            )
+        rate_note = ""
+        if report.total_base_monthly is None or report.total_base_yearly is None:
+            cur_lines = [f"Курс недоступен для {esc(', '.join(report.unconverted_currencies))}"]
+        else:
+            converted = any(cur != report.base_currency for cur in report.monthly_by_currency)
+            marker = "≈ " if converted else ""
+            month = _money_html(report.total_base_monthly, report.base_currency)
+            year = _money_html(report.total_base_yearly, report.base_currency)
+            cur_lines = [f"<b>{marker}{month}</b> / мес  ·  <b>{marker}{year}</b> / год"]
+            if converted and report.rates_is_fallback:
+                rate_note = "Ориентировочный курс"
+            elif converted and report.rates_date:
+                rate_note = f"Курс от {report.rates_date.strftime('%d.%m.%Y')}"
+        if rate_note:
+            cur_lines.append(f"<i>{rate_note}</i>")
         sections.append(("В среднем за месяц и год", cur_lines))
 
     upcoming_lines: list[str] = []
@@ -340,12 +327,16 @@ def format_totals_pages(report: TotalsReport, space: Space, *, paid_this_month: 
         upcoming_lines.append("За 30 дней  ·  списаний нет")
     sections.append(("Ближайшие списания", upcoming_lines))
 
-    if report.by_payment_method:
-        method_lines = [
-            f"{esc(method)}  ·  <b>{_join_currency_map(cur_map)}</b>"
-            for method, cur_map in report.by_payment_method.items()
-        ]
-        sections.append(("По способам оплаты (в мес.)", method_lines))
+    if report.monthly_base_by_payment_method:
+        method_lines = []
+        for method, amount in report.monthly_base_by_payment_method.items():
+            value = "курс недоступен"
+            if amount is not None:
+                currencies = report.by_payment_method[method]
+                marker = "≈ " if any(cur != report.base_currency for cur in currencies) else ""
+                value = f"<b>{marker}{_money_html(amount, report.base_currency)}</b>"
+            method_lines.append(f"{esc(method)}  ·  {value}")
+        sections.append(("По способам оплаты (в месяц)", method_lines))
 
     return _paginate_sections(title, intro, sections)
 
@@ -387,7 +378,7 @@ def format_settings_text(space: Space) -> str:
 def format_help_text(bot_name: str, *, is_group: bool) -> str:
     examples = [
         "<code>ChatGPT 20$ 16</code>",
-        "<code>Spotify Duo 7.49$ 18.12 Основная карта</code>",
+        "<code>Spotify Duo 7.49$ 18.12 | Основная карта</code>",
         "<code>Домен 11.84$ 19.11.2027 год</code>",
         "<code>Связь МТС 750 25 30д</code>",
     ]
@@ -440,8 +431,9 @@ def format_reminder_digest(items: list[DueReminderItem], today: date, *, include
         for item in due_today:
             sub = item.sub
             row = f"● <b>{esc(sub.name)}</b> — <b>{_money_html(sub.amount_minor, sub.currency)}</b>"
-            if include_details and sub.payment_method:
-                row += f" · {esc(sub.payment_method)}"
+            method = parse_payment_method(sub.payment_method) if include_details else None
+            if method:
+                row += f" · {esc(method)}"
             if include_details and sub.note:
                 row += f"\n   <i>{esc(sub.note)}</i>"
             rows.append(row)
@@ -457,8 +449,9 @@ def format_reminder_digest(items: list[DueReminderItem], today: date, *, include
                 f"· <b>{esc(sub.name)}</b> — <b>{_money_html(sub.amount_minor, sub.currency)}</b> "
                 f"<i>({when}, {dt_s})</i>"
             )
-            if include_details and sub.payment_method:
-                row += f" · {esc(sub.payment_method)}"
+            method = parse_payment_method(sub.payment_method) if include_details else None
+            if method:
+                row += f" · {esc(method)}"
             if include_details and sub.note:
                 row += f"\n   <i>{esc(sub.note)}</i>"
             rows.append(row)
@@ -493,8 +486,9 @@ def format_snooze_reminder(sub: Subscription, today: date, *, include_details: b
             f"<i>({format_days_left_ru(d_left)})</i>"
         ),
     ]
-    if include_details and sub.payment_method:
-        rows.append(f"Способ оплаты  ·  {esc(sub.payment_method)}")
+    method = parse_payment_method(sub.payment_method) if include_details else None
+    if method:
+        rows.append(f"Способ оплаты  ·  {esc(method)}")
     if include_details and sub.note:
         rows.append(f"Заметка  ·  {esc(sub.note)}")
     return "\n".join(["<b>Отложенное напоминание</b>", "", _quote(rows)])

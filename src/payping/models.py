@@ -331,5 +331,6 @@ class TotalsReport:
     upcoming_7d: UpcomingBucket
     upcoming_30d: UpcomingBucket
     by_payment_method: dict[str, dict[str, int]]
+    monthly_base_by_payment_method: dict[str, int | None]
     rates_date: date | None
     rates_is_fallback: bool

@@ -138,3 +138,13 @@ def test_custom_periods_in_quick_add_and_manual_input():
     for value in ("0 дней", "3651д", "10000д", "11 лет"):
         assert parse_period_input(value) is None
         assert parse_quick_add(f"Платёж 990₽ 21.12 {value}", today, "RUB") is None
+
+
+def test_quick_add_keeps_period_and_payment_method_separate():
+    today = date(2026, 12, 5)
+    prefix = "StealthSurf VPN 990₽ 21.12"
+    draft = parse_quick_add(f"{prefix} 180д | Visa   4029 (BY)", today, "RUB")
+    assert draft is not None
+    assert (draft.billing_period, draft.payment_method) == ("every:180:days", "Visa 4029 (BY)")
+    for rest in ("| 180д", "мес 180д", "Visa 0 дней", "0 дней | Visa"):
+        assert parse_quick_add(f"{prefix} {rest}", today, "RUB") is None
