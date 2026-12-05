@@ -36,7 +36,9 @@ fi
 "$APP_DIR/.venv/bin/pip" install --upgrade --no-cache-dir "$APP_DIR"
 
 if [[ -f "$STAGE_DIR/payping.env" ]]; then
-  install -m 0640 -o root -g payping "$STAGE_DIR/payping.env" "$ETC_DIR/payping.env"
+  sed -E '/^DB_PATH=/d' "$STAGE_DIR/payping.env" > "$STAGE_DIR/payping.env.clean"
+  echo "DB_PATH=$STATE_DIR/payping.db" >> "$STAGE_DIR/payping.env.clean"
+  install -m 0640 -o root -g payping "$STAGE_DIR/payping.env.clean" "$ETC_DIR/payping.env"
 fi
 
 if [[ -f "$STAGE_DIR/payping.db" ]] && [[ ! -f "$STATE_DIR/payping.db" ]]; then
