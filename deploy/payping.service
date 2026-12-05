@@ -1,0 +1,32 @@
+[Unit]
+Description=PayPing Telegram subscription reminder bot
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=payping
+Group=payping
+WorkingDirectory=/opt/payping
+EnvironmentFile=/etc/payping/payping.env
+ExecStart=/opt/payping/.venv/bin/python -m payping
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+
+# Sandboxing (compatible with EU VPS hardening invariants)
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+ReadWritePaths=/var/lib/payping
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
