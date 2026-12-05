@@ -27,6 +27,9 @@ RestrictNamespaces=yes
 LockPersonality=yes
 StateDirectory=payping
 Environment=DB_PATH=/var/lib/payping/payping.db
+MemoryMax=256M
+CPUQuota=30%
+TasksMax=64
 UMask=0077
 
 [Install]

@@ -753,6 +753,12 @@ async def cb_add_save(
         await call.answer("Нет прав добавлять платежи в этот чат", show_alert=True)
         return
 
+    existing_subs = await db.list_subscriptions(target_space.chat_id)
+    if len(existing_subs) >= 100:
+        await state.clear()
+        await call.answer("Достигнут лимит: не более 100 платежей на один чат", show_alert=True)
+        return
+
     user_name = display_user_name(call.from_user)
     sub = await db.create_subscription(
         chat_id=target_space.chat_id,
