@@ -809,3 +809,49 @@ async def test_payment_method_input_rejects_billing_interval(dialog):
     updated = await d.db.get_subscription(sub.id)
     assert updated.payment_method == "Visa 4029"
     assert updated.billing_period == "every:180:days"
+
+
+async def test_saved_payment_method_and_legacy_period_repair(dialog):
+    d = dialog
+    await d.tap(await d.say("/add Карта 10₽ завтра | Visa 4029"), "add:save")
+    draft = await d.say("/add VPN 990₽ завтра")
+    options = await d.tap(draft, "add:show:options")
+    methods = await d.tap(options, "add:show:method")
+    key = next(value for value in _buttons(methods) if value.startswith("add:method:"))
+    chosen = await d.tap(methods, key)
+    assert "Visa 4029" in chosen.text
+    card = await d.tap(chosen, "add:save")
+    sub = next(sub for sub in await d.db.list_subscriptions(d.dm.id) if sub.name == "VPN")
+    assert sub.payment_method == "Visa 4029"
+
+    await d.db.update_subscription(sub.id, payment_method="180д")
+    manage = await d.tap(card, f"sub:manage:{sub.id}")
+    card = await d.tap(manage, f"sub:view:{sub.id}")
+    repair = next(value for value in _buttons(card) if ":repair:" in value)
+    fixed = await d.tap(card, repair)
+    updated = await d.db.get_subscription(sub.id)
+    assert updated.billing_period == "every:180:days" and updated.payment_method == ""
+    assert updated.next_billing_date == sub.next_billing_date
+    assert fixed.message_id == card.message_id
+
+    manage = await d.tap(fixed, f"sub:manage:{sub.id}")
+    details = await d.tap(manage, f"sub:details:{sub.id}")
+    methods = await d.tap(details, f"sub:edit:{sub.id}:method")
+    key = next(value for value in _buttons(methods) if value.startswith("sub:method:"))
+    await d.tap(methods, key)
+    assert (await d.db.get_subscription(sub.id)).payment_method == "Visa 4029"
+
+
+async def test_month_end_expenses_and_details(dialog, monkeypatch):
+    from datetime import date
+
+    monkeypatch.setattr("payping.handlers.totals.space_today", lambda _: date(2026, 12, 27))
+    d = dialog
+    await d.tap(await d.say("/add Подписка 700₽ 28.12.2026 90д"), "add:save")
+    await d.tap(await d.say("/add Разовый 200₽ 01.01.2027 разово"), "add:save")
+    overview = await d.say("/total")
+    assert "До конца месяца · 700" in overview.text
+    assert "Подписка" in overview.text and "Разовый" not in overview.text
+    details = await d.tap(overview, "nav:total:1")
+    assert "В среднем за месяц и год" in details.text
+    assert details.message_id == overview.message_id

@@ -27,6 +27,10 @@ def _occurrence(value: str) -> bool:
         return False
 
 
+def _method_token(value: str) -> bool:
+    return len(value) == 16 and all(char in "0123456789abcdef" for char in value)
+
+
 def valid_callback(value: str) -> bool:
     if len(value.encode()) > 64 or not value.isascii():
         return False
@@ -45,7 +49,9 @@ def valid_callback(value: str) -> bool:
         if action in {"pause", "archive", "manual"}:
             return args in (["0"], ["1"])
         if action == "eper":
-            return args == ["custom"] or is_valid_period(":".join(args))
+            return args == ["custom"] or is_valid_period(":".join(args).removeprefix("repair:"))
+        if action == "method":
+            return len(args) == 1 and _method_token(args[0])
         if action == "erem":
             return len(args) == 1 and args[0].isdecimal() and int(args[0]) <= 365
         if action == "ecur":
@@ -79,6 +85,8 @@ def valid_callback(value: str) -> bool:
             and len(parts[2]) == 12
             and all(char in "0123456789abcdef" for char in parts[2])
         )
+    if value.startswith("add:method:"):
+        return len(parts) == 3 and _method_token(parts[2])
     if value.startswith("add:per:"):
         return is_valid_period(":".join(parts[2:]))
     if value.startswith("set:hour:"):
@@ -142,7 +150,7 @@ async def guard_callback(handler: Handler, call: CallbackQuery, data: dict[str, 
         await call.answer(STALE, show_alert=True)
         return
     state = data["state"]
-    if (value.startswith("add:") and value != "add:start") or value.startswith("sub:ecur:"):
+    if (value.startswith("add:") and value != "add:start") or value.startswith(("sub:ecur:", "sub:method:")):
         if message.chat.type != "private":
             screen = await data["db"].get_screen(message.chat.id, topic_id(message))
             if screen != (message.message_id, call.from_user.id):

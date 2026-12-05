@@ -24,6 +24,7 @@ from payping.handlers.helpers import (
     input_prompt,
     render_panel,
     safe_edit_or_send,
+    saved_payment_methods,
     space_today,
     try_delete_user_message,
 )
@@ -31,6 +32,7 @@ from payping.keyboards import (
     delete_confirm_kb,
     edit_cancel_kb,
     edit_currency_kb,
+    payment_methods_kb,
     payment_receipt_kb,
     period_kb,
     remind_days_kb,
@@ -512,14 +514,58 @@ async def cb_edit_field(
     target_state, prompt_text = prompts[field]
     section = "manage" if field in {"amount", "date"} else "details"
     await state.set_state(target_state)
+    back = f"sub:{section}:{sub.id}"
+    markup = edit_cancel_kb(back)
+    if field == "method":
+        methods = await saved_payment_methods(db, space.chat_id)
+        markup = payment_methods_kb(methods, f"sub:method:{sub.id}", back)
+        if methods:
+            prompt_text = (
+                f"<b>Способ оплаты · {esc(sub.name)}</b>\n"
+                "Выбери способ оплаты ниже или напиши свой. Чтобы очистить, отправь <code>-</code>."
+            )
     await input_prompt(
         db,
         call,
         state,
         prompt_text,
-        cancel_markup=edit_cancel_kb(f"sub:{section}:{sub.id}"),
+        cancel_markup=markup,
     )
     await call.answer()
+
+
+@router.callback_query(EditSubStates.method, F.data.startswith("sub:method:"))
+async def cb_select_payment_method(
+    call: CallbackQuery, db: Database, bot: Bot, state: FSMContext
+) -> None:
+    assert isinstance(call.message, Message) and call.data
+    _, _, sub_id, token = call.data.split(":")
+    space = await ensure_chat_space(db, call.message)
+    if not await can_edit_space(bot, space, call.from_user.id):
+        await call.answer("Нет прав", show_alert=True)
+        return
+    sub = await _load_owned_sub(db, space.chat_id, int(sub_id))
+    draft = await state.get_data()
+    if (
+        sub is None or sub.is_archived or sub.id != draft.get("edit_sub_id")
+        or sub.updated_at != draft.get("edit_version")
+    ):
+        await call.answer("Платёж уже изменился. Открой его через /list.", show_alert=True)
+        return
+    methods = await saved_payment_methods(db, space.chat_id)
+    if token not in methods:
+        await call.answer("Этот способ оплаты больше недоступен.", show_alert=True)
+        return
+    updated = await db.update_subscription(sub.id, expected=sub, payment_method=methods[token])
+    if updated is None:
+        await call.answer("Платёж уже изменился. Открой его через /list.", show_alert=True)
+        return
+    await state.clear()
+    await safe_edit_or_send(
+        db, call, format_subscription_card(updated, space_today(space)),
+        reply_markup=subscription_card_kb(updated),
+    )
+    await call.answer("Способ оплаты сохранён")
 
 
 @router.callback_query(F.data.startswith("sub:eper:"))
@@ -556,7 +602,14 @@ async def cb_edit_period_apply(
         )
         await call.answer()
         return
-    updated = await db.update_subscription(sub.id, expected=sub, billing_period=period)
+    changes = {}
+    if period.startswith("repair:"):
+        period = period.removeprefix("repair:")
+        if parse_period_input(sub.payment_method) != period:
+            await call.answer("Эта кнопка устарела. Открой платёж через /list.", show_alert=True)
+            return
+        changes["payment_method"] = ""
+    updated = await db.update_subscription(sub.id, expected=sub, billing_period=period, **changes)
     if updated is None:
         await call.answer("Платёж уже изменился. Открой его через /list.", show_alert=True)
         return

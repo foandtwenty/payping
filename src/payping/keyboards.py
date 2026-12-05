@@ -18,6 +18,7 @@ from payping.models import (
     format_money,
     format_period_button,
 )
+from payping.parsing import parse_period_input
 
 REMINDER_DAY_CHOICES: tuple[tuple[int, str], ...] = (
     (0, "В день"),
@@ -283,6 +284,11 @@ def payment_receipt_kb(sub: Subscription) -> InlineKeyboardMarkup:
     timestamp = datetime.fromisoformat(sub.updated_at).strftime("%Y%m%d%H%M%S%f")
     return InlineKeyboardMarkup(
         inline_keyboard=[
+            *([[
+                InlineKeyboardButton(
+                    text="Изменить следующую дату", callback_data=f"sub:edit:{sub.id}:date"
+                )
+            ]] if sub.is_recurring else []),
             [
                 InlineKeyboardButton(
                     text="Отменить отметку", callback_data=f"sub:undo:{sub.id}:{timestamp}"
@@ -291,6 +297,17 @@ def payment_receipt_kb(sub: Subscription) -> InlineKeyboardMarkup:
             ]
         ]
     )
+
+
+def payment_methods_kb(
+    methods: dict[str, str], prefix: str, back_cb: str
+) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    for token, label in methods.items():
+        caption = label if len(label) <= 32 else label[:31] + "…"
+        kb.button(text=caption, callback_data=f"{prefix}:{token}")
+    kb.button(text="‹ Назад", callback_data=back_cb)
+    return kb.adjust(1).as_markup()
 
 
 def subscription_card_kb(sub: Subscription, page: int = 0) -> InlineKeyboardMarkup:
@@ -303,6 +320,12 @@ def subscription_card_kb(sub: Subscription, page: int = 0) -> InlineKeyboardMark
         )
         kb.row(InlineKeyboardButton(text="‹ Архив", callback_data=f"nav:archive:{page}"))
         return kb.as_markup()
+    period = parse_period_input(sub.payment_method)
+    if period:
+        kb.row(InlineKeyboardButton(
+            text=f"Период · {format_period_button(period)}",
+            callback_data=f"sub:eper:{sub.id}:repair:{period}",
+        ))
     if not sub.is_paused:
         kb.row(
             InlineKeyboardButton(
@@ -431,11 +454,10 @@ def reminder_actions_kb(
 
 def totals_kb(page: int = 0, pages: int = 1) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
-    if pages > 1:
-        nav: list[InlineKeyboardButton] = []
-        if page:
-            nav.append(InlineKeyboardButton(text="‹ Назад", callback_data=f"nav:total:{page - 1}"))
-        nav.append(InlineKeyboardButton(text=f"{page + 1} / {pages}", callback_data="noop"))
+    if page == 0 and pages > 1:
+        kb.row(InlineKeyboardButton(text="Подробнее", callback_data="nav:total:1"))
+    elif page:
+        nav = [InlineKeyboardButton(text="‹ Назад", callback_data=f"nav:total:{page - 1}")]
         if page + 1 < pages:
             nav.append(InlineKeyboardButton(text="Дальше ›", callback_data=f"nav:total:{page + 1}"))
         kb.row(*nav)

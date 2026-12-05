@@ -25,6 +25,7 @@ from payping.handlers.helpers import (
     render_panel,
     render_screen,
     safe_edit_or_send,
+    saved_payment_methods,
     space_today,
     try_delete_user_message,
 )
@@ -32,6 +33,7 @@ from payping.keyboards import (
     add_card_kb,
     group_add_launch_kb,
     main_menu_kb,
+    payment_methods_kb,
     quick_hint_kb,
     subscription_card_kb,
 )
@@ -95,13 +97,18 @@ async def _render_card(
         "promo_amount": f"Напиши цену после промо в {currency} или отправь <code>-</code>, чтобы пропустить.",
         "remind_text": "Напиши до 6 интервалов от 0 до 365 дней, например <code>7, 2, 0</code>.",
     }
+    methods = await saved_payment_methods(db, space.chat_id) if field == "method" else {}
     hint = error or prompts.get(field or "", "")
+    if methods and not error:
+        hint = "Выбери способ оплаты ниже или напиши свой. Чтобы очистить, отправь <code>-</code>."
     if field in prompts and field != "period" and message.chat.type != "private":
         hint += "\nОтветь на эту карточку."
     text = format_draft_card(draft, space_today(space))
     if hint:
         text += f"\n\n{hint}"
     markup = add_card_kb(draft["mode"], field, draft["billing_period"], draft["remind_days"])
+    if field == "method":
+        markup = payment_methods_kb(methods, "add:method", "add:show:options")
     panel_id = await render_panel(
         db, message, draft.get("panel_id"), text, markup, owner_id=state.key.user_id
     )
@@ -287,6 +294,13 @@ async def cb_card_action(
     data = await state.get_data()
     if action == "show":
         await state.update_data(mode=args[0])
+    elif action == "method":
+        methods = await saved_payment_methods(db, add_space.chat_id)
+        if args[0] not in methods:
+            await call.answer("Этот способ оплаты больше недоступен.", show_alert=True)
+            await _render_card(db, call.message, state, add_space)
+            return
+        await state.update_data(payment_method=methods[args[0]], mode="review")
     elif action == "per":
         period = ":".join(args)
         days = data["remind_days"] if data.get("custom_reminders") else default_remind_days(period)

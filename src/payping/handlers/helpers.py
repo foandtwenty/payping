@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, date, datetime
+from hashlib import blake2s
 from time import time
 
 from aiogram import Bot
@@ -12,9 +13,22 @@ from payping.dates import space_zone
 from payping.db import Database
 from payping.formatting import format_home_text
 from payping.models import Space, Subscription
+from payping.parsing import parse_payment_method
 from payping.rates import FxRatesService, compute_totals
 
 _BOT_USERNAME_CACHE: dict[int, str] = {}
+
+
+async def saved_payment_methods(db: Database, chat_id: int) -> dict[str, str]:
+    methods = {}
+    for sub in await db.list_subscriptions(chat_id):
+        label = parse_payment_method(sub.payment_method)
+        if label:
+            token = blake2s(label.casefold().encode(), digest_size=8).hexdigest()
+            methods.setdefault(token, label)
+            if len(methods) == 5:
+                break
+    return methods
 
 
 async def get_bot_username(bot: Bot) -> str:

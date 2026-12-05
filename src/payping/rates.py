@@ -4,6 +4,7 @@ import asyncio
 import logging
 import math
 from collections import defaultdict
+from collections.abc import Iterator
 from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING
 
@@ -148,6 +149,19 @@ def yearly_equivalent_minor(amount_minor: int, period: str) -> int:
     return round(amount_minor / count)
 
 
+def billing_occurrences(sub: Subscription, start: date, end: date) -> Iterator[date]:
+    """Yield due dates in the inclusive range."""
+    due = sub.next_billing_date
+    if due < start:
+        due = roll_forward_to_date(due, sub.billing_period, sub.anchor_day, start)
+    while start <= due <= end:
+        yield due
+        following = advance_billing_date(due, sub.billing_period, sub.anchor_day)
+        if following <= due:
+            return
+        due = following
+
+
 def _accumulate_upcoming(
     sub: Subscription,
     today: date,
@@ -155,28 +169,12 @@ def _accumulate_upcoming(
     bucket: UpcomingBucket,
 ) -> None:
     end_date = today + timedelta(days=horizon_days - 1)
-    cur = sub.next_billing_date
-    if cur < today:
-        cur = roll_forward_to_date(cur, sub.billing_period, sub.anchor_day, today)
-    if not sub.is_recurring:
-        if today <= cur <= end_date:
-            bucket.count += 1
-            bucket.by_currency[sub.currency] = (
-                bucket.by_currency.get(sub.currency, 0) + sub.amount_minor
-            )
-        return
-    guard = 0
-    while cur <= end_date and guard < 60:
-        if cur >= today:
-            bucket.count += 1
-            bucket.by_currency[sub.currency] = (
-                bucket.by_currency.get(sub.currency, 0) + sub.amount_minor
-            )
-        following = advance_billing_date(cur, sub.billing_period, sub.anchor_day)
-        if following <= cur:
-            break
-        cur = following
-        guard += 1
+    count = sum(1 for _ in billing_occurrences(sub, today, end_date))
+    if count:
+        bucket.count += count
+        bucket.by_currency[sub.currency] = (
+            bucket.by_currency.get(sub.currency, 0) + sub.amount_minor * count
+        )
 
 
 def compute_totals(

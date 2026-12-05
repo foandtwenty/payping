@@ -199,7 +199,7 @@ async def test_payment_methods_group_labels_and_convert_without_partial_totals(d
     rendered = format_totals_text(report, space).split("По способам оплаты (в месяц)")[1]
     assert "Visa 4029 (BY)  ·  <b>≈ 1\u00a0398\u00a0₽</b>" in rendered
     assert "180д" not in rendered and "$" not in rendered and "₸" not in rendered
-    assert "проверь в настройках платежа" in format_subscription_card(subs[2], today)
+    assert "В способе оплаты указано «180д»" in format_subscription_card(subs[2], today)
 
     report = compute_totals(subs, "RUB", today, None)
     rendered = format_totals_text(report, space).split("По способам оплаты (в месяц)")[1]

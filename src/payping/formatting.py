@@ -20,7 +20,7 @@ from payping.models import (
     format_money,
     format_period_label,
 )
-from payping.parsing import parse_payment_method
+from payping.parsing import parse_payment_method, parse_period_input
 
 
 def esc(text: str) -> str:
@@ -132,6 +132,8 @@ def format_subscription_card(
     method = parse_payment_method(sub.payment_method)
     if method:
         details.append(f"Способ оплаты  ·  {esc(method)}")
+    elif not sub.is_archived and parse_period_input(sub.payment_method):
+        details.append(f"В способе оплаты указано «{esc(sub.payment_method)}». Если это период, выбери его ниже.")
     elif method is None:
         details.append("Способ оплаты  ·  проверь в настройках платежа")
     if sub.promo_end_date:
