@@ -149,19 +149,30 @@ def format_period_short(period: str) -> str:
 
 def format_period_button(period: str) -> str:
     """Compact <=15-char button label so inline buttons never truncate."""
-    if period in PERIOD_LABELS and len(PERIOD_LABELS[period]) <= 15:
-        return PERIOD_LABELS[period]
+    if period == BillingPeriod.ONCE:
+        return "Период: разово"
     spec = period_spec(period)
     if spec is None:
         return format_period_label(period)[:15]
     count, unit = spec
     if unit == "days":
-        return "Каждый день" if count == 1 else f"Раз в {count} дн."
+        if count == 1:
+            return "Период: 1 дн."
+        label = f"Период: {count} дн."
+        return label if len(label) <= 15 else f"Период: {count}д"
     if unit == "weeks":
-        return "Раз в неделю" if count == 1 else f"Раз в {count} нед."
+        if count == 1:
+            return "Период: нед."
+        label = f"Период: {count} нед."
+        return label if len(label) <= 15 else f"Период: {count}н"
     if unit == "months":
-        return "Каждый месяц" if count == 1 else f"Раз в {count} мес."
-    return "Раз в год" if count == 1 else f"Раз в {count} г."
+        if count == 1:
+            return "Период: мес."
+        label = f"Период: {count} мес."
+        return label if len(label) <= 15 else f"Период: {count}м"
+    if count == 1:
+        return "Период: год"
+    return f"Период: {count} г."
 
 
 CURRENCIES: dict[str, str] = {
@@ -181,6 +192,7 @@ CURRENCIES: dict[str, str] = {
 }
 
 POPULAR_CURRENCIES: tuple[str, ...] = ("RUB", "USD", "EUR", "KZT", "BYN", "RSD", "TRY", "GBP")
+ALL_CURRENCIES: tuple[str, ...] = tuple(CURRENCIES.keys())
 
 TIMEZONE_PRESETS: tuple[tuple[str, str], ...] = (
     ("Москва (+3)", "Europe/Moscow"),
@@ -198,18 +210,18 @@ def currency_symbol(code: str) -> str:
     return CURRENCIES.get(code.upper(), code.upper())
 
 
-def format_money(amount_minor: int, currency: str) -> str:
+def format_money(amount_minor: int, currency: str, *, whole: bool = False) -> str:
     """Format integer minor units (x100) nicely for Russian UI, e.g. 2000 -> '20 $'."""
     negative = amount_minor < 0
     abs_minor = abs(amount_minor)
-    whole, frac = divmod(abs_minor, 100)
-    whole_str = f"{whole:,}".replace(",", "\u00a0")
-    if frac == 0:
-        num = whole_str
-    else:
-        num = f"{whole_str}.{frac:02d}".rstrip("0").rstrip(".")
-        if "." in num and len(num.split(".")[1]) == 1 and currency.upper() in {"USD", "EUR", "GBP"}:
-            num = f"{whole_str}.{frac:02d}"
+    if whole and abs_minor >= 50:
+        rounded_whole = (abs_minor + 50) // 100
+        whole_str = f"{rounded_whole:,}".replace(",", "\u00a0")
+        sign = "-" if negative else ""
+        return f"{sign}{whole_str}\u00a0{currency_symbol(currency)}"
+    major, frac = divmod(abs_minor, 100)
+    whole_str = f"{major:,}".replace(",", "\u00a0")
+    num = whole_str if frac == 0 else f"{whole_str}.{frac:02d}"
     sign = "-" if negative else ""
     return f"{sign}{num}\u00a0{currency_symbol(currency)}"
 

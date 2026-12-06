@@ -39,6 +39,22 @@ MONTHS_GENITIVE_RU = (
     "декабря",
 )
 
+MONTHS_NOMINATIVE_RU = (
+    "",
+    "Январь",
+    "Февраль",
+    "Март",
+    "Апрель",
+    "Май",
+    "Июнь",
+    "Июль",
+    "Август",
+    "Сентябрь",
+    "Октябрь",
+    "Ноябрь",
+    "Декабрь",
+)
+
 
 def clamp_day(year: int, month: int, day: int) -> date:
     last_day = calendar.monthrange(year, month)[1]

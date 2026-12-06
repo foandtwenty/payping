@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 import aiohttp
 
-from payping.dates import advance_billing_date, roll_forward_to_date
+from payping.dates import add_months, advance_billing_date, roll_forward_to_date
 from payping.models import (
     FxRatesSnapshot,
     Subscription,
@@ -174,6 +174,32 @@ def scheduled_payments(
         ),
         key=lambda item: (item[0], item[1].id),
     )
+
+
+def month_end_summary(
+    subs: list[Subscription],
+    base_currency: str,
+    today: date,
+    fx: FxRatesSnapshot | None,
+) -> tuple[list[tuple[date, Subscription]], int | None, bool]:
+    """Return (scheduled_until_month_end, total_in_base_or_none, needs_conversion)."""
+    end = add_months(today.replace(day=1), 1, 1) - timedelta(days=1)
+    scheduled = scheduled_payments(subs, today, end)
+    if not scheduled:
+        return [], 0, False
+    amounts: dict[str, int] = defaultdict(int)
+    for due, sub in scheduled:
+        amounts[sub.currency] += sub.amount_on(due)
+    needs_conversion = any(currency != base_currency for currency in amounts)
+    rates = fx.rates if fx else {}
+    converted = [
+        convert_minor(amount, currency, base_currency, rates)
+        for currency, amount in amounts.items()
+    ]
+    if None in converted:
+        return scheduled, None, needs_conversion
+    total = sum(value for value in converted if value is not None)
+    return scheduled, total, needs_conversion
 
 
 def _accumulate_upcoming(

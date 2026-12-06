@@ -1,19 +1,18 @@
 from __future__ import annotations
 
-from collections import defaultdict
-from datetime import datetime, time, timedelta
+from datetime import datetime, time
 
 from aiogram import F, Router
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, Message
 
-from payping.dates import add_months, format_date_ru, space_zone
+from payping.dates import add_months, space_zone
 from payping.db import Database
-from payping.formatting import esc, format_totals_pages
+from payping.formatting import format_totals_overview, format_totals_pages
 from payping.handlers.helpers import ensure_chat_space, render_panel, safe_edit_or_send, space_today
 from payping.keyboards import totals_kb
-from payping.models import Space, format_money
-from payping.rates import FxRatesService, compute_totals, convert_minor, scheduled_payments
+from payping.models import Space
+from payping.rates import FxRatesService, compute_totals, month_end_summary
 
 router = Router(name="totals")
 
@@ -24,9 +23,7 @@ async def _build_totals_pages(
     space: Space,
 ) -> list[str]:
     subs = await db.list_subscriptions(space.chat_id)
-    needs_fx = any(
-        not s.is_paused and s.currency != space.base_currency for s in subs
-    )
+    needs_fx = any(not s.is_paused and s.currency != space.base_currency for s in subs)
     fx = await fx_service.get_rates() if needs_fx else None
     today = space_today(space)
     report = compute_totals(subs, space.base_currency, today, fx)
@@ -41,39 +38,19 @@ async def _build_totals_pages(
     details = format_totals_pages(report, space, paid_this_month=paid)
     if not subs and not paid:
         return details
-    scheduled = scheduled_payments(subs, today, next_month - timedelta(days=1))
-    amounts: dict[str, int] = defaultdict(int)
-    for due, sub in scheduled:
-        amounts[sub.currency] += sub.amount_on(due)
-    rates = fx.rates if fx else {}
-    converted = [
-        convert_minor(amount, currency, space.base_currency, rates)
-        for currency, amount in amounts.items()
-    ]
-    title = "<b>Сводка расходов</b>"
-    if space.is_group:
-        title = f"<b>Сводка расходов · {esc(space.title or 'Группа')}</b>"
-    lines = [title, ""]
-    if not scheduled:
-        lines.append("До конца месяца платежей нет.")
-    else:
-        if None in converted:
-            lines.append("<b>До конца месяца</b> · курс недоступен")
-        else:
-            amount = sum(value for value in converted if value is not None)
-            marker = "≈ " if any(currency != space.base_currency for currency in amounts) else ""
-            lines.append(f"<b>До конца месяца · {marker}{esc(format_money(amount, space.base_currency))}</b>")
-        lines.append("")
-        for due, sub in scheduled[:5]:
-            lines.append(
-                f"{format_date_ru(due, today)} · {esc(sub.name)} · "
-                f"{esc(format_money(sub.amount_on(due), sub.currency))}"
-            )
-        if len(scheduled) > 5:
-            lines.append(f"<i>И ещё {len(scheduled) - 5}</i>")
-    if paid:
-        lines.extend(["", "<i>Отмечено оплаченным в этом месяце · см. «Подробнее»</i>"])
-    return ["\n".join(lines), *details]
+    scheduled, month_end_total, month_end_approx = month_end_summary(
+        subs, space.base_currency, today, fx
+    )
+    overview = format_totals_overview(
+        report,
+        space,
+        today,
+        scheduled,
+        month_end_total=month_end_total,
+        month_end_approximate=month_end_approx,
+        paid_this_month=paid,
+    )
+    return [overview, *details]
 
 
 @router.message(Command("total"))

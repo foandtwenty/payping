@@ -12,9 +12,10 @@ from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message, User
 from payping.dates import space_zone
 from payping.db import Database
 from payping.formatting import format_home_text
+from payping.keyboards import main_menu_kb
 from payping.models import Space, Subscription
 from payping.parsing import parse_payment_method
-from payping.rates import FxRatesService, compute_totals
+from payping.rates import FxRatesService, compute_totals, month_end_summary
 
 _BOT_USERNAME_CACHE: dict[int, str] = {}
 
@@ -53,18 +54,59 @@ async def home_text(
 ) -> str:
     today = space_today(space)
     needs_rates = any(
-        sub.is_recurring and not sub.is_paused and sub.currency != "RUB" for sub in subs
+        not sub.is_paused and sub.currency != space.base_currency for sub in subs
     )
     rates = await fx_service.get_rates() if needs_rates else None
-    report = compute_totals(subs, "RUB", today, rates)
+    report = compute_totals(subs, space.base_currency, today, rates)
+    scheduled, month_end_total, month_end_approx = month_end_summary(
+        subs, space.base_currency, today, rates
+    )
+    monthly_approx = any(
+        cur != space.base_currency for cur in report.monthly_by_currency
+    )
     return format_home_text(
         space,
         subs,
         today,
         bot_name,
-        monthly_rub=report.total_base_monthly,
-        approximate=needs_rates,
+        monthly_total=report.total_base_monthly,
+        month_end_total=month_end_total,
+        base_currency=space.base_currency,
+        approximate=monthly_approx,
+        month_end_approximate=month_end_approx,
+        has_month_end_items=bool(scheduled),
     )
+
+
+async def home_screen(
+    db: Database,
+    space: Space,
+    bot_name: str,
+    fx_service: FxRatesService,
+    bot_username: str | None,
+    topic: int | None = None,
+) -> tuple[str, InlineKeyboardMarkup]:
+    subs = await db.list_subscriptions(space.chat_id)
+    today = space_today(space)
+    text = await home_text(space, subs, bot_name, fx_service)
+    overdue = [
+        sub
+        for sub in subs
+        if not sub.is_paused
+        and not sub.is_archived
+        and sub.requires_confirmation
+        and sub.next_billing_date < today
+    ]
+    has_any = bool(subs) or (await db.count_archived_subscriptions(space.chat_id) > 0)
+    kb = main_menu_kb(
+        space,
+        bot_username,
+        topic,
+        active_count=sum(1 for s in subs if not s.is_paused),
+        has_any=has_any,
+        overdue=overdue,
+    )
+    return text, kb
 
 
 def display_user_name(user: User | None) -> str:

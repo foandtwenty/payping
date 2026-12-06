@@ -2,19 +2,25 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import timedelta
 from hashlib import blake2s
 
 from aiogram import Bot, F, Router
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import (
+    BufferedInputFile,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-from payping.dates import add_months, format_date_ru, parse_timezone_input, timezone_label
+from payping.dates import parse_timezone_input, timezone_label
 from payping.db import Database
-from payping.formatting import esc, format_settings_text
+from payping.export import build_subscriptions_csv, build_subscriptions_ics, export_filename
+from payping.formatting import esc, format_payment_method_card, format_settings_text
 from payping.handlers.helpers import (
     ensure_chat_space,
     get_bot_username,
@@ -29,14 +35,15 @@ from payping.handlers.totals import show_totals_page
 from payping.keyboards import (
     base_currency_kb,
     edit_cancel_kb,
+    export_kb,
     reminder_hour_kb,
     settings_kb,
     timezone_kb,
 )
-from payping.models import format_money
+from payping.models import Space, Subscription, format_money
 from payping.parsing import parse_payment_method
-from payping.permissions import can_manage_settings, is_group_admin
-from payping.rates import FxRatesService, convert_minor, scheduled_payments
+from payping.permissions import can_edit_space, can_manage_settings, is_group_admin, is_group_member
+from payping.rates import FxRatesService, compute_totals, month_end_summary
 
 router = Router(name="settings")
 _TIME_RE = re.compile(r"^(\d{1,2})(?::(\d{2}))?$")
@@ -78,48 +85,117 @@ async def cb_settings(call: CallbackQuery, state: FSMContext, db: Database, bot:
     await call.answer()
 
 
-def _methods_panel(
-    methods: dict[str, tuple[str, list[tuple[int, str]]]], page: int
+async def _methods_panel(
+    methods: dict[str, tuple[str, list[tuple[int, str]]]],
+    page: int,
+    space: Space,
+    active_subs: list[Subscription],
+    fx_service: FxRatesService,
+    *,
+    from_total: bool = False,
 ) -> tuple[str, InlineKeyboardMarkup]:
     ordered = sorted(methods.items(), key=lambda item: item[1][0].casefold())
     page_size = 6
     last_page = max(0, (len(ordered) - 1) // page_size)
     page = min(page, last_page)
+    origin_suffix = ":total" if from_total else ""
+
+    today = space_today(space)
+    needs_fx = any(not s.is_paused and s.currency != space.base_currency for s in active_subs)
+    fx = await fx_service.get_rates() if (ordered and needs_fx) else None
+    subs_by_id = {sub.id: sub for sub in active_subs}
+
     kb = InlineKeyboardBuilder()
-    for token, (label, _) in ordered[page * page_size : (page + 1) * page_size]:
-        caption = label if len(label) <= 32 else label[:31] + "…"
-        kb.row(InlineKeyboardButton(text=caption, callback_data=f"set:method:{token}"))
+    for token, (label, rows) in ordered[page * page_size : (page + 1) * page_size]:
+        method_subs = [subs_by_id[sub_id] for sub_id, _ in rows if sub_id in subs_by_id]
+        scheduled, month_end_total, month_end_approx = month_end_summary(
+            method_subs, space.base_currency, today, fx
+        )
+        suffix = f" · {len(rows)}"
+        if scheduled and month_end_total is not None:
+            marker = "≈ " if month_end_approx else ""
+            suffix += (
+                f" · {marker}{format_money(month_end_total, space.base_currency, whole=month_end_approx)}"
+            )
+        name_limit = max(8, min(22, 34 - len(suffix)))
+        short = label if len(label) <= name_limit else label[: name_limit - 1].rstrip() + "…"
+        kb.row(
+            InlineKeyboardButton(
+                text=short + suffix, callback_data=f"set:method:{token}{origin_suffix}"
+            )
+        )
     nav = []
     if page:
-        nav.append(InlineKeyboardButton(text="‹ Назад", callback_data=f"set:methods:{page - 1}"))
+        nav.append(
+            InlineKeyboardButton(
+                text="‹ Назад", callback_data=f"set:methods:{page - 1}{origin_suffix}"
+            )
+        )
     if page < last_page:
-        nav.append(InlineKeyboardButton(text="Дальше ›", callback_data=f"set:methods:{page + 1}"))
+        nav.append(
+            InlineKeyboardButton(
+                text="Дальше ›", callback_data=f"set:methods:{page + 1}{origin_suffix}"
+            )
+        )
     if nav:
         kb.row(*nav)
-    kb.row(InlineKeyboardButton(text="‹ Настройки", callback_data="nav:settings"))
-    hint = "Выбери способ, чтобы посмотреть ближайшие списания." if ordered else "Здесь появятся способы, которые ты укажешь в платежах."
-    return f"<b>Способы оплаты</b>\n{hint}", kb.as_markup()
+    back_label = "‹ Расходы" if from_total else "‹ Настройки"
+    back_cb = "nav:total:0" if from_total else "nav:settings"
+    kb.row(InlineKeyboardButton(text=back_label, callback_data=back_cb))
+    hint = (
+        "Выбери способ оплаты, чтобы увидеть ближайшие списания."
+        if ordered
+        else "Здесь появятся способы оплаты, которые ты укажешь в платежах."
+    )
+    return f"<b>Способы оплаты</b>\n<i>{hint}</i>", kb.as_markup()
 
 
-@router.callback_query(F.data.startswith(("set:methods:", "set:method:", "set:method_remove:", "set:method_rename:", "set:method_del:")))
+@router.callback_query(
+    F.data.startswith(
+        ("set:methods:", "set:method:", "set:method_remove:", "set:method_rename:", "set:method_del:")
+    )
+)
 async def cb_payment_methods(
     call: CallbackQuery, db: Database, bot: Bot, state: FSMContext, fx_service: FxRatesService
 ) -> None:
     assert isinstance(call.message, Message) and call.data
     space = await ensure_chat_space(db, call.message)
-    if not space.is_active or not await can_manage_settings(bot, space, call.from_user.id):
+    parts = call.data.split(":")
+    from_total = parts[-1] == "total"
+    if from_total:
+        parts = parts[:-1]
+    _, action, token, *args = parts
+    origin_suffix = ":total" if from_total else ""
+
+    can_manage = await can_manage_settings(bot, space, call.from_user.id)
+    read_only = from_total and action in {"methods", "method"}
+    if not space.is_active:
         await call.answer("Нет прав менять настройки этого чата.", show_alert=True)
         return
-    _, action, token, *args = call.data.split(":")
-    methods = {}
+    if read_only:
+        if space.is_group and not await is_group_member(bot, space.chat_id, call.from_user.id):
+            await call.answer("Нет доступа к этому чату.", show_alert=True)
+            return
+        if not space.is_group and not can_manage:
+            await call.answer("Нет доступа к этому чату.", show_alert=True)
+            return
+    elif not can_manage:
+        await call.answer("Нет прав менять настройки этого чата.", show_alert=True)
+        return
+
+    methods: dict[str, tuple[str, list[tuple[int, str]]]] = {}
     for sub_id, raw in await db.payment_method_rows(space.chat_id):
         label = parse_payment_method(raw)
         if label:
             key = payment_method_token(label)
             _, rows = methods.setdefault(key, (label, []))
             rows.append((sub_id, raw))
+    active_subs = await db.list_subscriptions(space.chat_id)
+
     if action == "methods":
-        text, markup = _methods_panel(methods, int(token))
+        text, markup = await _methods_panel(
+            methods, int(token), space, active_subs, fx_service, from_total=from_total
+        )
         await safe_edit_or_send(db, call, text, reply_markup=markup)
         await call.answer()
         return
@@ -129,76 +205,109 @@ async def cb_payment_methods(
     label, rows = methods[token]
     snapshot = json.dumps([space.chat_id, rows]).encode()
     stamp = blake2s(snapshot, digest_size=8).hexdigest()
+
     if action == "method":
         today = space_today(space)
-        end = add_months(today.replace(day=1), 1, 1) - timedelta(days=1)
         ids = {sub_id for sub_id, _ in rows}
-        subs = [sub for sub in await db.list_subscriptions(space.chat_id) if sub.id in ids]
-        scheduled = scheduled_payments(subs, today, end)
-        amounts: dict[str, int] = {}
-        for due, sub in scheduled:
-            amounts[sub.currency] = amounts.get(sub.currency, 0) + sub.amount_on(due)
-        needs_conversion = any(currency != space.base_currency for currency in amounts)
+        subs = [sub for sub in active_subs if sub.id in ids]
+        needs_conversion = any(not s.is_paused and s.currency != space.base_currency for s in subs)
         fx = await fx_service.get_rates() if needs_conversion else None
-        values = [
-            convert_minor(amount, currency, space.base_currency, fx.rates if fx else {})
-            for currency, amount in amounts.items()
-        ]
-        lines = [f"<b>{esc(label)}</b>", ""]
-        if not scheduled:
-            lines.append("До конца месяца списаний нет.")
-        else:
-            amount = sum(value for value in values if value is not None)
-            marker = "≈ " if needs_conversion else ""
-            total = "курс недоступен" if None in values else marker + format_money(amount, space.base_currency)
-            lines.extend([f"<b>До конца месяца · {esc(total)}</b>", ""])
-            lines.extend(
-                f"{format_date_ru(due, today)} · {esc(sub.name)} · "
-                f"{esc(format_money(sub.amount_on(due), sub.currency))}"
-                for due, sub in scheduled[:5]
-            )
-            if len(scheduled) > 5:
-                lines.append(f"<i>И ещё {len(scheduled) - 5}</i>")
+        report = compute_totals(subs, space.base_currency, today, fx)
+        scheduled, month_end_total, month_end_approx = month_end_summary(
+            subs, space.base_currency, today, fx
+        )
+        monthly_total = report.total_base_monthly if report.monthly_by_currency else None
+        monthly_approx = any(cur != space.base_currency for cur in report.monthly_by_currency)
+        text = format_payment_method_card(
+            label,
+            space,
+            today,
+            scheduled,
+            total_count=len(rows),
+            monthly_total=monthly_total,
+            monthly_approximate=monthly_approx,
+            month_end_total=month_end_total,
+            month_end_approximate=month_end_approx,
+        )
         kb = InlineKeyboardBuilder()
-        kb.button(text="Переименовать", callback_data=f"set:method_rename:{token}")
-        kb.button(text="Убрать из платежей", callback_data=f"set:method_remove:{token}")
-        kb.button(text="‹ Способы оплаты", callback_data="set:methods:0")
-        await safe_edit_or_send(db, call, "\n".join(lines), reply_markup=kb.adjust(1).as_markup())
+        if can_manage:
+            kb.row(
+                InlineKeyboardButton(
+                    text="Переименовать",
+                    callback_data=f"set:method_rename:{token}{origin_suffix}",
+                ),
+                InlineKeyboardButton(
+                    text="Убрать",
+                    callback_data=f"set:method_remove:{token}{origin_suffix}",
+                ),
+            )
+        kb.row(
+            InlineKeyboardButton(
+                text="‹ Способы оплаты", callback_data=f"set:methods:0{origin_suffix}"
+            )
+        )
+        await safe_edit_or_send(db, call, text, reply_markup=kb.as_markup())
         await call.answer()
         return
+
     if action == "method_rename":
         await state.set_state(SettingsStates.method_name)
-        await state.update_data(method_label=label, method_rows=rows, method_chat_id=space.chat_id)
+        await state.update_data(
+            method_label=label,
+            method_rows=rows,
+            method_chat_id=space.chat_id,
+            method_origin=origin_suffix,
+        )
         await input_prompt(
-            db, call, state, f"<b>{esc(label)}</b>\nНапиши новое название способа оплаты.",
-            cancel_markup=edit_cancel_kb(f"set:method:{token}"),
+            db,
+            call,
+            state,
+            f"<b>{esc(label)}</b>\n<i>Напиши новое название способа оплаты (до 80 символов).</i>",
+            cancel_markup=edit_cancel_kb(f"set:method:{token}{origin_suffix}"),
         )
         await call.answer()
         return
+
     if action == "method_remove":
-        markup = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(
-                text="Убрать из платежей",
-                callback_data=f"set:method_del:{token}:{stamp}",
-                style="danger",
-            )],
-            [InlineKeyboardButton(text="Отмена", callback_data="set:methods:0")],
-        ])
+        markup = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="Убрать из платежей",
+                        callback_data=f"set:method_del:{token}:{stamp}{origin_suffix}",
+                        style="danger",
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="Отмена", callback_data=f"set:method:{token}{origin_suffix}"
+                    )
+                ],
+            ]
+        )
         await safe_edit_or_send(
-            db, call, f"<b>{esc(label)}</b>\n\n"
-            f"Убрать этот способ оплаты? Связанных платежей: {len(rows)}, включая архив. "
-            "Сами платежи сохранятся.",
+            db,
+            call,
+            f"<b>{esc(label)}</b>\n\n"
+            f"<blockquote>Убрать этот способ оплаты?\n"
+            f"Связанных платежей: {len(rows)}, включая архив. Сами платежи сохранятся.</blockquote>",
             reply_markup=markup,
         )
         await call.answer()
         return
+
     if args != [stamp] or not await db.replace_payment_method(space.chat_id, label, rows):
         await call.answer("Список платежей изменился. Открой способ оплаты заново.", show_alert=True)
-        text, markup = _methods_panel(methods, 0)
+        text, markup = await _methods_panel(
+            methods, 0, space, active_subs, fx_service, from_total=from_total
+        )
         await safe_edit_or_send(db, call, text, reply_markup=markup)
         return
     del methods[token]
-    text, markup = _methods_panel(methods, 0)
+    refreshed_subs = await db.list_subscriptions(space.chat_id)
+    text, markup = await _methods_panel(
+        methods, 0, space, refreshed_subs, fx_service, from_total=from_total
+    )
     await safe_edit_or_send(db, call, text, reply_markup=markup)
     await call.answer("Способ оплаты убран")
 
@@ -209,24 +318,108 @@ async def msg_method_name(message: Message, state: FSMContext, db: Database) -> 
     label = parse_payment_method(message.text or "")
     old_label = data["method_label"]
     token = payment_method_token(old_label)
+    origin_suffix = data.get("method_origin", "")
     if not label:
         await try_delete_user_message(message)
         await input_prompt(
-            db, message, state, "Напиши название способа оплаты, до 80 символов.",
-            cancel_markup=edit_cancel_kb(f"set:method:{token}"),
+            db,
+            message,
+            state,
+            "Напиши название способа оплаты, до 80 символов.",
+            cancel_markup=edit_cancel_kb(f"set:method:{token}{origin_suffix}"),
         )
         return
     rows = [tuple(row) for row in data["method_rows"]]
     updated = await db.replace_payment_method(data["method_chat_id"], old_label, rows, label)
-    toast = f"Способ оплаты переименован в «{esc(label)}»." if updated else "Список платежей изменился. Открой способ оплаты заново."
+    toast = (
+        f"<i>✓ Способ оплаты переименован в «{esc(label)}».</i>"
+        if updated
+        else "Список платежей изменился. Открой способ оплаты заново."
+    )
     await state.clear()
     await render_panel(
-        db, message, data.get("panel_id"), toast,
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="‹ Способы оплаты", callback_data="set:methods:0")
-        ]]),
+        db,
+        message,
+        data.get("panel_id"),
+        toast,
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="‹ Способы оплаты", callback_data=f"set:methods:0{origin_suffix}"
+                    )
+                ]
+            ]
+        ),
     )
     await try_delete_user_message(message)
+
+
+@router.callback_query(F.data == "set:export")
+async def cb_export_menu(call: CallbackQuery, db: Database, bot: Bot) -> None:
+    if not isinstance(call.message, Message):
+        await call.answer()
+        return
+    space = await ensure_chat_space(db, call.message)
+    allowed = (
+        await is_group_member(bot, space.chat_id, call.from_user.id)
+        if space.is_group
+        else await can_edit_space(bot, space, call.from_user.id)
+    )
+    if not allowed:
+        await call.answer("Нет доступа к этому чату.", show_alert=True)
+        return
+    await safe_edit_or_send(
+        db,
+        call,
+        "<b>Экспорт платежей</b>\n\n"
+        "<blockquote>Выгрузи платежи файлом прямо в чат:\n"
+        "· <b>CSV</b> — для Excel, Numbers или Google Таблиц\n"
+        "· <b>ICS</b> — календарь списаний для Apple и Google Календаря</blockquote>",
+        reply_markup=export_kb(),
+    )
+    await call.answer()
+
+
+@router.callback_query(F.data.in_({"set:export:csv", "set:export:ics"}))
+async def cb_export_download(call: CallbackQuery, db: Database, bot: Bot) -> None:
+    if not isinstance(call.message, Message):
+        await call.answer()
+        return
+    space = await ensure_chat_space(db, call.message)
+    allowed = (
+        await is_group_member(bot, space.chat_id, call.from_user.id)
+        if space.is_group
+        else await can_edit_space(bot, space, call.from_user.id)
+    )
+    if not allowed:
+        await call.answer("Нет доступа к этому чату.", show_alert=True)
+        return
+    kind = (call.data or "").split(":")[-1]
+    subs = await db.list_subscriptions(space.chat_id)
+    today = space_today(space)
+    if kind == "csv":
+        archived = await db.list_subscriptions(space.chat_id, archived=True)
+        all_subs = [*subs, *archived]
+        if not all_subs:
+            await call.answer("Пока нечего выгружать — добавь первый платёж.", show_alert=True)
+            return
+        payload = build_subscriptions_csv(all_subs)
+        caption = f"Таблица платежей ({len(all_subs)} шт.)"
+    else:
+        active = [sub for sub in subs if not sub.is_paused]
+        if not active:
+            await call.answer("Нет активных платежей для календаря.", show_alert=True)
+            return
+        cal_name = f"PayPing · {space.title}" if space.is_group and space.title else "PayPing"
+        payload = build_subscriptions_ics(active, cal_name=cal_name)
+        caption = f"Календарь платежей ({len(active)} шт.)"
+
+    await call.message.answer_document(
+        BufferedInputFile(payload, filename=export_filename(kind, today)),
+        caption=caption,
+    )
+    await call.answer("Файл отправлен")
 
 
 @router.callback_query(F.data == "set:tz")
@@ -242,8 +435,8 @@ async def cb_tz_menu(call: CallbackQuery, db: Database, bot: Bot) -> None:
         db,
         call,
         f"<b>Часовой пояс</b>\n<i>По этому времени приходят напоминания</i>\n\n"
-        f"<blockquote>Сейчас  ·  <b>{esc(timezone_label(space.timezone))}</b></blockquote>",
-        reply_markup=timezone_kb(),
+        f"<blockquote>Сейчас · <b>{esc(timezone_label(space.timezone))}</b></blockquote>",
+        reply_markup=timezone_kb(space.timezone),
     )
     await call.answer()
 
@@ -339,7 +532,7 @@ async def cb_time_menu(call: CallbackQuery, db: Database, bot: Bot) -> None:
         db,
         call,
         f"<b>Время напоминаний</b>\n<i>Выбери удобный час или задай точное время</i>\n\n"
-        f"<blockquote>Сейчас  ·  <b>{space.reminder_hour:02d}:{space.reminder_minute:02d}</b> "
+        f"<blockquote>Сейчас · <b>{space.reminder_hour:02d}:{space.reminder_minute:02d}</b> "
         f"({esc(timezone_label(space.timezone))})</blockquote>",
         reply_markup=reminder_hour_kb(space.reminder_hour, space.reminder_minute),
     )
@@ -443,8 +636,8 @@ async def cb_currency_menu(call: CallbackQuery, db: Database, bot: Bot) -> None:
     await safe_edit_or_send(
         db,
         call,
-        f"<b>Основная валюта</b>\n<i>В неё пересчитывается сводка в «Расходах»</i>\n\n"
-        f"<blockquote>Сейчас  ·  <b>{esc(space.base_currency)}</b></blockquote>",
+        f"<b>Основная валюта</b>\n<i>В неё пересчитывается сводка на Главной и в «Расходах»</i>\n\n"
+        f"<blockquote>Сейчас · <b>{esc(space.base_currency)}</b></blockquote>",
         reply_markup=base_currency_kb(space.base_currency, expense_page=expense_page),
     )
     await call.answer()
@@ -464,7 +657,7 @@ async def cb_currency_pick(
         return
     updated = await db.update_space(space.chat_id, base_currency=code)
     if updated and origin:
-        await call.answer(f"Валюта сводки · {code}")
+        await call.answer(f"Основная валюта · {code}")
         await show_totals_page(call, db, fx_service, updated, int(origin[0]))
         return
     if updated:

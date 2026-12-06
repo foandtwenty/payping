@@ -90,7 +90,7 @@ async def test_scheduler_batches_reminders_and_is_idempotent(tmp_path: Path) -> 
 
         # On Dec 16 at 10:00 MSK (day-of reminder): fires again cleanly
         assert await sched.run_once(datetime(2026, 12, 16, 7, 0, tzinfo=UTC)) == 1
-        assert "Сегодня:" in bot.sent[1]["text"]
+        assert "<b>Сегодня</b>" in bot.sent[1]["text"]
 
         # On Dec 17 at 08:00 MSK: overdue Dec 16 subs auto-advance to Jan 16, 2027!
         await sched.run_once(datetime(2026, 12, 17, 5, 0, tzinfo=UTC))
@@ -288,8 +288,11 @@ async def test_rate_limit_does_not_block_other_spaces_and_promo_has_no_payment_b
     clock[0] += 101
     assert await scheduler.run_once(now) == 1
     keyboard = bot.sent[-1]["reply_markup"].inline_keyboard
-    assert len(keyboard) == len(keyboard[0]) == 1
-    assert keyboard[0][0].callback_data.startswith("sub:view:")
+    callbacks = [btn.callback_data for row in keyboard for btn in row]
+    assert len(keyboard) == 1 and len(callbacks) == 2
+    assert callbacks[0].startswith("sub:view:")
+    assert callbacks[1].startswith("sub:archive:")
+    assert not any(cb.startswith(("sub:paid", "sub:snz")) for cb in callbacks)
 
 
 async def test_scheduler_migrates_then_handles_forbidden_on_retry(db):

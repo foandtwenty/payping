@@ -24,7 +24,7 @@ from payping.handlers.helpers import (
     display_user_name,
     ensure_chat_space,
     get_bot_username,
-    home_text,
+    home_screen,
     render_panel,
     render_screen,
     safe_edit_or_send,
@@ -116,7 +116,7 @@ async def _render_card(
         "period": "Как часто списывается платёж?",
         "period_custom": PERIOD_INPUT_HINT,
         "method": "Напиши название, например <code>Visa 4029</code>. Чтобы очистить, отправь <code>-</code>.",
-        "note": "Напиши заметку или отправь <code>-</code>, чтобы очистить.",
+        "note": "Напиши заметку или ссылку на отмену. Чтобы очистить, отправь <code>-</code>.",
         "promo": "Напиши дату окончания промо или отправь <code>-</code>, чтобы убрать его.",
         "promo_amount": f"Напиши цену после промо в {currency} или отправь <code>-</code>, чтобы пропустить.",
         "remind_text": "Напиши до 6 интервалов от 0 до 365 дней, например <code>7, 2, 0</code>.",
@@ -124,7 +124,7 @@ async def _render_card(
     methods = await saved_payment_methods(db, space.chat_id) if field == "method" else {}
     hint = error or prompts.get(field or "", "")
     if field == "name" and not draft.get("from_photo") and not error and not space.is_group:
-        hint += "\n\nЕсть скриншот подписки? Пришли его как фото."
+        hint += "\n\nЕсть скриншот подписки? Пришли его как фото или файл PNG/JPEG."
     if methods and not error:
         hint = "Выбери способ оплаты ниже или напиши свой. Чтобы очистить, отправь <code>-</code>."
     if field in prompts and field != "period" and message.chat.type != "private":
@@ -134,15 +134,22 @@ async def _render_card(
         text += "\n\n<i>Проверь данные со скриншота перед сохранением.</i>"
     choices = draft.get(f"photo_{field}s", []) if field in {"amount", "date"} else []
     if choices and not error:
-        hint = "На скриншоте несколько сумм. Выбери нужную или напиши её вручную." if field == "amount" else (
-            "На скриншоте несколько дат. Выбери дату списания или напиши её вручную."
+        hint = (
+            f"На скриншоте несколько сумм. Выбери нужную или напиши вручную (без валюты — {currency})."
+            if field == "amount"
+            else "На скриншоте несколько дат. Выбери дату списания или напиши её вручную."
         )
     if hint:
         text += f"\n\n{hint}"
     mode = "period" if field == "period" else draft["mode"]
+    filled = all(draft.get(k) for k in ("name", "amount_minor", "next_billing_date"))
     markup = add_card_kb(
-        mode, field, draft["billing_period"], draft["remind_days"],
+        mode,
+        field,
+        draft["billing_period"],
+        draft["remind_days"],
         needs_period=bool(draft.get("needs_period")),
+        filled=filled,
     )
     if choices:
         rows = []
@@ -339,19 +346,10 @@ async def cb_add_cancel(
         return
     await call.answer("Отменено")
     space = await ensure_chat_space(db, call.message)
-    subs = await db.list_subscriptions(space.chat_id)
     username = await get_bot_username(bot)
-    await safe_edit_or_send(
-        db,
-        call,
-        await home_text(space, subs, settings.bot_display_name, fx_service),
-        reply_markup=main_menu_kb(
-            space,
-            username,
-            call.message.message_thread_id if call.message.is_topic_message else None,
-            active_count=sum(1 for s in subs if not s.is_paused),
-        ),
-    )
+    topic = call.message.message_thread_id if call.message.is_topic_message else None
+    text, kb = await home_screen(db, space, settings.bot_display_name, fx_service, username, topic)
+    await safe_edit_or_send(db, call, text, reply_markup=kb)
 
 
 @router.callback_query(
@@ -642,12 +640,12 @@ async def cb_add_save(
         period_s = format_period_short(sub.billing_period)
         group_rows = [
             f"<b>{esc(sub.name)}</b> — <b>{esc(format_money(sub.amount_on(sub.next_billing_date), sub.currency))}</b>/{esc(period_s)}",
-            f"Оплата  ·  {format_date_ru(sub.next_billing_date, today, full=True)}",
+            f"Оплата · {format_date_ru(sub.next_billing_date, today, full=True)}",
         ]
         if sub.payment_method:
-            group_rows.append(f"Способ оплаты  ·  {esc(sub.payment_method)}")
+            group_rows.append(f"Способ оплаты · {esc(sub.payment_method)}")
         group_msg = (
-            f"<b>Новый платёж</b>  ·  <i>{esc(user_name)}</i>\n\n"
+            f"<b>Новый платёж</b> · <i>{esc(user_name)}</i>\n\n"
             "<blockquote>" + "\n".join(group_rows) + "</blockquote>"
         )
         try:
@@ -657,12 +655,15 @@ async def cb_add_save(
                 add_space.chat_id,
                 add_space.thread_id or data.get("source_topic") or 0,
                 group_msg,
-                reply_markup=subscription_card_kb(sub),
+                reply_markup=subscription_card_kb(sub, today=today),
             )
         except TelegramAPIError as exc:
             receipt += "\nКарточку отправить не удалось. Платёж уже есть в /list группы."
             logger.warning("Failed to announce new sub in group %s: %s", add_space.chat_id, exc)
         dm_subs = await db.list_subscriptions(dm_space.chat_id) if dm_space else []
+        dm_has_any = bool(dm_subs) or (
+            dm_space is not None and await db.count_archived_subscriptions(dm_space.chat_id) > 0
+        )
         await safe_edit_or_send(
             db,
             call,
@@ -672,6 +673,7 @@ async def cb_add_save(
                     dm_space,
                     username,
                     active_count=sum(1 for s in dm_subs if not s.is_paused),
+                    has_any=dm_has_any,
                 )
                 if dm_space
                 else None
@@ -682,5 +684,5 @@ async def cb_add_save(
             db,
             call,
             "<i>✓ Платёж сохранён</i>\n\n" + format_subscription_card(sub, today),
-            reply_markup=subscription_card_kb(sub),
+            reply_markup=subscription_card_kb(sub, today=today),
         )

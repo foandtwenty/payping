@@ -15,7 +15,7 @@ from payping.handlers.add_flow import start_add_card
 from payping.handlers.helpers import (
     ensure_chat_space,
     get_bot_username,
-    home_text,
+    home_screen,
     render_panel,
     render_screen,
     safe_edit_or_send,
@@ -75,20 +75,10 @@ async def cmd_start(
         )
         return
 
-    subs = await db.list_subscriptions(space.chat_id)
     username = await get_bot_username(bot)
-    await render_panel(
-        db,
-        message,
-        None,
-        await home_text(space, subs, settings.bot_display_name, fx_service),
-        reply_markup=main_menu_kb(
-            space,
-            username,
-            message.message_thread_id if message.is_topic_message else None,
-            active_count=sum(1 for s in subs if not s.is_paused),
-        ),
-    )
+    topic = message.message_thread_id if message.is_topic_message else None
+    text, kb = await home_screen(db, space, settings.bot_display_name, fx_service, username, topic)
+    await render_panel(db, message, None, text, reply_markup=kb)
 
 
 @router.message(Command("help"))
@@ -120,21 +110,11 @@ async def cmd_cancel(
     panel_id = (await state.get_data()).get("panel_id") if current else None
     await state.clear()
     space = await ensure_chat_space(db, message)
-    subs = await db.list_subscriptions(space.chat_id)
     username = await get_bot_username(bot)
+    topic = message.message_thread_id if message.is_topic_message else None
     prefix = "Действие отменено.\n\n" if current else ""
-    await render_panel(
-        db,
-        message,
-        panel_id,
-        prefix + await home_text(space, subs, settings.bot_display_name, fx_service),
-        reply_markup=main_menu_kb(
-            space,
-            username,
-            message.message_thread_id if message.is_topic_message else None,
-            active_count=sum(1 for s in subs if not s.is_paused),
-        ),
-    )
+    text, kb = await home_screen(db, space, settings.bot_display_name, fx_service, username, topic)
+    await render_panel(db, message, panel_id, prefix + text, reply_markup=kb)
 
 
 @router.callback_query(StateFilter("*"), F.data == "nav:home")
@@ -152,19 +132,10 @@ async def cb_home(
         return
     space = await ensure_chat_space(db, call.message)
     await call.answer()
-    subs = await db.list_subscriptions(space.chat_id)
     username = await get_bot_username(bot)
-    await safe_edit_or_send(
-        db,
-        call,
-        await home_text(space, subs, settings.bot_display_name, fx_service),
-        reply_markup=main_menu_kb(
-            space,
-            username,
-            call.message.message_thread_id if call.message.is_topic_message else None,
-            active_count=sum(1 for s in subs if not s.is_paused),
-        ),
-    )
+    topic = call.message.message_thread_id if call.message.is_topic_message else None
+    text, kb = await home_screen(db, space, settings.bot_display_name, fx_service, username, topic)
+    await safe_edit_or_send(db, call, text, reply_markup=kb)
 
 
 @router.callback_query(StateFilter("*"), F.data.in_({"nav:help", "nav:help:settings"}))

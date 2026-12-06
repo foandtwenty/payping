@@ -72,15 +72,31 @@ def valid_callback(value: str) -> bool:
                 "remind",
                 "promo",
             }
-        if action == "view":
-            return not args or (len(args) == 1 and args[0].isdecimal())
-        return not args and action in {"manage", "details", "actions", "history", "del", "del_ok", "eremc"}
+        if action in {"view", "manage", "history"}:
+            return not args or (
+                len(args) in (1, 2)
+                and args[0].isdecimal()
+                and (len(args) == 1 or args[1] == "cost")
+            )
+        return not args and action in {"details", "actions", "del", "del_ok", "eremc"}
     if value.startswith("set:methods:"):
-        return len(parts) == 3 and parts[2].isdecimal()
+        return (
+            len(parts) in (3, 4)
+            and parts[2].isdecimal()
+            and (len(parts) == 3 or parts[3] == "total")
+        )
     if value.startswith(("set:method:", "set:method_remove:", "set:method_rename:")):
-        return len(parts) == 3 and _method_token(parts[2])
+        return (
+            len(parts) in (3, 4)
+            and _method_token(parts[2])
+            and (len(parts) == 3 or parts[3] == "total")
+        )
     if value.startswith("set:method_del:"):
-        return len(parts) == 4 and all(_method_token(part) for part in parts[2:])
+        return (
+            len(parts) in (4, 5)
+            and all(_method_token(part) for part in parts[2:4])
+            and (len(parts) == 4 or parts[4] == "total")
+        )
     if value.startswith("set:cur:total:"):
         return len(parts) == 4 and parts[-1].isdecimal()
     if value.startswith("set:curp:"):
@@ -122,7 +138,13 @@ def valid_callback(value: str) -> bool:
             "reminders",
             "remind_text",
         }
-    if value.startswith(("nav:list:", "nav:total:", "nav:archive:")):
+    if value.startswith("nav:list:"):
+        return (
+            len(parts) in (3, 4)
+            and parts[2].isdecimal()
+            and (len(parts) == 3 or parts[3] == "cost")
+        )
+    if value.startswith(("nav:total:", "nav:archive:")):
         return len(parts) == 3 and parts[-1].isdecimal()
     if value.startswith("add:rem:t:"):
         return len(parts) == 4 and parts[-1].isdecimal() and int(parts[-1]) <= 365
@@ -138,6 +160,9 @@ def valid_callback(value: str) -> bool:
         "set:time",
         "set:time_custom",
         "set:cur",
+        "set:export",
+        "set:export:csv",
+        "set:export:ics",
         "set:policy:all",
         "set:policy:admins",
         "set:topic:on",

@@ -497,6 +497,14 @@ class Database:
             rows = await cur.fetchall()
             return [_row_to_sub(r) for r in rows]
 
+    async def count_archived_subscriptions(self, chat_id: int) -> int:
+        async with self.conn.execute(
+            "SELECT COUNT(*) FROM subscriptions WHERE chat_id = ? AND is_archived = 1",
+            (chat_id,),
+        ) as cur:
+            row = await cur.fetchone()
+            return int(row[0]) if row else 0
+
     async def payment_method_rows(
         self, chat_id: int, *, conn: aiosqlite.Connection | None = None
     ) -> list[tuple[int, str]]:
@@ -779,6 +787,17 @@ class Database:
             (sub_id, chat_id),
         ) as cursor:
             return [(date.fromisoformat(row[0]), row[1], row[2]) for row in await cursor.fetchall()]
+
+    async def payment_history_summary(self, sub_id: int, chat_id: int) -> tuple[int, dict[str, int]]:
+        async with self.conn.execute(
+            """SELECT currency, COUNT(*) AS cnt, SUM(amount_minor) AS total
+               FROM payment_history WHERE subscription_id=? AND chat_id=? GROUP BY currency""",
+            (sub_id, chat_id),
+        ) as cursor:
+            rows = await cursor.fetchall()
+            count = sum(int(row["cnt"]) for row in rows)
+            totals = {row["currency"]: int(row["total"]) for row in rows}
+            return count, totals
 
     async def paid_amounts(self, chat_id: int, start: datetime, end: datetime) -> dict[str, int]:
         async with self.conn.execute(
