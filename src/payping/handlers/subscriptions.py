@@ -5,6 +5,7 @@ from time import time
 from typing import Any
 
 from aiogram import Bot, F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -36,6 +37,7 @@ from payping.keyboards import (
     payment_receipt_kb,
     period_kb,
     remind_days_kb,
+    reminder_payment_row,
     subscription_card_kb,
     subscription_manage_kb,
     subscriptions_list_kb,
@@ -184,11 +186,44 @@ async def cb_payment_history(call: CallbackQuery, db: Database) -> None:
 # ── Mark Paid / Snooze / Pause / Delete ─────────────────────────────────
 
 
+async def _update_reminder_receipt(
+    call: CallbackQuery, db: Database, sub: Subscription, text: str, markup: InlineKeyboardMarkup,
+    *, paid: bool,
+) -> None:
+    assert isinstance(call.message, Message)
+    keyboard = call.message.reply_markup
+    try:
+        if keyboard and any(
+            button.callback_data == "nav:list:0"
+            for row in keyboard.inline_keyboard
+            for button in row
+        ):
+            target = f"sub:{'paid_rem' if paid else 'undo_rem'}:{sub.id}:"
+            rows = [
+                reminder_payment_row(sub, paid=paid)
+                if any((button.callback_data or "").startswith(target) for button in row)
+                else row
+                for row in keyboard.inline_keyboard
+            ]
+            await call.message.edit_reply_markup(
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)
+            )
+        else:
+            await call.message.edit_text(text, reply_markup=markup)
+    except TelegramBadRequest as exc:
+        reason = str(exc).lower()
+        if "message is not modified" in reason:
+            return
+        if "message to edit not found" not in reason and "message can't be edited" not in reason:
+            raise
+        await safe_edit_or_send(db, call, text, reply_markup=markup)
+
+
 @router.callback_query(F.data.startswith("sub:paid:"))
 @router.callback_query(F.data.startswith("sub:paid_rem:"))
 async def cb_mark_paid(call: CallbackQuery, db: Database, bot: Bot) -> None:
     assert isinstance(call.message, Message) and call.data
-    _, _, sub_id, due = call.data.split(":")
+    _, action, sub_id, due = call.data.split(":")
     space = await ensure_chat_space(db, call.message)
     sub = await _load_owned_sub(db, space.chat_id, int(sub_id))
     if not await can_edit_space(bot, space, call.from_user.id):
@@ -206,15 +241,19 @@ async def cb_mark_paid(call: CallbackQuery, db: Database, bot: Bot) -> None:
     text = f"<i>✓ Оплата отмечена за {receipt_date}</i>\n\n" + format_subscription_card(
         updated, today
     )
-    markup = payment_receipt_kb(updated)
-    await safe_edit_or_send(db, call, text, reply_markup=markup)
+    from_reminder = action == "paid_rem"
+    markup = payment_receipt_kb(updated, from_reminder=from_reminder)
+    if from_reminder:
+        await _update_reminder_receipt(call, db, updated, text, markup, paid=True)
+    else:
+        await safe_edit_or_send(db, call, text, reply_markup=markup)
     await call.answer("Оплата отмечена")
 
 
-@router.callback_query(F.data.startswith("sub:undo:"))
+@router.callback_query(F.data.startswith(("sub:undo:", "sub:undo_rem:")))
 async def cb_undo_payment(call: CallbackQuery, db: Database, bot: Bot) -> None:
     assert isinstance(call.message, Message) and call.data
-    _, _, sub_id, stamp = call.data.split(":")
+    _, action, sub_id, stamp = call.data.split(":")
     try:
         paid_at = datetime.strptime(stamp, "%Y%m%d%H%M%S%f").replace(tzinfo=UTC)
     except ValueError:
@@ -232,13 +271,12 @@ async def cb_undo_payment(call: CallbackQuery, db: Database, bot: Bot) -> None:
             "Отменить может автор отметки, пока платёж не изменился.", show_alert=True
         )
         return
-    await safe_edit_or_send(
-        db,
-        call,
-        "<i>Отметка об оплате отменена</i>\n\n"
-        + format_subscription_card(updated, space_today(space)),
-        reply_markup=subscription_card_kb(updated),
-    )
+    text = "<i>Отметка об оплате отменена</i>\n\n" + format_subscription_card(updated, space_today(space))
+    markup = subscription_card_kb(updated)
+    if action == "undo_rem":
+        await _update_reminder_receipt(call, db, updated, text, markup, paid=False)
+    else:
+        await safe_edit_or_send(db, call, text, reply_markup=markup)
     await call.answer("Отметка отменена")
 
 
@@ -363,6 +401,10 @@ async def cb_subscription_preference(call: CallbackQuery, db: Database, bot: Bot
         # Pausing also prevents older releases from dispatching archived reminders after rollback.
         changes["is_paused"] = enabled or sub.archived_was_paused
         changes["archived_was_paused"] = sub.is_paused if enabled else False
+        if not changes["is_paused"] and not sub.requires_confirmation:
+            changes["next_billing_date"] = roll_forward_to_date(
+                sub.next_billing_date, sub.billing_period, sub.anchor_day, space_today(space)
+            )
     updated = await db.update_subscription(sub.id, expected=sub, **changes)
     if updated is None:
         await call.answer("Платёж уже изменился. Открой его через /list.", show_alert=True)
@@ -728,6 +770,7 @@ async def msg_edit_period_custom(
 ) -> None:
     period = parse_period_input(message.text or "")
     if period is None:
+        await try_delete_user_message(message)
         await input_prompt(
             db,
             message,
@@ -755,6 +798,18 @@ async def msg_edit_remind_custom(
         )
         return
     await _finish_edit(message, state, db, edit_sub, remind_days=parsed)
+
+
+def _amount_changes(sub: Subscription, minor: int, currency: str) -> dict[str, Any]:
+    if currency != sub.currency:
+        return {"currency": currency, "amount_minor": minor, "promo_after_amount_minor": None}
+    if (
+        sub.promo_end_date is not None
+        and sub.promo_after_amount_minor is not None
+        and sub.next_billing_date > sub.promo_end_date
+    ):
+        return {"promo_after_amount_minor": minor}
+    return {"amount_minor": minor}
 
 
 @router.message(EditSubStates.amount, F.text, ~F.text.startswith("/"))
@@ -787,7 +842,7 @@ async def msg_edit_amount(
         )
         await state.update_data(panel_id=new_id, pending_amount_minor=minor, last_input=time())
         return
-    await _finish_edit(message, state, db, edit_sub, amount_minor=minor, currency=currency)
+    await _finish_edit(message, state, db, edit_sub, **_amount_changes(edit_sub, minor, currency))
 
 
 @router.callback_query(EditSubStates.amount, F.data.startswith("sub:ecur:"))
@@ -828,7 +883,7 @@ async def cb_edit_currency_apply(
         return
     await state.clear()
     updated = await db.update_subscription(
-        sub.id, expected=sub, amount_minor=int(minor), currency=currency
+        sub.id, expected=sub, **_amount_changes(sub, int(minor), currency)
     )
     if updated is None:
         await call.answer("Платёж уже изменился. Открой его через /list.", show_alert=True)
@@ -847,6 +902,8 @@ async def msg_edit_date(
     message: Message, state: FSMContext, db: Database, edit_sub: Subscription
 ) -> None:
     space = await ensure_chat_space(db, message)
+    resume = (await state.get_data()).get("resume_once")
+    back = "view" if resume else "manage"
     parsed = parse_date_input(message.text or "", space_today(space))
     if parsed is None:
         await try_delete_user_message(message)
@@ -855,12 +912,12 @@ async def msg_edit_date(
             message,
             state,
             "Напиши дату, например <code>16</code>, <code>16.12</code> или <code>19.11.2027</code>.",
-            cancel_markup=edit_cancel_kb(f"sub:manage:{edit_sub.id}"),
+            cancel_markup=edit_cancel_kb(f"sub:{back}:{edit_sub.id}"),
         )
         return
     picked, anchor = parsed
     changes = {"next_billing_date": picked, "anchor_day": anchor}
-    if (await state.get_data()).get("resume_once"):
+    if resume:
         if picked < space_today(space) or await db.was_paid(edit_sub.id, picked):
             await try_delete_user_message(message)
             await input_prompt(
@@ -890,6 +947,7 @@ async def msg_edit_text(
     if field == "payment_method":
         method = parse_payment_method(value)
         if method is None:
+            await try_delete_user_message(message)
             await input_prompt(
                 db,
                 message,
@@ -906,7 +964,7 @@ async def msg_edit_text(
             message,
             state,
             "Напиши название платежа.",
-            cancel_markup=edit_cancel_kb(f"sub:manage:{edit_sub.id}"),
+            cancel_markup=edit_cancel_kb(f"sub:details:{edit_sub.id}"),
         )
         return
     if len(value) > limit:
@@ -916,7 +974,7 @@ async def msg_edit_text(
             message,
             state,
             f"Сократи текст до {limit} символов.",
-            cancel_markup=edit_cancel_kb(f"sub:manage:{edit_sub.id}"),
+            cancel_markup=edit_cancel_kb(f"sub:details:{edit_sub.id}"),
         )
         return
     await _finish_edit(
@@ -943,7 +1001,7 @@ async def msg_edit_promo_date(
             message,
             state,
             "Напиши дату, например <code>16.02.2027</code>, или <code>-</code>.",
-            cancel_markup=edit_cancel_kb(f"sub:manage:{edit_sub.id}"),
+            cancel_markup=edit_cancel_kb(f"sub:details:{edit_sub.id}"),
         )
         return
     await try_delete_user_message(message)
@@ -956,7 +1014,7 @@ async def msg_edit_promo_date(
         state,
         f"Сколько будет стоить после {format_date_ru(promo_dt, full=True)}? "
         f"Напиши сумму в {esc(edit_sub.currency)} или <code>-</code>, чтобы пропустить.",
-        cancel_markup=edit_cancel_kb(f"sub:manage:{edit_sub.id}"),
+        cancel_markup=edit_cancel_kb(f"sub:details:{edit_sub.id}"),
     )
 
 
@@ -975,7 +1033,7 @@ async def msg_edit_promo_after(
                 message,
                 state,
                 f"Введи сумму в {esc(edit_sub.currency)} или <code>-</code>.",
-                cancel_markup=edit_cancel_kb(f"sub:manage:{edit_sub.id}"),
+                cancel_markup=edit_cancel_kb(f"sub:details:{edit_sub.id}"),
             )
             return
         after_minor = parsed[0]

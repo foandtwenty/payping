@@ -241,7 +241,7 @@ def subscriptions_list_kb(
 
     kb = InlineKeyboardBuilder()
     for sub in chunk:
-        amount = format_money(sub.amount_minor, sub.currency)
+        amount = format_money(sub.amount_on(sub.next_billing_date), sub.currency)
         if sub.is_archived or sub.is_paused:
             when = "пауза" if sub.is_paused and not sub.is_archived else ""
         elif today is not None and sub.next_billing_date == today:
@@ -287,23 +287,25 @@ def subscriptions_list_kb(
     return kb.as_markup()
 
 
-def payment_receipt_kb(sub: Subscription) -> InlineKeyboardMarkup:
+def _undo_payment_button(
+    sub: Subscription, *, from_reminder: bool, label: str = "Отменить оплату"
+) -> InlineKeyboardButton:
     timestamp = datetime.fromisoformat(sub.updated_at).strftime("%Y%m%d%H%M%S%f")
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            *([[
-                InlineKeyboardButton(
-                    text="Изменить следующую дату", callback_data=f"sub:edit:{sub.id}:date"
-                )
-            ]] if sub.is_recurring else []),
-            [
-                InlineKeyboardButton(
-                    text="Отменить оплату", callback_data=f"sub:undo:{sub.id}:{timestamp}"
-                ),
-                InlineKeyboardButton(text="‹ К платежу", callback_data=f"sub:view:{sub.id}"),
-            ]
-        ]
+    action = "undo_rem" if from_reminder else "undo"
+    return InlineKeyboardButton(text=label, callback_data=f"sub:{action}:{sub.id}:{timestamp}")
+
+
+def payment_receipt_kb(sub: Subscription, *, from_reminder: bool = False) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    if sub.is_recurring:
+        kb.row(InlineKeyboardButton(
+            text="Изменить следующую дату", callback_data=f"sub:edit:{sub.id}:date"
+        ))
+    kb.row(
+        _undo_payment_button(sub, from_reminder=from_reminder),
+        InlineKeyboardButton(text="‹ К платежу", callback_data=f"sub:view:{sub.id}"),
     )
+    return kb.as_markup()
 
 
 def payment_methods_kb(
@@ -440,21 +442,32 @@ def reminder_actions_kb(
         return kb.as_markup()
 
     for sub in subs:
-        short = sub.name if len(sub.name) <= 11 else sub.name[:10] + "…"
         if billing_ids is not None and sub.id not in billing_ids:
-            kb.row(InlineKeyboardButton(text=short, callback_data=f"sub:view:{sub.id}"))
-            continue
-        due = sub.next_billing_date.isoformat()
-        kb.row(
-            InlineKeyboardButton(
-                text=f"✓ {short}",
-                callback_data=f"sub:paid_rem:{sub.id}:{due}",
-                style="success",
-            ),
-            InlineKeyboardButton(text="На завтра", callback_data=f"sub:snz:{sub.id}:1d:{due}"),
-        )
+            kb.row(InlineKeyboardButton(text=_reminder_name(sub), callback_data=f"sub:view:{sub.id}"))
+        else:
+            kb.row(*reminder_payment_row(sub))
     kb.row(InlineKeyboardButton(text="Все платежи", callback_data="nav:list:0"))
     return kb.as_markup()
+
+
+def _reminder_name(sub: Subscription) -> str:
+    name = " ".join(sub.name.split())
+    return name if len(name) <= 11 else name[:10] + "…"
+
+
+def reminder_payment_row(sub: Subscription, *, paid: bool = False) -> list[InlineKeyboardButton]:
+    if paid:
+        undo = _undo_payment_button(sub, from_reminder=True, label="Отменить")
+        return [InlineKeyboardButton(text=f"✓ {_reminder_name(sub)}", callback_data=f"sub:view:{sub.id}"), undo]
+    due = sub.next_billing_date.isoformat()
+    return [
+        InlineKeyboardButton(
+            text=f"✓ {_reminder_name(sub)}",
+            callback_data=f"sub:paid_rem:{sub.id}:{due}",
+            style="success",
+        ),
+        InlineKeyboardButton(text="На завтра", callback_data=f"sub:snz:{sub.id}:1d:{due}"),
+    ]
 
 
 def totals_kb(page: int = 0, pages: int = 1) -> InlineKeyboardMarkup:

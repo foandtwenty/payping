@@ -210,6 +210,7 @@ async def msg_method_name(message: Message, state: FSMContext, db: Database) -> 
     old_label = data["method_label"]
     token = payment_method_token(old_label)
     if not label:
+        await try_delete_user_message(message)
         await input_prompt(
             db, message, state, "Напиши название способа оплаты, до 80 символов.",
             cancel_markup=edit_cancel_kb(f"set:method:{token}"),
@@ -221,7 +222,9 @@ async def msg_method_name(message: Message, state: FSMContext, db: Database) -> 
     await state.clear()
     await render_panel(
         db, message, data.get("panel_id"), toast,
-        reply_markup=edit_cancel_kb("set:methods:0"),
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="‹ Способы оплаты", callback_data="set:methods:0")
+        ]]),
     )
     await try_delete_user_message(message)
 

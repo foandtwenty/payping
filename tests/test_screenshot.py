@@ -56,13 +56,39 @@ def test_retry_enlarges_dark_images_locally():
 
     from PIL import Image
 
-    from payping.screenshot import prepare_retry_image
+    from payping.screenshot import prepare_image
 
     original = BytesIO()
     image = Image.new("RGB", (240, 120), color="black")
     image.paste("white", (50, 25, 100, 40))
     image.save(original, format="PNG")
-    with Image.open(BytesIO(prepare_retry_image(original.getvalue()))) as retry:
+    with Image.open(BytesIO(prepare_image(original.getvalue(), retry=True))) as retry:
         assert retry.size == (1800, 900)
         assert retry.mode == "L"
         assert retry.getpixel((0, 0)) == 255
+
+
+def test_ocr_preserves_the_year_after_abbreviated_month_and_accepts_currency_prefixes():
+    cases = [
+        ("US$20.00", "Спишется 18 дек. 2027", 2000, "USD", "2027-12-18"),
+        ("USD 19.90", "Renews Jan. 18, 2027", 1990, "USD", "2027-01-18"),
+        ("299 рубля", "Спишется 18 дек.", 29900, "RUB", "2026-12-18"),
+    ]
+    for amount, date_line, minor, currency, due in cases:
+        fields = screenshot_fields(f"Acme\n{amount}\n{date_line}", TODAY)
+        assert (fields["amount_minor"], fields["currency"], fields["next_billing_date"]) == (
+            minor, currency, due,
+        )
+
+
+def test_retry_caps_large_images_before_tesseract():
+    from io import BytesIO
+
+    from PIL import Image
+
+    from payping.screenshot import OCR_PIXEL_BUDGET, prepare_image
+
+    original = BytesIO()
+    Image.new("L", (3200, 2500)).save(original, format="PNG")
+    with Image.open(BytesIO(prepare_image(original.getvalue(), retry=True))) as retry:
+        assert retry.width * retry.height <= OCR_PIXEL_BUDGET

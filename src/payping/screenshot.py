@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 import calendar
 import csv
+import logging
+import math
 import os
 import re
 from datetime import date
@@ -19,8 +21,15 @@ from payping.parsing import (
     parse_period_input,
 )
 
+logger = logging.getLogger(__name__)
 MAX_PHOTO_BYTES = 4 * 1024 * 1024
-_CURRENCY = r"₽|€|\$|₸|£|[PР]|руб(?:\.|лей)?|RUB|USD|EUR|KZT|GBP"
+MAX_PHOTO_PIXELS = 8_000_000
+OCR_PIXEL_BUDGET = 4_000_000
+
+
+class RecognitionUnavailable(Exception):
+    """The OCR engine or language files are missing."""
+_CURRENCY = r"₽|€|\$|₸|£|[PР]|руб(?:\.|лей|ля|ль)?|RUB|USD|EUR|KZT|GBP"
 _NUMBER = (
     r"(?:\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?"
     r"|\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?"
@@ -28,7 +37,7 @@ _NUMBER = (
 )
 _THOUSANDS = re.compile(r"(?<=\d)[.,](?=\d{3}(?:[.,]|\D|$))")
 _AMOUNT = re.compile(
-    rf"(?<![\w.,])(?:[$€£₽₸]\s*{_NUMBER}|{_NUMBER}\s*(?:{_CURRENCY}))(?!\w)",
+    rf"(?<![\w.,])(?:(?:US\$|[$€£₽₸]|USD|EUR|RUB|KZT|GBP)\s*{_NUMBER}|{_NUMBER}\s*(?:{_CURRENCY}))(?!\w)",
     re.IGNORECASE,
 )
 _EN_MONTHS = {label.lower(): month for month in range(1, 13)
@@ -36,12 +45,12 @@ _EN_MONTHS = {label.lower(): month for month in range(1, 13)
 _EN_MONTH = "|".join(sorted(_EN_MONTHS, key=len, reverse=True))
 _RU_MONTH = "|".join(sorted(MONTH_NAMES_RU, key=len, reverse=True))
 _EN_DATE = re.compile(
-    rf"(?:(\d{{1,2}})\s+({_EN_MONTH})|({_EN_MONTH})\s+(\d{{1,2}}))(?:,?\s+(\d{{4}}))?",
+    rf"(?:(\d{{1,2}})\s+({_EN_MONTH})\.?|({_EN_MONTH})\.?\s+(\d{{1,2}}))(?:,?\s+(\d{{4}}))?",
     re.IGNORECASE,
 )
 _DATE_VALUE = (
     r"\d{4}-\d{1,2}-\d{1,2}|\d{1,2}[./]\d{1,2}(?:[./]\d{2,4})?"
-    rf"|\d{{1,2}}\s+(?:{_RU_MONTH})(?:\s+\d{{4}})?\b|{_EN_DATE.pattern}"
+    rf"|\d{{1,2}}\s+(?:{_RU_MONTH})\b(?:\.?\s+\d{{4}}\b)?|{_EN_DATE.pattern}"
 )
 _DUE_LABEL = (
     r"спишется|следующ\w*\s*(?:списание|плат[её]ж|оплата)?|продлится"
@@ -93,46 +102,81 @@ def _spatial_lines(tsv: str) -> str:
     return "\n".join(" ".join(word for _, word in sorted(row)) for _, _, row in lines)
 
 
-def prepare_retry_image(image: bytes) -> bytes:
+def supported_document_image(image: bytes) -> bool:
+    try:
+        with Image.open(BytesIO(image)) as source:
+            return (
+                source.format in {"JPEG", "PNG"}
+                and source.width * source.height <= MAX_PHOTO_PIXELS
+            )
+    except (OSError, Image.DecompressionBombError):
+        return False
+
+
+def prepare_image(image: bytes, *, retry: bool) -> bytes:
     with Image.open(BytesIO(image)) as source:
         width, height = source.size
-        if width * height > 8_000_000:
+        pixels = width * height
+        if pixels > MAX_PHOTO_PIXELS:
+            raise ValueError("Screenshot is too large")
+        if not retry and pixels <= OCR_PIXEL_BUDGET:
             return image
         gray = source.convert("L")
-    gray = ImageOps.autocontrast(gray, cutoff=1)
-    histogram = gray.histogram()
-    if sum(histogram[:96]) > width * height / 2:
-        gray = ImageOps.invert(gray)
     longest = max(width, height)
-    if longest < 1800:
+    if pixels > OCR_PIXEL_BUDGET:
+        scale = math.sqrt(OCR_PIXEL_BUDGET / pixels)
+    elif retry and longest < 1800:
         scale = 1800 / longest
-        gray = gray.resize((round(width * scale), round(height * scale)), Image.Resampling.LANCZOS)
+    else:
+        scale = 1.0
+    if scale != 1.0:
+        gray = gray.resize(
+            (max(1, int(width * scale)), max(1, int(height * scale))), Image.Resampling.LANCZOS
+        )
+    if retry:
+        gray = ImageOps.autocontrast(gray, cutoff=1)
+        if sum(gray.histogram()[:96]) > gray.width * gray.height / 2:
+            gray = ImageOps.invert(gray)
     output = BytesIO()
     gray.save(output, format="PNG")
     return output.getvalue()
 
 
 async def recognize_photo(image: bytes, *, sparse: bool = False) -> str:
-    if sparse:
-        try:
-            image = await asyncio.to_thread(prepare_retry_image, image)
-        except (OSError, Image.DecompressionBombError):
-            return ""
-    process = await asyncio.create_subprocess_exec(
-        "tesseract", "stdin", "stdout", "-l", "rus+eng", "--psm",
-        "11" if sparse else "6", *(["tsv"] if sparse else []),
-        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
-        env={"PATH": os.environ.get("PATH", os.defpath), "OMP_THREAD_LIMIT": "1"},
-    )
     try:
-        output, _ = await asyncio.wait_for(process.communicate(image), timeout=12 if sparse else 8)
+        image = await asyncio.to_thread(prepare_image, image, retry=sparse)
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return ""
+    mode = "11" if sparse else "6"
+    try:
+        process = await asyncio.create_subprocess_exec(
+            "tesseract", "stdin", "stdout", "-l", "rus+eng", "--psm",
+            mode, *(["tsv"] if sparse else []),
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env={"PATH": os.environ.get("PATH", os.defpath), "OMP_THREAD_LIMIT": "1"},
+        )
+    except FileNotFoundError as exc:
+        logger.error("Screenshot OCR: Tesseract executable missing")
+        raise RecognitionUnavailable from exc
+    try:
+        output, stderr = await asyncio.wait_for(process.communicate(image), timeout=20 if sparse else 15)
+    except TimeoutError:
+        logger.warning("Screenshot OCR timed out (PSM %s)", mode)
+        raise
     finally:
         if process.returncode is None:
             process.kill()
             await process.wait()
-    text = output.decode(errors="replace") if process.returncode == 0 else ""
+    if b"Failed loading language" in stderr or b"Error opening data file" in stderr:
+        logger.error("Screenshot OCR: Tesseract language data missing (rus or eng)")
+        raise RecognitionUnavailable
+    if process.returncode != 0:
+        logger.warning("Screenshot OCR exited with status %s (PSM %s)", process.returncode, mode)
+        return ""
+    text = output.decode(errors="replace")
     return _spatial_lines(text) if sparse else text
+
 
 
 def _date_values(value: str, today: date) -> set[tuple[date, int]]:
@@ -165,7 +209,7 @@ def _amount_options(lines: list[str], due_rows: set[int]) -> list[dict[str, Any]
         rank = 0 if primary and not other else 1 if nearby and not other else 2 if not other else 3
         role = other or ("списание" if rank == 0 else "")
         for match in matches:
-            raw = _THOUSANDS.sub("", match[0])
+            raw = re.sub(r"^US\$", "$", _THOUSANDS.sub("", match[0]), flags=re.IGNORECASE)
             raw = re.sub(r"[PР]$", "₽", raw, flags=re.IGNORECASE)
             parsed = parse_amount_and_currency(raw)
             if parsed and parsed[1]:

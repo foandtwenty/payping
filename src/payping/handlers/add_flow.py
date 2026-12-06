@@ -14,6 +14,7 @@ from aiogram.filters import Command, CommandObject, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.utils.chat_action import ChatActionSender
 
 from payping.config import Settings
 from payping.dates import format_date_ru
@@ -62,9 +63,12 @@ from payping.permissions import can_edit_space
 from payping.rates import FxRatesService
 from payping.screenshot import (
     MAX_PHOTO_BYTES,
+    MAX_PHOTO_PIXELS,
+    RecognitionUnavailable,
     merge_screenshot_fields,
     recognize_photo,
     screenshot_fields,
+    supported_document_image,
 )
 
 logger = logging.getLogger(__name__)
@@ -229,6 +233,9 @@ async def start_add_card(
 async def _apply_quick(state: FSMContext, quick: QuickAddDraft) -> None:
     values = asdict(quick)
     values["next_billing_date"] = quick.next_billing_date.isoformat()
+    data = await state.get_data()
+    if quick.currency != data.get("currency"):
+        values["promo_after_amount_minor"] = None
     await state.update_data(values)
 
 
@@ -381,6 +388,8 @@ async def cb_card_action(
             await call.answer("Этот вариант уже недоступен.", show_alert=True)
             return
         selected = {key: value for key, value in choices[int(index)].items() if key != "label"}
+        if selected.get("currency", data["currency"]) != data["currency"]:
+            selected["promo_after_amount_minor"] = None
         await state.update_data(selected, mode="review")
     elif action == "method":
         methods = await saved_payment_methods(db, add_space.chat_id)
@@ -411,41 +420,59 @@ async def cb_card_action(
     await _render_card(db, call.message, state, add_space)
 
 
-@router.message(StateFilter(None, AddSubStates.card), F.chat.type == "private", F.photo)
+@router.message(
+    StateFilter(None, AddSubStates.card), F.chat.type == "private",
+    F.photo | F.document.mime_type.in_({"image/png", "image/jpeg"}),
+)
 async def msg_screenshot(message: Message, state: FSMContext, db: Database, bot: Bot) -> None:
     space = await ensure_chat_space(db, message)
     data = await state.get_data()
     if data.get("target_chat_id", space.chat_id) != space.chat_id:
         await message.answer("Сначала закончи добавление в группу. Скриншот можно отправить для личного платежа.")
         return
-    photo = message.photo[-1]
-    if (photo.file_size or 0) > MAX_PHOTO_BYTES or photo.height * photo.width > 8_000_000:
-        await message.answer("Пришли небольшой скриншот как фото.")
+    photo = message.photo[-1] if message.photo else None
+    document = message.document if not photo else None
+    file = photo or document
+    assert file
+    if (
+        (file.file_size or 0) > MAX_PHOTO_BYTES
+        or (document and document.file_size is None)
+        or (photo and photo.height * photo.width > MAX_PHOTO_PIXELS)
+    ):
+        await message.answer("Пришли изображение до 4 МБ и 8 мегапикселей.")
         return
     if _ocr_lock.locked():
         await message.answer("Сейчас распознаю другой скриншот. Попробуй через несколько секунд.")
         return
-    async with _ocr_lock:
+    fields: dict[str, Any] = {}
+    async with _ocr_lock, ChatActionSender.typing(chat_id=message.chat.id, bot=bot):
         try:
             image = BytesIO()
-            await bot.download(photo.file_id, destination=image, timeout=10)
+            await bot.download(file.file_id, destination=image, timeout=10)
             payload = image.getvalue()
+            if len(payload) > MAX_PHOTO_BYTES or (
+                document and not await asyncio.to_thread(supported_document_image, payload)
+            ):
+                await message.answer("Пришли скриншот в PNG или JPEG до 4 МБ и 8 мегапикселей.")
+                return
             today = space_today(space)
             caption = message.caption or ""
-            fields = {}
-            if len(payload) <= MAX_PHOTO_BYTES:
+            try:
+                fields = screenshot_fields(await recognize_photo(payload), today, caption)
+            except TimeoutError:
+                pass
+            if "amount_minor" not in fields or "next_billing_date" not in fields:
                 try:
-                    fields = screenshot_fields(await recognize_photo(payload), today, caption)
+                    retry = await recognize_photo(payload, sparse=True)
+                    fields = merge_screenshot_fields(fields, screenshot_fields(retry, today, caption))
                 except TimeoutError:
                     pass
-                if "amount_minor" not in fields or "next_billing_date" not in fields:
-                    try:
-                        retry = await recognize_photo(payload, sparse=True)
-                        fields = merge_screenshot_fields(fields, screenshot_fields(retry, today, caption))
-                    except TimeoutError:
-                        pass
-        except (OSError, TelegramAPIError):
-            fields = {}
+        except RecognitionUnavailable:
+            if not fields:
+                await message.answer("Распознавание временно недоступно. Платёж можно добавить через /add.")
+                return
+        except (OSError, TimeoutError, TelegramAPIError) as exc:
+            logger.warning("Could not read screenshot (%s)", type(exc).__name__)
     if not fields:
         await message.answer("Не удалось прочитать данные. Пришли более чёткий скриншот или добавь платёж через /add.")
         return
@@ -536,7 +563,10 @@ def _parse_field(
             )
         minor, currency = amount
         if field == "amount":
-            return {"amount_minor": minor, "currency": currency or data["currency"]}, ""
+            changes = {"amount_minor": minor, "currency": currency or data["currency"]}
+            if currency and currency != data["currency"]:
+                changes["promo_after_amount_minor"] = None
+            return changes, ""
         if currency and currency != data["currency"]:
             return {}, f"Укажи цену в {esc(data['currency'])} или отправь <code>-</code>."
         return {"promo_end_date": data["pending_promo_date"], "promo_after_amount_minor": minor}, ""
@@ -611,7 +641,7 @@ async def cb_add_save(
         )
         period_s = format_period_short(sub.billing_period)
         group_rows = [
-            f"<b>{esc(sub.name)}</b> — <b>{esc(format_money(sub.amount_minor, sub.currency))}</b>/{esc(period_s)}",
+            f"<b>{esc(sub.name)}</b> — <b>{esc(format_money(sub.amount_on(sub.next_billing_date), sub.currency))}</b>/{esc(period_s)}",
             f"Оплата  ·  {format_date_ru(sub.next_billing_date, today, full=True)}",
         ]
         if sub.payment_method:

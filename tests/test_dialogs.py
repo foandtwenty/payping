@@ -5,7 +5,14 @@ from unittest.mock import AsyncMock
 
 import pytest
 from aiogram import Bot
-from aiogram.methods import AnswerCallbackQuery, DeleteMessage, EditMessageText, SendMessage
+from aiogram.methods import (
+    AnswerCallbackQuery,
+    DeleteMessage,
+    EditMessageReplyMarkup,
+    EditMessageText,
+    SendChatAction,
+    SendMessage,
+)
 from aiogram.types import CallbackQuery, Chat, Message, Update, User
 
 from payping.handlers.guards import valid_callback
@@ -48,16 +55,18 @@ class Dialog:
         if isinstance(method, AnswerCallbackQuery):
             self.answers.append(method)
             return True
+        if isinstance(method, SendChatAction):
+            return True
         if isinstance(method, DeleteMessage):
             self.deleted.append(method.message_id)
             return True
-        assert isinstance(method, (SendMessage, EditMessageText)), type(method)
+        assert isinstance(method, (SendMessage, EditMessageText, EditMessageReplyMarkup)), type(method)
         chat = self.dm if method.chat_id == self.dm.id else self.group
-        message = self.message(chat, self.me, method.text)
-        if isinstance(method, EditMessageText):
+        message = self.message(chat, self.me, getattr(method, "text", None))
+        if isinstance(method, (EditMessageText, EditMessageReplyMarkup)):
             message = message.model_copy(update={"message_id": method.message_id})
         message = message.model_copy(update={"reply_markup": method.reply_markup})
-        if "ответь на это сообщение." in method.text:
+        if "ответь на это сообщение." in (message.text or ""):
             self.prompt = message
         self.messages.append(message)
         return message
@@ -325,15 +334,25 @@ async def test_group_reminder_snooze_and_paid_keep_other_buttons(dialog):
     subs = await d.db.list_subscriptions(d.group.id)
     sub = subs[0]
     due = sub.next_billing_date.isoformat()
-    digest = card.model_copy(update={"reply_markup": reminder_actions_kb(subs)})
+    canonical_id = card.message_id
+    digest = d.message(d.group, d.me, "Напоминание").model_copy(
+        update={"reply_markup": reminder_actions_kb(subs)}
+    )
     await d.tap(digest, f"sub:snz:{sub.id}:3h:{due}")
     await d.tap(digest, f"sub:snz:{sub.id}:1d:{due}")
     from datetime import timedelta
 
     assert len(await d.db.list_due_snoozes(datetime.now(UTC) + timedelta(days=2))) == 1
-    await d.tap(digest, f"sub:paid_rem:{sub.id}:{due}")
+    marked = await d.tap(digest, f"sub:paid_rem:{sub.id}:{due}")
+    assert marked.message_id == digest.message_id and marked.message_id != canonical_id
+    assert not any(key.startswith((f"sub:paid_rem:{sub.id}:", f"sub:snz:{sub.id}:")) for key in _buttons(marked))
     assert await d.db.list_due_snoozes(datetime.now(UTC) + timedelta(days=2)) == []
-    await d.tap(digest, f"sub:paid_rem:{subs[1].id}:{due}")
+    undo = next(key for key in _buttons(marked) if key.startswith(f"sub:undo_rem:{sub.id}:"))
+    unmarked = await d.tap(marked, undo)
+    assert unmarked.message_id == digest.message_id
+    assert f"sub:paid_rem:{sub.id}:{due}" in _buttons(unmarked)
+    marked = await d.tap(unmarked, f"sub:paid_rem:{sub.id}:{due}")
+    await d.tap(marked, f"sub:paid_rem:{subs[1].id}:{due}")
     assert all(
         s.next_billing_date > sub.next_billing_date
         for s in await d.db.list_subscriptions(d.group.id)
@@ -1039,3 +1058,103 @@ async def test_expense_currency_returns_to_original_page(dialog):
     assert "В среднем за месяц и год" in updated.text
     assert updated.message_id == overview.message_id
     assert (await d.db.get_space(d.dm.id)).base_currency == "USD"
+
+
+async def test_promo_amount_matches_card_history_and_currency_change(dialog):
+    from datetime import date
+
+    d = dialog
+    card = await d.tap(await d.say("/add VPN 10$ 18.12.2026"), "add:save")
+    (sub,) = await d.db.list_subscriptions(d.dm.id)
+    await d.db.update_subscription(
+        sub.id, promo_end_date=date(2026, 12, 15), promo_after_amount_minor=3000
+    )
+    listing = await d.say("/list")
+    assert "30\u00a0$" in listing.reply_markup.inline_keyboard[0][0].text
+    card = await d.tap(listing, f"sub:view:{sub.id}")
+    assert "<b>30\u00a0$</b>" in card.text
+    await d.tap(card, f"sub:paid:{sub.id}:{sub.next_billing_date}")
+    assert await d.db.recent_payments(sub.id, d.dm.id) == [(date(2026, 12, 18), 3000, "USD")]
+
+    listing = await d.say("/list")
+    card = await d.tap(listing, f"sub:view:{sub.id}")
+    manage = await d.tap(card, f"sub:manage:{sub.id}")
+    await d.tap(manage, f"sub:edit:{sub.id}:amount")
+    same_currency = await d.say("35$")
+    updated = await d.db.get_subscription(sub.id)
+    assert updated.promo_after_amount_minor == 3500 and updated.amount_minor == 1000
+    manage = await d.tap(same_currency, f"sub:manage:{sub.id}")
+    await d.tap(manage, f"sub:edit:{sub.id}:amount")
+    await d.say("500 ₽")
+    updated = await d.db.get_subscription(sub.id)
+    assert updated.currency == "RUB" and updated.amount_minor == 50000
+    assert updated.promo_after_amount_minor is None
+
+
+async def test_screenshot_as_png_document(dialog, monkeypatch):
+    from asyncio import Event, wait_for
+
+    from aiogram.types import Document
+    from PIL import Image
+
+    d = dialog
+    typing = Event()
+
+    async def mark_typing(**kwargs):
+        typing.set()
+
+    d.bot.send_chat_action = AsyncMock(side_effect=mark_typing)
+
+    async def download(file, *, destination, timeout):
+        await wait_for(typing.wait(), timeout=1)
+        Image.new("RGB", (20, 20)).save(destination, format="PNG")
+
+    d.bot.download = AsyncMock(side_effect=download)
+    monkeypatch.setattr(
+        "payping.handlers.add_flow.recognize_photo",
+        AsyncMock(return_value="Сервис\nUSD 19.90\nRenews Jan. 18, 2027\nMonthly"),
+    )
+    message = d.message(d.dm, d.user, None, document=Document(
+        file_id="png", file_unique_id="png", file_name="image.png", file_size=100,
+        mime_type="image/png",
+    ))
+    await d.feed(message=message)
+    assert "19.90\u00a0$" in d.messages[-1].text
+    assert "add:save" in _buttons(d.messages[-1])
+    d.bot.send_chat_action.assert_awaited()
+
+
+async def test_archive_restores_fresh_date_only_for_automatic_subscription(dialog, monkeypatch):
+    from datetime import date
+
+    d = dialog
+    today = date(2026, 12, 6)
+    monkeypatch.setattr("payping.handlers.subscriptions.space_today", lambda _: today)
+    await d.tap(await d.say("/add Авто 10₽ 18.11.2026"), "add:save")
+    (sub,) = await d.db.list_subscriptions(d.dm.id)
+    await d.db.update_subscription(sub.id, is_archived=True, is_paused=True)
+    listing = await d.say("/list")
+    archive = await d.tap(listing, "nav:archive:0")
+    card = await d.tap(archive, f"sub:view:{sub.id}")
+    await d.tap(card, f"sub:archive:{sub.id}:0")
+    restored = await d.db.get_subscription(sub.id)
+    assert restored.next_billing_date == date(2026, 12, 18)
+    assert not restored.is_archived and not restored.is_paused
+
+
+async def test_single_reminder_paid_and_undone_in_place(dialog):
+    from payping.keyboards import reminder_actions_kb
+
+    d = dialog
+    panel = await d.say("/add Интернет 100₽ завтра")
+    card = await d.tap(panel, "add:save")
+    (sub,) = await d.db.list_subscriptions(d.dm.id)
+    reminder = d.message(d.dm, d.me, "Напоминание").model_copy(
+        update={"reply_markup": reminder_actions_kb([sub])}
+    )
+    receipt = await d.tap(reminder, f"sub:paid_rem:{sub.id}:{sub.next_billing_date}")
+    assert receipt.message_id == reminder.message_id != card.message_id
+    undo = next(value for value in _buttons(receipt) if value.startswith("sub:undo_rem:"))
+    reverted = await d.tap(receipt, undo)
+    assert reverted.message_id == reminder.message_id
+    assert (await d.db.get_subscription(sub.id)).next_billing_date == sub.next_billing_date

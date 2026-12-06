@@ -211,8 +211,9 @@ def compute_totals(
             paused_count += 1
             continue
 
-        _accumulate_upcoming(sub, today, 7, upcoming_7d)
-        _accumulate_upcoming(sub, today, 30, upcoming_30d)
+        if not (sub.requires_confirmation and sub.next_billing_date < today):
+            _accumulate_upcoming(sub, today, 7, upcoming_7d)
+            _accumulate_upcoming(sub, today, 30, upcoming_30d)
 
         if not sub.is_recurring:
             once_count += 1

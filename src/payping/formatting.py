@@ -77,7 +77,7 @@ def format_home_text(
         for sub in items[:remaining]:
             label = format_days_left_ru(days_until(sub.next_billing_date, today))
             rows.append(
-                f"<b>{esc(sub.name)}</b> · {_money_html(sub.amount_minor, sub.currency)} "
+                f"<b>{esc(sub.name)}</b> · {_money_html(sub.amount_on(sub.next_billing_date), sub.currency)} "
                 f"· {format_date_ru(sub.next_billing_date, today)} <i>({label})</i>"
             )
         remaining -= len(rows)
@@ -121,7 +121,7 @@ def format_subscription_card(
 
     date_label = "Дата оплаты" if sub.is_archived or sub.is_paused else "Ближайшая оплата"
     lines.extend([
-        f"<b>{_money_html(sub.amount_minor, sub.currency)}</b> · {esc(period_label)}",
+        f"<b>{_money_html(sub.amount_on(sub.next_billing_date), sub.currency)}</b> · {esc(period_label)}",
         f"{date_label} · <b>{format_date_ru(sub.next_billing_date, today, full=True)}</b>"
         + (f" <i>({format_days_left_ru(d_left)})</i>" if not sub.is_paused and not sub.is_archived else ""),
     ])
@@ -154,7 +154,7 @@ def format_subscription_menu(sub: Subscription, today: date, section: str) -> st
     if section == "actions":
         return f"<b>Действия с платежом</b>\n{name}"
     period = esc(format_period_label(sub.billing_period).lower())
-    money = _money_html(sub.amount_minor, sub.currency)
+    money = _money_html(sub.amount_on(sub.next_billing_date), sub.currency)
     next_payment = format_date_ru(sub.next_billing_date, today)
     mode = ""
     if sub.is_recurring:
@@ -432,7 +432,7 @@ def format_reminder_digest(items: list[DueReminderItem], today: date, *, include
         rows: list[str] = []
         for item in due_today:
             sub = item.sub
-            row = f"● <b>{esc(sub.name)}</b> — <b>{_money_html(sub.amount_minor, sub.currency)}</b>"
+            row = f"● <b>{esc(sub.name)}</b> — <b>{_money_html(sub.amount_on(sub.next_billing_date), sub.currency)}</b>"
             method = parse_payment_method(sub.payment_method) if include_details else None
             if method:
                 row += f" · {esc(method)}"
@@ -448,7 +448,7 @@ def format_reminder_digest(items: list[DueReminderItem], today: date, *, include
             when = format_days_left_ru(item.days_before)
             dt_s = format_date_ru(sub.next_billing_date, today)
             row = (
-                f"· <b>{esc(sub.name)}</b> — <b>{_money_html(sub.amount_minor, sub.currency)}</b> "
+                f"· <b>{esc(sub.name)}</b> — <b>{_money_html(sub.amount_on(sub.next_billing_date), sub.currency)}</b> "
                 f"<i>({when}, {dt_s})</i>"
             )
             method = parse_payment_method(sub.payment_method) if include_details else None
@@ -482,7 +482,7 @@ def format_reminder_digest(items: list[DueReminderItem], today: date, *, include
 def format_snooze_reminder(sub: Subscription, today: date, *, include_details: bool = True) -> str:
     d_left = days_until(sub.next_billing_date, today)
     rows = [
-        f"<b>{esc(sub.name)}</b> — <b>{_money_html(sub.amount_minor, sub.currency)}</b>",
+        f"<b>{esc(sub.name)}</b> — <b>{_money_html(sub.amount_on(sub.next_billing_date), sub.currency)}</b>",
         (
             f"Оплата  ·  {format_date_ru(sub.next_billing_date, today, full=True)} "
             f"<i>({format_days_left_ru(d_left)})</i>"

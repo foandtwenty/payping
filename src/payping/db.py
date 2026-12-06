@@ -742,7 +742,7 @@ class Database:
                     sub.chat_id,
                     user_id,
                     sub.next_billing_date.isoformat(),
-                    sub.amount_minor,
+                    sub.amount_on(sub.next_billing_date),
                     sub.currency,
                     paid_at,
                 ),

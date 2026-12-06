@@ -205,3 +205,16 @@ async def test_payment_methods_group_labels_and_convert_without_partial_totals(d
     rendered = format_totals_text(report, space).split("По способам оплаты (в месяц)")[1]
     assert "Visa 1234  ·  <b>90\u00a0₽</b>" in rendered
     assert "Visa 4029 (BY)  ·  курс недоступен" in rendered
+
+
+def test_overdue_manual_payment_is_excluded_from_both_upcoming_buckets():
+    from dataclasses import replace
+    from datetime import timedelta
+
+    today = date(2026, 12, 5)
+    automatic = _make_sub(1, "Авто", 5000, "RUB", "weekly", today - timedelta(days=1))
+    manual = replace(automatic, id=2, name="Вручную", manual_payment=True)
+    report = compute_totals([automatic, manual], "RUB", today, None)
+    automatic_only = compute_totals([automatic], "RUB", today, None)
+    assert report.upcoming_7d == automatic_only.upcoming_7d
+    assert report.upcoming_30d == automatic_only.upcoming_30d

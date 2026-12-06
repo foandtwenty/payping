@@ -40,7 +40,7 @@ def valid_callback(value: str) -> bool:
             return False
         action = parts[1]
         args = parts[3:]
-        if action == "undo":
+        if action in {"undo", "undo_rem"}:
             return len(args) == 1 and len(args[0]) == 20 and args[0].isdecimal()
         if action in {"paid", "paid_rem"}:
             return len(args) == 1 and _occurrence(args[0])
