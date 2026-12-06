@@ -172,10 +172,9 @@ async def cb_payment_history(call: CallbackQuery, db: Database) -> None:
         )
     else:
         rows.append("Отметок об оплате пока нет.")
-    section = "view" if sub.is_archived else "actions"
     back = InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="‹ Назад", callback_data=f"sub:{section}:{sub.id}")]
+            [InlineKeyboardButton(text="‹ Назад", callback_data=f"sub:view:{sub.id}")]
         ]
     )
     await safe_edit_or_send(db, call, "\n".join(rows), reply_markup=back)

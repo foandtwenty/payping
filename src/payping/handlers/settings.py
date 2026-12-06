@@ -25,6 +25,7 @@ from payping.handlers.helpers import (
     space_today,
     try_delete_user_message,
 )
+from payping.handlers.totals import show_totals_page
 from payping.keyboards import (
     base_currency_kb,
     edit_cancel_kb,
@@ -424,6 +425,7 @@ async def cb_time_pick(call: CallbackQuery, db: Database, bot: Bot) -> None:
     await call.answer("Время сохранено")
 
 
+@router.callback_query(F.data.startswith("set:cur:total:"))
 @router.callback_query(F.data == "set:cur")
 async def cb_currency_menu(call: CallbackQuery, db: Database, bot: Bot) -> None:
     if not isinstance(call.message, Message):
@@ -433,29 +435,37 @@ async def cb_currency_menu(call: CallbackQuery, db: Database, bot: Bot) -> None:
     if not await can_manage_settings(bot, space, call.from_user.id):
         await call.answer("Нет прав менять настройки этого чата.", show_alert=True)
         return
+    origin = (call.data or "").split(":")[-1]
+    expense_page = int(origin) if origin.isdecimal() else None
     await safe_edit_or_send(
         db,
         call,
         f"<b>Основная валюта</b>\n<i>В неё пересчитывается сводка в «Расходах»</i>\n\n"
         f"<blockquote>Сейчас  ·  <b>{esc(space.base_currency)}</b></blockquote>",
-        reply_markup=base_currency_kb(space.base_currency),
+        reply_markup=base_currency_kb(space.base_currency, expense_page=expense_page),
     )
     await call.answer()
 
 
 @router.callback_query(F.data.startswith("set:curp:"))
-async def cb_currency_pick(call: CallbackQuery, db: Database, bot: Bot) -> None:
+async def cb_currency_pick(
+    call: CallbackQuery, db: Database, bot: Bot, fx_service: FxRatesService
+) -> None:
     if not isinstance(call.message, Message):
         await call.answer()
         return
-    code = (call.data or "").removeprefix("set:curp:")
+    _, _, code, *origin = (call.data or "").split(":")
     space = await ensure_chat_space(db, call.message)
     if not await can_manage_settings(bot, space, call.from_user.id):
         await call.answer("Настройки группы меняют администраторы.", show_alert=True)
         return
     updated = await db.update_space(space.chat_id, base_currency=code)
-    username = await get_bot_username(bot)
+    if updated and origin:
+        await call.answer(f"Валюта сводки · {code}")
+        await show_totals_page(call, db, fx_service, updated, int(origin[0]))
+        return
     if updated:
+        username = await get_bot_username(bot)
         await safe_edit_or_send(
             db,
             call,

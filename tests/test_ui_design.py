@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, date, datetime
 
 from payping.formatting import (
@@ -21,7 +22,10 @@ from payping.keyboards import (
     delete_confirm_kb,
     edit_currency_kb,
     group_add_launch_kb,
+    help_kb,
     main_menu_kb,
+    payment_methods_kb,
+    payment_receipt_kb,
     period_kb,
     quick_hint_kb,
     remind_days_kb,
@@ -100,16 +104,23 @@ def test_all_keyboards_have_no_colored_emojis_and_safe_button_widths() -> None:
         main_menu_kb(dm, "pay_ping_bot", active_count=6),
         main_menu_kb(grp, "pay_ping_bot", active_count=3),
         quick_hint_kb(),
+        help_kb(from_settings=True),
         group_add_launch_kb(grp, "pay_ping_bot"),
         period_kb("add:per", "add:show:review", "add:show:period_custom"),
         add_card_kb("review", None, BillingPeriod.MONTHLY, [2, 0]),
         add_card_kb("review", "date", BillingPeriod.MONTHLY, [2, 0]),
         add_card_kb("review", "amount", BillingPeriod.MONTHLY, [2, 0]),
+        add_card_kb("period", "period", BillingPeriod.MONTHLY, [2, 0], needs_period=True),
+        add_card_kb("period_custom", "period_custom", BillingPeriod.MONTHLY, [2, 0]),
+        payment_methods_kb({"token": "Visa 4029"}, "add:method", "add:show:options"),
+        payment_receipt_kb(sub1),
         add_card_kb("options", None, BillingPeriod.MONTHLY, [2, 0]),
         add_card_kb("reminders", None, BillingPeriod.MONTHLY, [7, 2, 0]),
         remind_days_kb([2, 0], toggle_prefix="add:rem:t", custom_cb="x", done_cb="y"),
         subscriptions_list_kb([sub1, sub2], dm, 0, 6, "pay_ping_bot"),
         subscription_card_kb(sub1),
+        subscription_card_kb(replace(sub1, is_paused=True)),
+        subscription_card_kb(replace(sub1, is_archived=True)),
         subscription_manage_kb(sub1),
         subscription_manage_kb(sub1, "details"),
         subscription_manage_kb(sub1, "actions"),
@@ -117,11 +128,13 @@ def test_all_keyboards_have_no_colored_emojis_and_safe_button_widths() -> None:
         reminder_actions_kb([sub1]),
         reminder_actions_kb([sub1, sub2]),
         totals_kb(0, 2),
+        totals_kb(1, 3),
         settings_kb(dm, "pay_ping_bot"),
         settings_kb(grp, "pay_ping_bot", is_forum=True),
         timezone_kb(),
         reminder_hour_kb(10, 0),
         base_currency_kb("RUB"),
+        base_currency_kb("USD", expense_page=1),
         edit_currency_kb(1, 2000),
     ]
 

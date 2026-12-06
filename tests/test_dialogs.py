@@ -164,7 +164,7 @@ async def test_deep_link_wizard_group_destination_and_private_return(dialog):
     assert announcement.chat.id == space.chat_id
     assert receipt.chat.id == d.dm.id and "Дом &lt;3" in receipt.text
     await d.tap(receipt, "nav:list:0")
-    assert "Список пока пуст" in d.messages[-1].text
+    assert "Здесь появятся твои платежи" in d.messages[-1].text
     (saved,) = await d.db.list_subscriptions(space.chat_id)
     assert saved.billing_period == "every_28d" and saved.note == "<дом>"
     send = next(
@@ -451,7 +451,12 @@ async def test_one_line_from_menu_updates_original_card_and_saves_in_one_tap(dia
     assert _buttons(draft)[:1] == ["add:save"]
     saved = await d.tap(draft, "add:save")
     assert saved.message_id == home.message_id
-    assert len(_buttons(saved)) == 3
+    assert [len(row) for row in saved.reply_markup.inline_keyboard] == [1, 2, 1]
+    history_button = next(button for button in _buttons(saved) if button.startswith("sub:history:"))
+    history = await d.tap(saved, history_button)
+    back = await d.tap(history, _buttons(history)[0])
+    assert back.message_id == saved.message_id
+    assert _buttons(back) == _buttons(saved)
     assert len(d.deleted) == 2
     (sub,) = await d.db.list_subscriptions(d.dm.id)
     assert (sub.amount_minor, sub.currency, sub.anchor_day, sub.billing_period) == (
@@ -951,6 +956,10 @@ async def test_photo_creates_draft_and_requires_period(dialog, monkeypatch):
     assert "Яндекс Плюс" in draft.text and "4\u00a0490\u00a0₽" in draft.text
     assert "выбери период" in draft.text
     assert "add:save" not in _buttons(draft)
+    assert "add:cancel" in _buttons(draft)
+    options = await d.tap(draft, "add:show:options")
+    draft = await d.tap(options, "add:show:review")
+    assert "выбери период" in draft.text and draft.message_id == options.message_id
     period = next(value for value in _buttons(draft) if value == "add:per:yearly")
     draft = await d.tap(draft, period)
     await d.tap(draft, "add:save")
@@ -1014,3 +1023,19 @@ async def test_photo_retries_and_resolves_amount_and_date_in_same_card(dialog, m
     await d.tap(ready, "add:save")
     (sub,) = await d.db.list_subscriptions(d.dm.id)
     assert sub.amount_minor == 1500 and sub.next_billing_date == date(2027, 2, 1)
+
+
+async def test_expense_currency_returns_to_original_page(dialog):
+    d = dialog
+    await d.tap(await d.say("/add Интернет 100₽ завтра"), "add:save")
+    overview = await d.say("/total")
+    details = await d.tap(overview, "nav:total:1")
+    currency = await d.tap(details, "set:cur:total:1")
+    assert "nav:total:1" in _buttons(currency)
+    back = await d.tap(currency, "nav:total:1")
+    assert back.text == details.text
+    currency = await d.tap(back, "set:cur:total:1")
+    updated = await d.tap(currency, "set:curp:USD:1")
+    assert "В среднем за месяц и год" in updated.text
+    assert updated.message_id == overview.message_id
+    assert (await d.db.get_space(d.dm.id)).base_currency == "USD"

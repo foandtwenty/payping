@@ -103,7 +103,7 @@ async def _render_card(
     currency = esc(draft["currency"])
     prompts = {
         "name": (
-            "Напиши название или всё одной строкой.\nНапример, <code>ChatGPT 20$ 16</code>."
+            "Пришли название подписки или введи всё одной строкой.\n<code>ChatGPT 20$ 16</code>"
             if draft["mode"] == "review"
             else "Напиши название платежа."
         ),
@@ -120,7 +120,7 @@ async def _render_card(
     methods = await saved_payment_methods(db, space.chat_id) if field == "method" else {}
     hint = error or prompts.get(field or "", "")
     if field == "name" and not draft.get("from_photo") and not error and not space.is_group:
-        hint += "\nМожно прислать скриншот подписки как фото."
+        hint += "\n\nЕсть скриншот подписки? Пришли его как фото."
     if methods and not error:
         hint = "Выбери способ оплаты ниже или напиши свой. Чтобы очистить, отправь <code>-</code>."
     if field in prompts and field != "period" and message.chat.type != "private":
@@ -136,7 +136,10 @@ async def _render_card(
     if hint:
         text += f"\n\n{hint}"
     mode = "period" if field == "period" else draft["mode"]
-    markup = add_card_kb(mode, field, draft["billing_period"], draft["remind_days"])
+    markup = add_card_kb(
+        mode, field, draft["billing_period"], draft["remind_days"],
+        needs_period=bool(draft.get("needs_period")),
+    )
     if choices:
         rows = []
         for index, option in enumerate(choices):
@@ -160,7 +163,7 @@ async def _render_card(
         )
         if match:
             text += "\n\n<i>Похожий платёж уже есть.</i>"
-            markup.inline_keyboard.insert(0, [
+            markup.inline_keyboard.insert(1, [
                 InlineKeyboardButton(text="Посмотреть похожий", callback_data=f"add:dupe:{match.id}")
             ])
     if field == "method":

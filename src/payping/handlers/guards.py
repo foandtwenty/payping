@@ -81,8 +81,14 @@ def valid_callback(value: str) -> bool:
         return len(parts) == 3 and _method_token(parts[2])
     if value.startswith("set:method_del:"):
         return len(parts) == 4 and all(_method_token(part) for part in parts[2:])
+    if value.startswith("set:cur:total:"):
+        return len(parts) == 4 and parts[-1].isdecimal()
     if value.startswith("set:curp:"):
-        return parts[-1] in CURRENCIES and len(parts) == 3
+        return (
+            len(parts) in (3, 4)
+            and parts[2] in CURRENCIES
+            and (len(parts) == 3 or parts[3].isdecimal())
+        )
     if value.startswith("set:tzp:"):
         return parts[-1] in {zone for _, zone in TIMEZONE_PRESETS} and len(parts) == 3
     if value.startswith("add:save:"):

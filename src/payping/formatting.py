@@ -83,7 +83,7 @@ def format_home_text(
         remaining -= len(rows)
         if len(items) > len(rows):
             rows.append(f"<i>Ещё {len(items) - len(rows)} в списке</i>")
-        lines.extend(["", f"<b>{heading}</b>", _quote(rows)])
+        lines.extend(["", f"<b>{heading}</b>", *rows])
     if not active:
         lines.extend(["", "Активных платежей пока нет."])
     return "\n".join(lines)
@@ -97,7 +97,7 @@ def format_list_text(
         title += f" · {esc(space.title or 'Группа')}"
     pages = max(1, (len(subs) + page_size - 1) // page_size)
     if not subs:
-        hint = "Архив пока пуст." if archived else "Список пока пуст."
+        hint = "Архив пока пуст." if archived else "Здесь появятся твои платежи."
         return f"<b>{title}</b>\n\n{hint}"
     page_label = f"  <i>{min(max(page, 0), pages - 1) + 1}/{pages}</i>" if pages > 1 else ""
     return f"<b>{title}</b>{page_label}"
@@ -113,22 +113,21 @@ def format_subscription_card(
     d_left = days_until(sub.next_billing_date, today)
     period_label = format_period_label(sub.billing_period).lower()
 
-    header = f"<b>{esc(sub.name)}</b>  ·  <i>{status}</i>"
+    header = f"<b>{esc(sub.name)}</b>" + (f" · <i>{status}</i>" if sub.is_archived or sub.is_paused else "")
     lines = [header]
     if space_title:
         lines.append(f"<i>Чат: {esc(space_title)}</i>")
     lines.append("")
 
-    details = [
-        f"Сумма  ·  <b>{_money_html(sub.amount_minor, sub.currency)}</b> · {esc(period_label)}",
-        (
-            f"Оплата  ·  <b>{format_date_ru(sub.next_billing_date, today, full=True)}</b> "
-            f"<i>({format_days_left_ru(d_left)})</i>"
-        ),
-        f"Напоминания  ·  {format_remind_days_ru(sub.remind_days)}",
-    ]
-    if sub.is_recurring:
-        details.append("Режим  ·  " + ("плачу сам" if sub.manual_payment else "автосписание"))
+    date_label = "Дата оплаты" if sub.is_archived or sub.is_paused else "Ближайшая оплата"
+    lines.extend([
+        f"<b>{_money_html(sub.amount_minor, sub.currency)}</b> · {esc(period_label)}",
+        f"{date_label} · <b>{format_date_ru(sub.next_billing_date, today, full=True)}</b>"
+        + (f" <i>({format_days_left_ru(d_left)})</i>" if not sub.is_paused and not sub.is_archived else ""),
+    ])
+    details = [f"Напоминания · {format_remind_days_ru(sub.remind_days)}"]
+    if sub.manual_payment and sub.is_recurring:
+        details.append("Ручная оплата")
     method = parse_payment_method(sub.payment_method)
     if method:
         details.append(f"Способ оплаты  ·  {esc(method)}")
@@ -144,7 +143,7 @@ def format_subscription_card(
     if sub.note:
         details.append(f"Заметка  ·  {esc(sub.note)}")
 
-    lines.append(_quote(details))
+    lines.extend(["", *details])
     return "\n".join(lines)
 
 
@@ -178,6 +177,8 @@ def format_draft_card(draft: dict[str, Any], today: date) -> str:
     lines = ["<b>Новый платёж</b>"]
     if draft.get("target_chat_title"):
         lines.append(f"<i>В чат «{esc(draft['target_chat_title'])}»</i>")
+    if amount is None and not next_dt and not draft.get("name"):
+        return "\n".join(lines)
     lines.append("")
 
     card_rows = [
@@ -370,7 +371,6 @@ def format_settings_text(space: Space) -> str:
     return "\n".join(
         [
             title,
-            "<i>Параметры уведомлений и валюты этого чата</i>",
             "",
             _quote(rows),
         ]
@@ -389,14 +389,14 @@ def format_help_text(bot_name: str, *, is_group: bool) -> str:
     commands = [
         "/add — добавить новый платёж",
         "/list — список всех платежей",
-        "/total — сводка расходов в рублях и по картам",
+        "/total — прогноз и расходы по картам",
         "/settings — пояс, время напоминаний и валюта",
         "/cancel — отменить текущий ввод",
     ]
     extra = (
         "В группе выбери команду из меню или ответь на сообщение бота."
         if is_group
-        else "Чтобы вести общие платежи с семьёй, добавь бота в групповой чат кнопкой в меню."
+        else "Пришли скриншот подписки как фото, чтобы заполнить карточку. Для общих платежей добавь бота в группу через настройки."
     )
     return "\n".join(
         [

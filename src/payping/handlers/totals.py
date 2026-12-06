@@ -87,6 +87,14 @@ async def cmd_total(
     await render_panel(db, message, None, pages[0], reply_markup=totals_kb(0, len(pages)))
 
 
+async def show_totals_page(
+    call: CallbackQuery, db: Database, fx_service: FxRatesService, space: Space, page: int
+) -> None:
+    pages = await _build_totals_pages(db, fx_service, space)
+    page = min(page, len(pages) - 1)
+    await safe_edit_or_send(db, call, pages[page], reply_markup=totals_kb(page, len(pages)))
+
+
 @router.callback_query(F.data == "nav:total")
 @router.callback_query(F.data.regexp(r"^nav:total:[0-9]+$"))
 async def cb_total(
@@ -99,7 +107,5 @@ async def cb_total(
         return
     await call.answer()
     space = await ensure_chat_space(db, call.message)
-    pages = await _build_totals_pages(db, fx_service, space)
     page_s = (call.data or "").split(":")[-1]
-    page = min(int(page_s), len(pages) - 1) if page_s.isdecimal() else 0
-    await safe_edit_or_send(db, call, pages[page], reply_markup=totals_kb(page, len(pages)))
+    await show_totals_page(call, db, fx_service, space, int(page_s) if page_s.isdecimal() else 0)
