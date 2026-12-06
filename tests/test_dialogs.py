@@ -984,3 +984,33 @@ def test_screenshot_parser_handles_noisy_currency_and_invoice_history():
     )
     assert (invoices["amount_minor"], invoices["billing_period"]) == (70000, "every:90:days")
     assert invoices["next_billing_date"] == "2027-01-05" and "name" not in invoices
+
+
+async def test_photo_retries_and_resolves_amount_and_date_in_same_card(dialog, monkeypatch):
+    from datetime import date
+
+    from aiogram.types import PhotoSize
+
+    d = dialog
+    d.bot.download = AsyncMock()
+    monkeypatch.setattr("payping.handlers.add_flow.space_today", lambda _: date(2026, 12, 5))
+    ocr = AsyncMock(side_effect=[
+        "Acme\nStandard $12\nPremium $15\nDue 01/02/2027",
+        "Acme\nAmount due $12\nDue 2027-02-01\nMonthly",
+    ])
+    monkeypatch.setattr("payping.handlers.add_flow.recognize_photo", ocr)
+    photo = d.message(d.dm, d.user, None, photo=[PhotoSize(
+        file_id="photo", file_unique_id="photo", width=600, height=800,
+    )])
+    await d.feed(message=photo)
+    draft = d.messages[-1]
+    assert ocr.await_count == 2 and ocr.await_args.kwargs == {"sparse": True}
+    assert "несколько сумм" in draft.text and "add:save" not in _buttons(draft)
+    dates = await d.tap(draft, "add:photo:amount:1")
+    assert dates.message_id == draft.message_id
+    assert "несколько дат" in dates.text and "add:save" not in _buttons(dates)
+    ready = await d.tap(dates, "add:photo:date:1")
+    assert ready.message_id == draft.message_id
+    await d.tap(ready, "add:save")
+    (sub,) = await d.db.list_subscriptions(d.dm.id)
+    assert sub.amount_minor == 1500 and sub.next_billing_date == date(2027, 2, 1)

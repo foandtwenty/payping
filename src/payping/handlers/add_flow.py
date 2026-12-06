@@ -60,7 +60,12 @@ from payping.parsing import (
 )
 from payping.permissions import can_edit_space
 from payping.rates import FxRatesService
-from payping.screenshot import MAX_PHOTO_BYTES, recognize_photo, screenshot_fields
+from payping.screenshot import (
+    MAX_PHOTO_BYTES,
+    merge_screenshot_fields,
+    recognize_photo,
+    screenshot_fields,
+)
 
 logger = logging.getLogger(__name__)
 router = Router(name="add_flow")
@@ -123,10 +128,31 @@ async def _render_card(
     text = format_draft_card(draft, space_today(space))
     if draft.get("from_photo"):
         text += "\n\n<i>Проверь данные со скриншота перед сохранением.</i>"
+    choices = draft.get(f"photo_{field}s", []) if field in {"amount", "date"} else []
+    if choices and not error:
+        hint = "На скриншоте несколько сумм. Выбери нужную или напиши её вручную." if field == "amount" else (
+            "На скриншоте несколько дат. Выбери дату списания или напиши её вручную."
+        )
     if hint:
         text += f"\n\n{hint}"
     mode = "period" if field == "period" else draft["mode"]
     markup = add_card_kb(mode, field, draft["billing_period"], draft["remind_days"])
+    if choices:
+        rows = []
+        for index, option in enumerate(choices):
+            if field == "amount":
+                button_text = format_money(option["amount_minor"], option["currency"])
+                if option.get("label"):
+                    button_text += f" · {option['label']}"
+            else:
+                button_text = format_date_ru(date.fromisoformat(option["next_billing_date"]), full=True)
+            rows.append([InlineKeyboardButton(
+                text=button_text, callback_data=f"add:photo:{field}:{index}",
+            )])
+        if field == "date":
+            # Keep back/cancel and the text prompt without unrelated date presets.
+            markup.inline_keyboard = markup.inline_keyboard[-1:]
+        markup.inline_keyboard[:0] = rows
     if draft["mode"] == "review" and field is None:
         match = next(
             (sub for sub in await db.list_subscriptions(space.chat_id) if _matches_draft(sub, draft)),
@@ -345,6 +371,14 @@ async def cb_card_action(
         return
     if action == "show":
         await state.update_data(mode=args[0])
+    elif action == "photo":
+        field, index = args
+        choices = data.get(f"photo_{field}s", [])
+        if _input_field(data) != field or int(index) >= len(choices):
+            await call.answer("Этот вариант уже недоступен.", show_alert=True)
+            return
+        selected = {key: value for key, value in choices[int(index)].items() if key != "label"}
+        await state.update_data(selected, mode="review")
     elif action == "method":
         methods = await saved_payment_methods(db, add_space.chat_id)
         if args[0] not in methods:
@@ -393,10 +427,22 @@ async def msg_screenshot(message: Message, state: FSMContext, db: Database, bot:
             image = BytesIO()
             await bot.download(photo.file_id, destination=image, timeout=10)
             payload = image.getvalue()
-            text = await recognize_photo(payload) if len(payload) <= MAX_PHOTO_BYTES else ""
-        except (OSError, TimeoutError, TelegramAPIError):
-            text = ""
-    fields = screenshot_fields(text, space_today(space), message.caption or "")
+            today = space_today(space)
+            caption = message.caption or ""
+            fields = {}
+            if len(payload) <= MAX_PHOTO_BYTES:
+                try:
+                    fields = screenshot_fields(await recognize_photo(payload), today, caption)
+                except TimeoutError:
+                    pass
+                if "amount_minor" not in fields or "next_billing_date" not in fields:
+                    try:
+                        retry = await recognize_photo(payload, sparse=True)
+                        fields = merge_screenshot_fields(fields, screenshot_fields(retry, today, caption))
+                    except TimeoutError:
+                        pass
+        except (OSError, TelegramAPIError):
+            fields = {}
     if not fields:
         await message.answer("Не удалось прочитать данные. Пришли более чёткий скриншот или добавь платёж через /add.")
         return

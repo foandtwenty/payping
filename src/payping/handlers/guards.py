@@ -91,6 +91,8 @@ def valid_callback(value: str) -> bool:
             and len(parts[2]) == 12
             and all(char in "0123456789abcdef" for char in parts[2])
         )
+    if value.startswith("add:photo:"):
+        return len(parts) == 4 and parts[2] in {"amount", "date"} and parts[3] in {"0", "1", "2", "3"}
     if value.startswith("add:dupe:"):
         return len(parts) == 3 and parts[2].isdecimal() and 0 < int(parts[2]) < 2**63
     if value.startswith("add:method:"):
