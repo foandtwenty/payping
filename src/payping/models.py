@@ -148,31 +148,24 @@ def format_period_short(period: str) -> str:
 
 
 def format_period_button(period: str) -> str:
-    """Compact <=15-char button label so inline buttons never truncate."""
+    """Compact <=15-char label of the current period; › hints that it opens a picker."""
     if period == BillingPeriod.ONCE:
-        return "Период: разово"
+        return "Разово ›"
     spec = period_spec(period)
     if spec is None:
-        return format_period_label(period)[:15]
+        return format_period_label(period)[:13] + " ›"
     count, unit = spec
-    if unit == "days":
-        if count == 1:
-            return "Период: 1 дн."
-        label = f"Период: {count} дн."
-        return label if len(label) <= 15 else f"Период: {count}д"
-    if unit == "weeks":
-        if count == 1:
-            return "Период: нед."
-        label = f"Период: {count} нед."
-        return label if len(label) <= 15 else f"Период: {count}н"
-    if unit == "months":
-        if count == 1:
-            return "Период: мес."
-        label = f"Период: {count} мес."
-        return label if len(label) <= 15 else f"Период: {count}м"
     if count == 1:
-        return "Период: год"
-    return f"Период: {count} г."
+        word = {
+            "days": "Ежедневно",
+            "weeks": "Еженедельно",
+            "months": "Ежемесячно",
+            "years": "Ежегодно",
+        }[unit]
+        return f"{word} ›"
+    short = {"days": "дн.", "weeks": "нед.", "months": "мес.", "years": "г."}[unit]
+    label = f"Раз в {count} {short} ›"
+    return label if len(label) <= 15 else f"{count} {short} ›"
 
 
 CURRENCIES: dict[str, str] = {

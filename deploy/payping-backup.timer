@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily encrypted PayPing backup
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+RandomizedDelaySec=15min
+Persistent=true
+Unit=payping-backup.service
+
+[Install]
+WantedBy=timers.target

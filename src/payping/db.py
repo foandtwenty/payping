@@ -396,6 +396,8 @@ class Database:
                 await conn.execute(
                     f"UPDATE {table} SET chat_id=? WHERE chat_id=?", (new_chat_id, old_chat_id)
                 )
+            # Message ids of the old group are meaningless after migration.
+            await conn.execute("DELETE FROM screens WHERE chat_id=?", (old_chat_id,))
             if destination is not None:
                 await conn.execute("DELETE FROM spaces WHERE chat_id=?", (old_chat_id,))
                 await conn.execute(

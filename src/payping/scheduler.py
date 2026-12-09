@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from time import monotonic
 
 from aiogram import Bot
@@ -26,6 +26,8 @@ from payping.keyboards import reminder_actions_kb
 from payping.models import Space, Subscription
 
 logger = logging.getLogger(__name__)
+
+SNOOZE_GIVE_UP_AFTER = timedelta(hours=12)
 
 PROMO_REMIND_DAYS = (3, 0)
 
@@ -207,6 +209,7 @@ class ReminderScheduler:
                 continue
             sub = await self._db.pending_snooze_subscription(snz)
             if sub is None:
+                await self._db.mark_snooze_fired(snz.id)
                 continue
             tz = space_zone(space.timezone)
             today = now_utc.astimezone(tz).date()
@@ -220,6 +223,11 @@ class ReminderScheduler:
                 await self._db.mark_snooze_fired(snz.id, delivered_at=now_utc)
                 sent += 1
                 await asyncio.sleep(0.05)
+            elif now_utc - snz.fire_at_utc >= SNOOZE_GIVE_UP_AFTER:
+                # A snooze that cannot be delivered must not keep the payment out of the
+                # regular reminders and auto-advance forever.
+                logger.warning("Dropping undeliverable snooze %s in chat %s", snz.id, snz.chat_id)
+                await self._db.mark_snooze_fired(snz.id)
         return sent
 
     async def _send_safe(self, space: Space, text: str, reply_markup: InlineKeyboardMarkup) -> bool:
@@ -248,6 +256,10 @@ class ReminderScheduler:
                 self._retry_after[chat_id] = monotonic() + exc.retry_after
                 return False
             except TelegramBadRequest as exc:
+                if "chat not found" in str(exc).lower():
+                    logger.warning("Chat %s no longer exists, deactivating", chat_id)
+                    await self._db.update_space(chat_id, is_active=0)
+                    return False
                 if thread_id is None or "thread" not in str(exc).lower():
                     logger.warning("Cannot send reminder in chat %s: %s", chat_id, exc)
                     return False

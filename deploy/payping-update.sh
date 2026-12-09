@@ -41,9 +41,11 @@ switch_release() {
 rollback() {
     local status=$?
     trap - ERR
+    # Mark the revision failed whether the build or the start failed, so the timer does
+    # not rebuild a broken release every minute.
+    touch "$state/failed-$revision"
     if [[ $(readlink -f "$active") == "$release" ]]; then
         switch_release "$previous"
-        touch "$state/failed-$revision"
         systemctl restart payping.service
     fi
     echo "PayPing revision $revision failed. Previous release: $previous" >&2

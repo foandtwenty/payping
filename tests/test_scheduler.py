@@ -90,7 +90,7 @@ async def test_scheduler_batches_reminders_and_is_idempotent(tmp_path: Path) -> 
 
         # On Dec 16 at 10:00 MSK (day-of reminder): fires again cleanly
         assert await sched.run_once(datetime(2026, 12, 16, 7, 0, tzinfo=UTC)) == 1
-        assert "<b>Сегодня</b>" in bot.sent[1]["text"]
+        assert "<b>Сегодня списани" in bot.sent[1]["text"]
 
         # On Dec 17 at 08:00 MSK: overdue Dec 16 subs auto-advance to Jan 16, 2027!
         await sched.run_once(datetime(2026, 12, 17, 5, 0, tzinfo=UTC))
@@ -128,7 +128,7 @@ async def test_scheduler_snooze_and_blocked_deactivation(tmp_path: Path) -> None
         sched = ReminderScheduler(bot=bot, db=db)  # type: ignore[arg-type]
         assert await sched.run_once(datetime(2026, 12, 21, 12, 59, tzinfo=UTC)) == 0
         assert await sched.run_once(datetime(2026, 12, 21, 13, 1, tzinfo=UTC)) == 1
-        assert "Отложенное напоминание" in bot.sent[0]["text"]
+        assert "Напоминаю ещё раз" in bot.sent[0]["text"]
         assert await sched.run_once(datetime(2026, 12, 21, 13, 2, tzinfo=UTC)) == 0
 
         # Blocked bot deactivates the space
@@ -402,3 +402,61 @@ async def test_group_topic_failure_does_not_send_details_or_fall_back(db):
     )
     assert (await db.get_space(-5)).thread_id == 12
     assert not await db.was_reminder_sent(sub.id, sub.next_billing_date, 0)
+
+
+class BrokenChatBot(FakeBot):
+    def __init__(self, message: str) -> None:
+        super().__init__()
+        self.message = message
+
+    async def send_message(self, **kwargs: Any) -> None:
+        from aiogram.exceptions import TelegramBadRequest
+
+        raise TelegramBadRequest(
+            method=SendMessage(chat_id=kwargs["chat_id"], text=kwargs["text"]),
+            message=self.message,
+        )
+
+
+@pytest.mark.asyncio
+async def test_undeliverable_snooze_is_dropped_and_missing_chat_deactivated(
+    tmp_path: Path,
+) -> None:
+    db = Database(tmp_path / "stuck.db")
+    await db.connect()
+    try:
+        space = await db.ensure_space(-500, "supergroup", "Дом")
+        await db.update_space(space.chat_id, thread_id=7)
+        sub = await db.create_subscription(
+            chat_id=space.chat_id,
+            created_by_user_id=1,
+            created_by_name="User",
+            name="VPN",
+            amount_minor=1000,
+            currency="RUB",
+            billing_period=BillingPeriod.MONTHLY,
+            next_billing_date=date(2026, 12, 23),
+            anchor_day=23,
+            remind_days=[0],
+        )
+        await db.add_snooze(sub.id, space.chat_id, datetime(2026, 12, 21, 13, 0, tzinfo=UTC))
+        sched = ReminderScheduler(
+            bot=BrokenChatBot("Bad Request: message thread not found"), db=db  # type: ignore[arg-type]
+        )
+        await sched.run_once(datetime(2026, 12, 21, 13, 1, tzinfo=UTC))
+        assert sub.id in await db.snoozed_subscriptions(
+            space.chat_id, datetime(2026, 12, 21, tzinfo=UTC)
+        )
+        sched._retry_after.clear()
+        await sched.run_once(datetime(2026, 12, 22, 2, 0, tzinfo=UTC))
+        assert await db.list_due_snoozes(datetime(2026, 12, 23, tzinfo=UTC)) == []
+
+        sched = ReminderScheduler(
+            bot=BrokenChatBot("Bad Request: chat not found"), db=db  # type: ignore[arg-type]
+        )
+        await db.add_snooze(sub.id, space.chat_id, datetime(2026, 12, 22, 13, 0, tzinfo=UTC))
+        await sched.run_once(datetime(2026, 12, 22, 13, 1, tzinfo=UTC))
+        reloaded = await db.get_space(space.chat_id)
+        assert reloaded is not None and not reloaded.is_active
+    finally:
+        await db.close()

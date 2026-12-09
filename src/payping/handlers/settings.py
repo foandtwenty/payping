@@ -40,7 +40,7 @@ from payping.keyboards import (
     settings_kb,
     timezone_kb,
 )
-from payping.models import Space, Subscription, format_money
+from payping.models import Space, Subscription
 from payping.parsing import parse_payment_method
 from payping.permissions import can_edit_space, can_manage_settings, is_group_admin, is_group_member
 from payping.rates import FxRatesService, compute_totals, month_end_summary
@@ -100,23 +100,14 @@ async def _methods_panel(
     page = min(page, last_page)
     origin_suffix = ":total" if from_total else ""
 
-    today = space_today(space)
-    needs_fx = any(not s.is_paused and s.currency != space.base_currency for s in active_subs)
-    fx = await fx_service.get_rates() if (ordered and needs_fx) else None
-    subs_by_id = {sub.id: sub for sub in active_subs}
-
     kb = InlineKeyboardBuilder()
     for token, (label, rows) in ordered[page * page_size : (page + 1) * page_size]:
-        method_subs = [subs_by_id[sub_id] for sub_id, _ in rows if sub_id in subs_by_id]
-        scheduled, month_end_total, month_end_approx = month_end_summary(
-            method_subs, space.base_currency, today, fx
+        count = len(rows)
+        suffix = f" · {count} " + (
+            "платёж" if count % 10 == 1 and count % 100 != 11
+            else "платежа" if 2 <= count % 10 <= 4 and not 12 <= count % 100 <= 14
+            else "платежей"
         )
-        suffix = f" · {len(rows)}"
-        if scheduled and month_end_total is not None:
-            marker = "≈ " if month_end_approx else ""
-            suffix += (
-                f" · {marker}{format_money(month_end_total, space.base_currency, whole=month_end_approx)}"
-            )
         name_limit = max(8, min(22, 34 - len(suffix)))
         short = label if len(label) <= name_limit else label[: name_limit - 1].rstrip() + "…"
         kb.row(
@@ -143,9 +134,10 @@ async def _methods_panel(
     back_cb = "nav:total:0" if from_total else "nav:settings"
     kb.row(InlineKeyboardButton(text=back_label, callback_data=back_cb))
     hint = (
-        "Выбери способ оплаты, чтобы увидеть ближайшие списания."
+        "Открой карту или счёт, чтобы увидеть, сколько с неё спишется."
         if ordered
-        else "Здесь появятся способы оплаты, которые ты укажешь в платежах."
+        else "Пока пусто. Способ оплаты можно указать в любом платеже: "
+        "«Изменить» → «Способ оплаты»."
     )
     return f"<b>Способы оплаты</b>\n<i>{hint}</i>", kb.as_markup()
 
@@ -372,10 +364,10 @@ async def cb_export_menu(call: CallbackQuery, db: Database, bot: Bot) -> None:
     await safe_edit_or_send(
         db,
         call,
-        "<b>Экспорт платежей</b>\n\n"
-        "<blockquote>Выгрузи платежи файлом прямо в чат:\n"
-        "· <b>CSV</b> — для Excel, Numbers или Google Таблиц\n"
-        "· <b>ICS</b> — календарь списаний для Apple и Google Календаря</blockquote>",
+        "<b>Экспорт</b>\n"
+        "Пришлю файл прямо сюда, в чат.\n\n"
+        "<blockquote><b>Таблица CSV</b> — открывается в Excel, Numbers и Google Таблицах\n"
+        "<b>Календарь ICS</b> — все списания в Apple или Google Календаре</blockquote>",
         reply_markup=export_kb(),
     )
     await call.answer()
@@ -434,8 +426,8 @@ async def cb_tz_menu(call: CallbackQuery, db: Database, bot: Bot) -> None:
     await safe_edit_or_send(
         db,
         call,
-        f"<b>Часовой пояс</b>\n<i>По этому времени приходят напоминания</i>\n\n"
-        f"<blockquote>Сейчас · <b>{esc(timezone_label(space.timezone))}</b></blockquote>",
+        f"<b>Часовой пояс</b>\nСейчас <b>{esc(timezone_label(space.timezone))}</b>. "
+        "По нему я считаю даты и время напоминаний.",
         reply_markup=timezone_kb(space.timezone),
     )
     await call.answer()
@@ -531,9 +523,9 @@ async def cb_time_menu(call: CallbackQuery, db: Database, bot: Bot) -> None:
     await safe_edit_or_send(
         db,
         call,
-        f"<b>Время напоминаний</b>\n<i>Выбери удобный час или задай точное время</i>\n\n"
-        f"<blockquote>Сейчас · <b>{space.reminder_hour:02d}:{space.reminder_minute:02d}</b> "
-        f"({esc(timezone_label(space.timezone))})</blockquote>",
+        f"<b>Время напоминаний</b>\nСейчас напоминаю в "
+        f"<b>{space.reminder_hour:02d}:{space.reminder_minute:02d}</b> "
+        f"({esc(timezone_label(space.timezone))}). Когда удобнее?",
         reply_markup=reminder_hour_kb(space.reminder_hour, space.reminder_minute),
     )
     await call.answer()
@@ -636,8 +628,8 @@ async def cb_currency_menu(call: CallbackQuery, db: Database, bot: Bot) -> None:
     await safe_edit_or_send(
         db,
         call,
-        f"<b>Основная валюта</b>\n<i>В неё пересчитывается сводка на Главной и в «Расходах»</i>\n\n"
-        f"<blockquote>Сейчас · <b>{esc(space.base_currency)}</b></blockquote>",
+        f"<b>Валюта итогов</b>\nСейчас <b>{esc(space.base_currency)}</b>. "
+        "В неё я пересчитываю суммы за месяц по курсу. Сами платежи остаются в своих валютах.",
         reply_markup=base_currency_kb(space.base_currency, expense_page=expense_page),
     )
     await call.answer()

@@ -6,7 +6,8 @@ from datetime import date
 from typing import Any
 
 from payping.dates import (
-    MONTHS_NOMINATIVE_RU,
+    MONTHS_GENITIVE_RU,
+    MONTHS_PREPOSITIONAL_RU,
     days_until,
     format_date_ru,
     format_days_left_ru,
@@ -53,7 +54,45 @@ def _monthly_equiv_note(sub: Subscription) -> str:
     monthly = round(yearly_equivalent_minor(amount, sub.billing_period) / 12)
     if monthly <= 0:
         return ""
-    return f" <i>(≈ {_money_html(monthly, sub.currency, whole=True)}/мес)</i>"
+    return f" <i>(≈ {_money_html(monthly, sub.currency, whole=True)} в месяц)</i>"
+
+
+def _full_date(d: date, today: date) -> str:
+    """«16 декабря», with the year only when it differs from the current one."""
+    text = format_date_ru(d, today, full=True)
+    return text.removesuffix(f" {today.year}") if d.year == today.year else text
+
+
+def _when(d: date, today: date) -> str:
+    """Short date for list rows: «сегодня», «завтра» or «16 дек»."""
+    left = days_until(d, today)
+    if left == 0:
+        return "сегодня"
+    if left == 1:
+        return "завтра"
+    return format_date_ru(d, today)
+
+
+def _due_phrase(d: date, today: date) -> str:
+    """«16 декабря, через 7 дн.» / «сегодня» / «7 декабря, просрочено на 2 дн.»."""
+    left = days_until(d, today)
+    if left in (0, 1, 2):
+        return format_days_left_ru(left)
+    if left > 31:
+        return _full_date(d, today)
+    return f"{_full_date(d, today)}, {format_days_left_ru(left)}"
+
+
+def _total_html(amount: int | None, currency: str, approximate: bool) -> str:
+    marker = "≈ " if approximate else ""
+    return f"{marker}{_money_html(amount or 0, currency, whole=approximate)}"
+
+
+def _payment_row(sub: Subscription, due: date, today: date) -> str:
+    return (
+        f"{_when(due, today)} · <b>{esc(sub.name)}</b> · "
+        f"{_money_html(sub.amount_on(due), sub.currency)}"
+    )
 
 
 def format_home_text(
@@ -70,27 +109,44 @@ def format_home_text(
     has_month_end_items: bool = False,
 ) -> str:
     currency = base_currency or space.base_currency
-    context = esc(space.title or "Группа") if space.is_group else "Личные платежи"
-    title = f"<b>{esc(bot_name)} · {context}</b>"
+    title = (
+        f"<b>Общие платежи · {esc(space.title or 'Группа')}</b>"
+        if space.is_group
+        else "<b>Мои платежи</b>"
+    )
     if not subs:
         if space.is_group:
-            guide = [
-                "Общий трекер подписок и регулярных оплат.",
+            return "\n".join(
+                [
+                    title,
+                    ("Подписки и счета этого чата в одном месте. "
+                    "Напомню о каждом списании заранее."),
+                    "",
+                    "<b>Как добавить первый платёж</b>",
+                    _quote(
+                        [
+                            "· Кнопкой ниже — в личке, без спама в чате",
+                            "· Одной строкой: <code>/add Spotify 7.49$ 18</code>",
+                        ]
+                    ),
+                ]
+            )
+        return "\n".join(
+            [
+                f"<b>Привет! Я {esc(bot_name)}</b>",
+                ("Напомню о подписках и регулярных платежах заранее "
+                "и посчитаю, сколько уходит в месяц."),
                 "",
-                "Как добавить первый платёж:",
-                "· кнопкой ниже — в личке без спама в чате",
-                "· одной строкой: <code>/add Spotify 7.49$ 18</code>",
+                "<b>Добавь первый платёж</b>",
+                _quote(
+                    [
+                        "· Одной строкой: <code>Netflix 799 16</code>",
+                        "· Скриншотом подписки из приложения или почты",
+                        "· По шагам — кнопкой ниже",
+                    ]
+                ),
             ]
-        else:
-            guide = [
-                "Трекер подписок и регулярных оплат с напоминаниями.",
-                "",
-                "Как добавить первый платёж:",
-                "· одной строкой: <code>ChatGPT 20$ 16</code>",
-                "· скриншотом — пришли фото или файл PNG/JPEG",
-                "· кнопкой ниже — шаг за шагом",
-            ]
-        return f"{title}\n\n{_quote(guide)}"
+        )
 
     active = sorted(
         (sub for sub in subs if not sub.is_paused and not sub.is_archived),
@@ -98,54 +154,39 @@ def format_home_text(
     )
     lines = [title]
 
-    summary_parts: list[str] = []
     if any(sub.is_recurring for sub in active):
         if monthly_total is None:
-            summary_parts.append("В среднем за месяц · курс недоступен")
+            lines.append("<i>Итог за месяц появится, когда загрузится курс валют</i>")
         else:
-            marker = "≈ " if approximate else ""
-            summary_parts.append(
-                f"В среднем <b>{marker}{_money_html(monthly_total, currency, whole=approximate)}</b>/мес"
-            )
+            lines.append(f"<b>{_total_html(monthly_total, currency, approximate)}</b> в месяц")
     if has_month_end_items and month_end_total is not None:
-        rem_marker = "≈ " if month_end_approximate else ""
-        summary_parts.append(
-            f"до конца мес. <b>{rem_marker}{_money_html(month_end_total, currency, whole=month_end_approximate)}</b>"
+        lines.append(
+            f"<i>До конца {MONTHS_GENITIVE_RU[today.month]} ещё "
+            f"{_total_html(month_end_total, currency, month_end_approximate)}</i>"
         )
-    if summary_parts:
-        lines.append(" · ".join(summary_parts))
 
     attention = [
         sub for sub in active if sub.requires_confirmation and sub.next_billing_date < today
     ]
     upcoming = [sub for sub in active if sub not in attention]
 
-    for heading, items, limit in (
-        ("Нужно проверить", attention, 2),
-        ("Ближайшие платежи", upcoming, 3),
-    ):
-        if not items:
-            continue
-        rows: list[str] = []
-        for sub in items[:limit]:
-            d_left = days_until(sub.next_billing_date, today)
-            bullet = "●" if d_left <= 0 else "·"
-            label = format_days_left_ru(d_left)
-            amount = _money_html(sub.amount_on(sub.next_billing_date), sub.currency)
-            date_s = (
-                "сегодня"
-                if d_left == 0
-                else f"{format_date_ru(sub.next_billing_date, today)} <i>({label})</i>"
-            )
-            rows.append(f"{bullet} <b>{esc(sub.name)}</b> · {amount} · {date_s}")
-        if len(items) > len(rows):
-            rows.append(f"<i>Ещё {len(items) - len(rows)} в списке</i>")
-        lines.extend(["", f"<b>{heading}</b>", _quote(rows)])
+    if attention:
+        rows = [f"● {_payment_row(sub, sub.next_billing_date, today)}" for sub in attention[:3]]
+        if len(attention) > len(rows):
+            rows.append(f"<i>И ещё {len(attention) - len(rows)}</i>")
+        lines.extend(["", "<b>Ждут отметки об оплате</b>", _quote(rows)])
+
+    if upcoming:
+        rows = [_payment_row(sub, sub.next_billing_date, today) for sub in upcoming[:4]]
+        lines.extend(["", "<b>Ближайшие списания</b>", _quote(rows)])
+        hidden = len(upcoming) - len(rows)
+        if hidden > 0:
+            lines.append(f"<i>Ещё {hidden} — в разделе «Платежи»</i>")
 
     if not active:
         paused_count = sum(1 for sub in subs if sub.is_paused and not sub.is_archived)
         note = (
-            f"Активных платежей нет · на паузе: {paused_count}"
+            f"Все платежи на паузе ({paused_count}). Возобнови нужные в разделе «Платежи»."
             if paused_count
             else "Активных платежей пока нет."
         )
@@ -169,25 +210,33 @@ def format_list_text(
         title += f" · {esc(space.title or 'Группа')}"
     pages = max(1, (len(subs) + page_size - 1) // page_size)
     if not subs:
-        hint = "Архив пока пуст." if archived else "Здесь появятся твои платежи."
+        hint = (
+            "Архив пуст. Сюда попадают платежи, которые больше не нужны, вместе с историей."
+            if archived
+            else "Здесь появятся твои платежи."
+        )
         return f"<b>{title}</b>\n\n<i>{hint}</i>"
-    page_label = f"  <i>{min(max(page, 0), pages - 1) + 1}/{pages}</i>" if pages > 1 else ""
+    page_label = (
+        f" · <i>стр. {min(max(page, 0), pages - 1) + 1} из {pages}</i>" if pages > 1 else ""
+    )
     header = f"<b>{title}</b>{page_label}"
     if archived:
-        return f"{header}\n<i>В архиве: {len(subs)}</i>"
-    active_count = sum(1 for sub in subs if not sub.is_paused)
-    paused_count = len(subs) - active_count
-    meta_parts = [f"Активных: {active_count}"]
+        return f"{header}\n<i>Открой платёж, чтобы вернуть его или удалить насовсем</i>"
+    meta_parts: list[str] = []
+    if monthly_total is not None and any(sub.is_recurring and not sub.is_paused for sub in subs):
+        meta_parts.append(
+            f"<b>{_total_html(monthly_total, space.base_currency, approximate)}</b> в месяц"
+        )
+    paused_count = sum(1 for sub in subs if sub.is_paused)
     if paused_count:
         meta_parts.append(f"на паузе: {paused_count}")
-    if monthly_total is not None and any(sub.is_recurring and not sub.is_paused for sub in subs):
-        marker = "≈ " if approximate else ""
-        meta_parts.append(
-            f"{marker}{_money_html(monthly_total, space.base_currency, whole=approximate)}/мес"
-        )
-    if sort_by == "cost":
-        meta_parts.append("по цене")
-    return f"{header}\n<i>{' · '.join(meta_parts)}</i>"
+    lines = [header]
+    if meta_parts:
+        lines.append(" · ".join(meta_parts))
+    lines.append(
+        "<i>Сначала самые дорогие</i>" if sort_by == "cost" else "<i>Сначала ближайшие</i>"
+    )
+    return "\n".join(lines)
 
 
 def format_subscription_card(
@@ -196,47 +245,57 @@ def format_subscription_card(
     *,
     space_title: str | None = None,
 ) -> str:
-    status = "в архиве" if sub.is_archived else "на паузе" if sub.is_paused else "активен"
-    d_left = days_until(sub.next_billing_date, today)
     period_label = format_period_label(sub.billing_period).lower()
-
-    header = f"<b>{esc(sub.name)}</b>" + (
-        f" · <i>{status}</i>" if sub.is_archived or sub.is_paused else ""
-    )
+    header = f"<b>{esc(sub.name)}</b>"
+    if sub.is_archived:
+        header += " · <i>в архиве</i>"
+    elif sub.is_paused:
+        header += " · <i>на паузе</i>"
     lines = [header]
     if space_title:
-        lines.append(f"<i>Чат: {esc(space_title)}</i>")
+        lines.append(f"<i>Чат «{esc(space_title)}»</i>")
 
     amount = _money_html(sub.amount_on(sub.next_billing_date), sub.currency)
     lines.append(f"<b>{amount}</b> · {esc(period_label)}{_monthly_equiv_note(sub)}")
 
-    date_label = "Дата оплаты" if sub.is_archived or sub.is_paused else "Оплата"
-    date_row = f"{date_label} · <b>{format_date_ru(sub.next_billing_date, today, full=True)}</b>"
+    details: list[str] = []
+    if sub.is_archived:
+        details.append(f"Последняя дата · {_full_date(sub.next_billing_date, today)}")
+    elif sub.is_paused:
+        details.append("Напоминаний не будет, пока платёж на паузе")
+    else:
+        overdue = sub.requires_confirmation and sub.next_billing_date < today
+        label = "Нужно было оплатить" if overdue else "Списание"
+        details.append(f"{label} · <b>{_due_phrase(sub.next_billing_date, today)}</b>")
+    if sub.is_archived:
+        pass
+    elif sub.is_recurring:
+        details.append(
+            "Оплачиваю сам · отмечаю кнопкой «Оплачено»"
+            if sub.manual_payment
+            else "Списывается автоматически"
+        )
+    else:
+        details.append("Разовый платёж")
     if not sub.is_paused and not sub.is_archived:
-        date_row += f" <i>({format_days_left_ru(d_left)})</i>"
-    details = [date_row]
-    if sub.is_recurring:
-        mode_txt = "ручная оплата" if sub.manual_payment else "автосписание"
-        details.append(f"Режим · {mode_txt}")
-    details.append(f"Напоминания · {format_remind_days_ru(sub.remind_days)}")
+        details.append(f"Напомню · {format_remind_days_ru(sub.remind_days)}")
 
     method = parse_payment_method(sub.payment_method)
     if method:
         details.append(f"Способ оплаты · {esc(method)}")
     elif not sub.is_archived and parse_period_input(sub.payment_method):
         details.append(
-            f"В способе оплаты указано «{esc(sub.payment_method)}». Если это период, выбери его ниже."
+            f"В способе оплаты записано «{esc(sub.payment_method)}». "
+            "Похоже на период — выбери его кнопкой ниже."
         )
-    elif method is None:
-        details.append("Способ оплаты · проверь в настройках платежа")
 
     if sub.promo_end_date:
-        promo_line = f"Промо до · <b>{format_date_ru(sub.promo_end_date, today, full=True)}</b>"
+        promo_line = f"Промо-цена до {_full_date(sub.promo_end_date, today)}"
         if sub.promo_after_amount_minor:
-            promo_line += f" → {_money_html(sub.promo_after_amount_minor, sub.currency)}"
+            promo_line += f", потом {_money_html(sub.promo_after_amount_minor, sub.currency)}"
         details.append(promo_line)
     if sub.note:
-        details.append(f"Заметка · {esc(sub.note)}")
+        details.append(f"<i>{esc(sub.note)}</i>")
 
     lines.extend(["", _quote(details)])
     return "\n".join(lines)
@@ -244,64 +303,58 @@ def format_subscription_card(
 
 def format_subscription_menu(sub: Subscription, today: date, section: str = "manage") -> str:
     del section  # Kept for signature compatibility; editing now lives on one flat screen.
-    name = esc(sub.name)
     period = esc(format_period_label(sub.billing_period).lower())
     money = _money_html(sub.amount_on(sub.next_billing_date), sub.currency)
     next_payment = format_date_ru(sub.next_billing_date, today)
-    rows = [f"<b>{money}</b> · {period} · {next_payment}"]
-    meta: list[str] = []
-    if sub.is_recurring:
-        meta.append("ручная оплата" if sub.manual_payment else "автосписание")
-    meta.append(f"напоминания: {format_remind_days_ru(sub.remind_days)}")
-    rows.append(" · ".join(meta))
-    method = parse_payment_method(sub.payment_method)
-    if method:
-        rows.append(f"Способ оплаты · {esc(method)}")
-    return f"<b>Изменить · {name}</b>\n\n{_quote(rows)}"
+    return (
+        f"<b>Изменить · {esc(sub.name)}</b>\n"
+        f"{money} · {period} · {next_payment}\n"
+        f"Напомню {format_remind_days_ru(sub.remind_days)}\n\n"
+        "<i>Выбери, что поменять</i>"
+    )
 
 
 def format_draft_card(draft: dict[str, Any], today: date) -> str:
     next_dt = draft.get("next_billing_date")
+    date_label = "…"
     if next_dt:
-        parsed_dt = date.fromisoformat(next_dt)
-        d_left = days_until(parsed_dt, today)
-        date_label = f"{format_date_ru(parsed_dt, today)} ({format_days_left_ru(d_left)})"
-    else:
-        date_label = "—"
+        date_label = f"<b>{_due_phrase(date.fromisoformat(next_dt), today)}</b>"
     amount = draft.get("amount_minor")
-    money = _money_html(amount, draft["currency"]) if amount is not None else "—"
+    money = f"<b>{_money_html(amount, draft['currency'])}</b>" if amount is not None else "…"
     period_label = (
-        "выбери период"
+        "<i>выбери период</i>"
         if draft.get("needs_period")
-        else format_period_label(draft["billing_period"]).lower()
+        else esc(format_period_label(draft["billing_period"]).lower())
     )
 
     lines = ["<b>Новый платёж</b>"]
     if draft.get("target_chat_title"):
-        lines.append(f"<i>В чат «{esc(draft['target_chat_title'])}»</i>")
+        lines.append(f"<i>Для чата «{esc(draft['target_chat_title'])}»</i>")
     if amount is None and not next_dt and not draft.get("name"):
         return "\n".join(lines)
     lines.append("")
 
-    card_rows = [
-        f"Название · <b>{esc(draft.get('name', '—'))}</b>",
-        f"Сумма · <b>{money}</b> · {esc(period_label)}",
-        f"Оплата · <b>{date_label}</b>",
-    ]
+    card_rows = []
+    if draft.get("name"):
+        card_rows.append(f"Название · <b>{esc(draft['name'])}</b>")
+    if amount is not None:
+        card_rows.append(f"Сумма · {money} · {period_label}")
+    if next_dt:
+        card_rows.append(f"Списание · {date_label}")
     if next_dt or draft["mode"] in {"options", "reminders", "remind_text"}:
-        card_rows.append(f"Напоминания · {format_remind_days_ru(draft['remind_days'])}")
+        card_rows.append(f"Напомню · {format_remind_days_ru(draft['remind_days'])}")
     if draft.get("payment_method"):
         card_rows.append(f"Способ оплаты · {esc(draft['payment_method'])}")
     if draft.get("promo_end_date"):
         p_dt = date.fromisoformat(draft["promo_end_date"])
-        promo_line = f"Промо до · <b>{format_date_ru(p_dt, today, full=True)}</b>"
+        promo_line = f"Промо-цена до {_full_date(p_dt, today)}"
         if draft.get("promo_after_amount_minor"):
             promo_line += (
-                f" → {_money_html(draft['promo_after_amount_minor'], draft['currency'])}"
+                f", потом {_money_html(draft['promo_after_amount_minor'], draft['currency'])}"
             )
         card_rows.append(promo_line)
     if draft.get("note"):
-        card_rows.append(f"Заметка · {esc(draft['note'])}")
+        card_rows.append(f"<i>{esc(draft['note'])}</i>")
 
     lines.append(_quote(card_rows))
     return "\n".join(lines)
@@ -381,47 +434,47 @@ def format_totals_overview(
     month_end_approximate: bool,
     paid_this_month: dict[str, int] | None = None,
 ) -> str:
-    month_name = MONTHS_NOMINATIVE_RU[today.month]
     title = (
-        f"<b>Расходы · {esc(space.title or 'Группа')} · {month_name}</b>"
+        f"<b>Расходы · {esc(space.title or 'Группа')}</b>"
         if space.is_group
-        else f"<b>Расходы · {month_name}</b>"
+        else "<b>Расходы</b>"
     )
     lines = [title]
     if report.monthly_by_currency:
         if report.total_base_monthly is None or report.total_base_yearly is None:
             lines.append(
-                f"<i>Курс недоступен для {esc(', '.join(report.unconverted_currencies))}</i>"
+                f"<i>Нет курса для {esc(', '.join(report.unconverted_currencies))}, "
+                "итог посчитаю позже</i>"
             )
         else:
             converted = any(cur != report.base_currency for cur in report.monthly_by_currency)
-            marker = "≈ " if converted else ""
-            month_s = _money_html(
-                report.total_base_monthly, report.base_currency, whole=converted
-            )
-            year_s = _money_html(report.total_base_yearly, report.base_currency, whole=converted)
-            lines.append(f"В среднем <b>{marker}{month_s}</b>/мес · <b>{marker}{year_s}</b>/год")
+            month_s = _total_html(report.total_base_monthly, report.base_currency, converted)
+            year_s = _total_html(report.total_base_yearly, report.base_currency, converted)
+            lines.append(f"<b>{month_s}</b> в месяц")
+            lines.append(f"<i>{year_s} в год</i>")
 
+    month_gen = MONTHS_GENITIVE_RU[today.month]
     if not scheduled:
-        lines.extend(["", _quote(["До конца месяца платежей нет."])])
+        lines.extend(["", f"<i>До конца {month_gen} списаний больше нет.</i>"])
     else:
         if month_end_total is None:
-            lines.extend(["", "<b>До конца месяца · курс недоступен</b>"])
+            heading = f"<b>До конца {month_gen}</b>"
         else:
-            marker = "≈ " if month_end_approximate else ""
-            rem = _money_html(month_end_total, space.base_currency, whole=month_end_approximate)
-            lines.extend(["", f"<b>До конца месяца · {marker}{rem}</b>"])
-        rows = [
-            f"{'●' if due == today else '·'} {format_date_ru(due, today)} · {esc(sub.name)} · "
-            f"{_money_html(sub.amount_on(due), sub.currency)}"
-            for due, sub in scheduled[:5]
-        ]
+            rem = _total_html(month_end_total, space.base_currency, month_end_approximate)
+            heading = f"<b>До конца {month_gen} · {rem}</b>"
+        rows = [_payment_row(sub, due, today) for due, sub in scheduled[:5]]
         if len(scheduled) > 5:
             rows.append(f"<i>И ещё {len(scheduled) - 5}</i>")
-        lines.append(_quote(rows))
+        lines.extend(["", heading, _quote(rows)])
 
     if paid_this_month:
-        lines.extend(["", f"Оплачено в этом месяце · <b>{_join_currency_map(paid_this_month)}</b>"])
+        lines.extend(
+            [
+                "",
+                (f"Отмечено оплат в {MONTHS_PREPOSITIONAL_RU[today.month]} · "
+                f"<b>{_join_currency_map(paid_this_month)}</b>"),
+            ]
+        )
     return "\n".join(lines)
 
 
@@ -432,9 +485,9 @@ def format_totals_pages(
     paid_this_month: dict[str, int] | None = None,
 ) -> list[str]:
     title = (
-        f"<b>Расходы · {esc(space.title or 'Группа')}</b>"
+        f"<b>Подробнее · {esc(space.title or 'Группа')}</b>"
         if space.is_group
-        else "<b>Расходы · Аналитика</b>"
+        else "<b>Расходы подробнее</b>"
     )
     if (
         report.active_recurring_count == 0
@@ -442,74 +495,69 @@ def format_totals_pages(
         and report.paused_count == 0
         and not paid_this_month
     ):
+        add_hint = "/add ChatGPT 20$ 16" if space.is_group else "ChatGPT 20$ 16"
         return [
             (
-                f"{title}\n<i>Пока нечего считать — добавь первый платёж</i>\n\n"
-                "Просто напиши в чат: <code>ChatGPT 20$ 16</code>"
+                "<b>Расходы</b>\n"
+                "<i>Пока нечего считать — добавь первый платёж</i>\n\n"
+                f"Например, напиши: <code>{add_hint}</code>"
             )
         ]
 
-    meta = (
-        f"<i>Активных: {report.active_recurring_count}"
-        + (f" · разовых: {report.once_count}" if report.once_count else "")
-        + (f" · на паузе: {report.paused_count}" if report.paused_count else "")
-        + "</i>"
-    )
-    intro = [title, meta]
+    meta_parts = [f"Регулярных: {report.active_recurring_count}"]
+    if report.once_count:
+        meta_parts.append(f"разовых: {report.once_count}")
+    if report.paused_count:
+        meta_parts.append(f"на паузе: {report.paused_count}")
+    intro = [title, f"<i>{' · '.join(meta_parts)}</i>"]
     sections: list[tuple[str, list[str]]] = []
-    if paid_this_month:
-        sections.append(("Отмечено оплаченным в этом месяце", [_join_currency_map(paid_this_month)]))
 
     if report.monthly_by_currency:
         rate_note = ""
         if report.total_base_monthly is None or report.total_base_yearly is None:
-            cur_lines = [f"Курс недоступен для {esc(', '.join(report.unconverted_currencies))}"]
+            cur_lines = [f"Нет курса для {esc(', '.join(report.unconverted_currencies))}"]
         else:
             converted = any(cur != report.base_currency for cur in report.monthly_by_currency)
-            marker = "≈ " if converted else ""
-            month = _money_html(report.total_base_monthly, report.base_currency, whole=converted)
-            year = _money_html(report.total_base_yearly, report.base_currency, whole=converted)
-            cur_lines = [f"<b>{marker}{month}</b> / мес · <b>{marker}{year}</b> / год"]
+            month = _total_html(report.total_base_monthly, report.base_currency, converted)
+            year = _total_html(report.total_base_yearly, report.base_currency, converted)
+            cur_lines = [f"<b>{month}</b> в месяц · <b>{year}</b> в год"]
             if converted:
                 cur_lines.append(
-                    f"По валютам · {_join_currency_map(report.monthly_by_currency)} / мес"
+                    f"В валютах · {_join_currency_map(report.monthly_by_currency)} в месяц"
                 )
             if converted and report.rates_is_fallback:
-                rate_note = "Ориентировочный курс"
+                rate_note = "Курс ориентировочный"
             elif converted and report.rates_date:
-                rate_note = f"Курс от {report.rates_date.strftime('%d.%m.%Y')}"
+                rate_note = f"Курс на {report.rates_date.strftime('%d.%m.%Y')}"
         if rate_note:
             cur_lines.append(f"<i>{rate_note}</i>")
-        sections.append(("В среднем за месяц и год", cur_lines))
+        sections.append(("В среднем", cur_lines))
 
-    upcoming_lines: list[str] = []
-    if report.upcoming_7d.count:
-        upcoming_lines.append(
-            f"За 7 дней ({report.upcoming_7d.count} шт.) · "
-            f"<b>{_join_currency_map(report.upcoming_7d.by_currency)}</b>"
+    def _window(label: str, window) -> str:
+        if not window.count:
+            return f"{label} · списаний нет"
+        return (
+            f"{label} · <b>{_join_currency_map(window.by_currency)}</b> "
+            f"<i>({window.count} шт.)</i>"
         )
-    else:
-        upcoming_lines.append("За 7 дней · списаний нет")
-    if report.upcoming_30d.count:
-        upcoming_lines.append(
-            f"За 30 дней ({report.upcoming_30d.count} шт.) · "
-            f"<b>{_join_currency_map(report.upcoming_30d.by_currency)}</b>"
+
+    sections.append(
+        (
+            "Скоро спишется",
+            [_window("7 дней", report.upcoming_7d), _window("30 дней", report.upcoming_30d)],
         )
-    else:
-        upcoming_lines.append("За 30 дней · списаний нет")
-    sections.append(("Ближайшие списания", upcoming_lines))
+    )
 
     if report.monthly_base_by_payment_method:
         method_lines = []
         for method, amount in report.monthly_base_by_payment_method.items():
-            value = "курс недоступен"
+            value = "нет курса"
             if amount is not None:
                 currencies = report.by_payment_method[method]
                 converted = any(cur != report.base_currency for cur in currencies)
-                marker = "≈ " if converted else ""
-                value = f"<b>{marker}{_money_html(amount, report.base_currency, whole=converted)}</b>"
+                value = f"<b>{_total_html(amount, report.base_currency, converted)}</b>"
             method_lines.append(f"{esc(method)} · {value}")
-        sections.append(("По способам оплаты (в месяц)", method_lines))
+        sections.append(("По способам оплаты, в месяц", method_lines))
 
     return _paginate_sections(title, intro, sections)
 
@@ -531,30 +579,23 @@ def format_payment_method_card(
     month_end_approximate: bool,
 ) -> str:
     lines = [f"<b>{esc(label)}</b>"]
-    meta_parts = [f"Платежей: {total_count}"]
     if monthly_total is not None:
-        marker = "≈ " if monthly_approximate else ""
-        meta_parts.append(
-            f"в среднем {marker}{_money_html(monthly_total, space.base_currency, whole=monthly_approximate)}/мес"
+        lines.append(
+            f"<b>{_total_html(monthly_total, space.base_currency, monthly_approximate)}</b>"
+            " в месяц"
         )
-    lines.append(f"<i>{' · '.join(meta_parts)}</i>")
+    lines.append(f"<i>Платежей: {total_count}</i>")
 
+    month_gen = MONTHS_GENITIVE_RU[today.month]
     if not scheduled:
-        lines.extend(["", _quote(["До конца месяца списаний нет."])])
+        lines.extend(["", f"<i>До конца {month_gen} списаний нет.</i>"])
     else:
         if month_end_total is None:
-            header = "<b>До конца месяца · курс недоступен</b>"
+            header = f"<b>До конца {month_gen}</b>"
         else:
-            marker = "≈ " if month_end_approximate else ""
-            total_s = _money_html(
-                month_end_total, space.base_currency, whole=month_end_approximate
-            )
-            header = f"<b>До конца месяца · {marker}{total_s}</b>"
-        rows = [
-            f"{'●' if due == today else '·'} {format_date_ru(due, today)} · {esc(sub.name)} · "
-            f"{_money_html(sub.amount_on(due), sub.currency)}"
-            for due, sub in scheduled[:5]
-        ]
+            total_s = _total_html(month_end_total, space.base_currency, month_end_approximate)
+            header = f"<b>До конца {month_gen} · {total_s}</b>"
+        rows = [_payment_row(sub, due, today) for due, sub in scheduled[:5]]
         if len(scheduled) > 5:
             rows.append(f"<i>И ещё {len(scheduled) - 5}</i>")
         lines.extend(["", header, _quote(rows)])
@@ -569,52 +610,54 @@ def format_settings_text(space: Space) -> str:
     )
     rows = [
         f"Часовой пояс · <b>{esc(timezone_label(space.timezone))}</b>",
-        f"Напоминания · <b>{space.reminder_hour:02d}:{space.reminder_minute:02d}</b>",
-        f"Основная валюта · <b>{esc(space.base_currency)} ({esc(currency_symbol(space.base_currency))})</b>",
+        f"Напоминания приходят в <b>{space.reminder_hour:02d}:{space.reminder_minute:02d}</b>",
+        (f"Итоги считаю в <b>{esc(space.base_currency)} "
+        f"({esc(currency_symbol(space.base_currency))})</b>"),
     ]
     if space.is_group:
         policy_txt = (
             "все участники" if space.group_edit_policy == "all" else "только администраторы"
         )
-        rows.append(f"Изменение платежей · <b>{policy_txt}</b>")
+        rows.append(f"Менять платежи могут · <b>{policy_txt}</b>")
         if space.thread_id is not None:
-            rows.append(f"Тема уведомлений · <b>привязана (#{space.thread_id})</b>")
+            rows.append("Напоминания приходят · <b>в выбранную тему</b>")
     return "\n".join([title, "", _quote(rows)])
 
 
 def format_help_text(bot_name: str, *, is_group: bool) -> str:
+    prefix = "/add " if is_group else ""
     examples = [
-        "<code>ChatGPT 20$ 16</code> — 16-го каждый месяц",
-        "<code>Spotify Duo 7.49$ 18.12 | Visa</code> — с картой",
-        "<code>Домен 11.84$ 19.11.2027 год</code> — раз в год",
-        "<code>Связь МТС 750 25 30д</code> — 25-го, раз в 30 дней",
+        f"<code>{prefix}Netflix 799 16</code> — 16-го каждый месяц",
+        f"<code>{prefix}ChatGPT 20$ 16 | Visa</code> — с картой",
+        f"<code>{prefix}Домен 12$ 19.11.2027 год</code> — раз в год",
+        f"<code>{prefix}Связь 750 25 30д</code> — раз в 30 дней",
     ]
-    if is_group:
-        examples = [line.replace("<code>", "<code>/add ", 1) for line in examples]
     commands = [
-        "/add — добавить новый платёж",
-        "/list — список всех платежей",
-        "/total — прогноз и расходы по картам",
-        "/settings — пояс, время, валюта и экспорт",
-        "/cancel — отменить текущий ввод",
+        "/add — добавить платёж",
+        "/list — все платежи",
+        "/total — расходы",
+        "/settings — настройки и экспорт",
+        "/cancel — отменить ввод",
     ]
     extra = (
-        "В группе выбери команду из меню или ответь на сообщение бота."
+        "В группе выбирай команды из меню, а когда бот что-то спрашивает — "
+        "отвечай на его сообщение."
         if is_group
-        else "Пришли скриншот подписки как фото или файл PNG/JPEG, чтобы заполнить карточку. Для общих платежей добавь бота в группу через настройки."
+        else "Можно прислать скриншот подписки — я сам заполню карточку. "
+        "Для общих платежей с семьёй добавь меня в группу из настроек."
     )
     return "\n".join(
         [
-            f"<b>Справка · {esc(bot_name)}</b>",
-            "<i>Быстрые команды и формат ввода одной строкой</i>",
+            f"<b>Как пользоваться {esc(bot_name)}</b>",
             "",
-            "<b>Ввод одной строкой</b>",
+            "<b>Добавить платёж</b> — напиши название, сумму и дату:",
             _quote(examples),
+            "<i>Без валюты сумма считается в основной валюте, без периода — раз в месяц.</i>",
             "",
             "<b>Команды</b>",
             _quote(commands),
             "",
-            f"<i>{extra}</i>",
+            extra,
         ]
     )
 
@@ -626,66 +669,81 @@ class DueReminderItem:
     kind: str  # "billing" | "promo"
 
 
+def _reminder_details(sub: Subscription, include_details: bool) -> list[str]:
+    if not include_details:
+        return []
+    extra: list[str] = []
+    method = parse_payment_method(sub.payment_method)
+    if method:
+        extra.append(esc(method))
+    if sub.note:
+        extra.append(f"<i>{esc(sub.note)}</i>")
+    return extra
+
+
 def format_reminder_digest(
     items: list[DueReminderItem], today: date, *, include_details: bool = True
 ) -> str:
-    due_today = [i for i in items if i.kind == "billing" and i.days_before == 0]
-    due_soon = [i for i in items if i.kind == "billing" and i.days_before > 0]
+    billing = sorted(
+        (i for i in items if i.kind == "billing"), key=lambda x: (x.days_before, x.sub.id)
+    )
     promo_items = [i for i in items if i.kind == "promo"]
 
-    lines: list[str] = ["<b>Напоминание об оплате</b>"]
+    if len(billing) == 1 and not promo_items:
+        item = billing[0]
+        sub = item.sub
+        when = format_days_left_ru(item.days_before)
+        title = "Сегодня списание" if item.days_before == 0 else f"Списание {when}"
+        rows = [
+            (f"<b>{esc(sub.name)}</b> · "
+            f"<b>{_money_html(sub.amount_on(sub.next_billing_date), sub.currency)}</b>"),
+            *([] if item.days_before == 0 else [_full_date(sub.next_billing_date, today)]),
+            *_reminder_details(sub, include_details),
+        ]
+        return "\n".join([f"<b>{title}</b>", _quote(rows)])
 
-    if due_today:
-        rows: list[str] = []
-        for item in due_today:
-            sub = item.sub
-            row = (
-                f"● <b>{esc(sub.name)}</b> — "
-                f"<b>{_money_html(sub.amount_on(sub.next_billing_date), sub.currency)}</b>"
-            )
-            method = parse_payment_method(sub.payment_method) if include_details else None
-            if method:
-                row += f" · {esc(method)}"
-            if include_details and sub.note:
-                row += f"\n   <i>{esc(sub.note)}</i>"
-            rows.append(row)
-        lines.extend(["", "<b>Сегодня</b>", _quote(rows)])
-
-    if due_soon:
+    if not billing:
+        title = "Заканчивается промо-цена"
+    elif all(i.days_before == 0 for i in billing):
+        title = "Сегодня списания"
+    elif any(i.days_before == 0 for i in billing):
+        title = "Списания сегодня и скоро"
+    else:
+        title = "Скоро списания"
+    lines: list[str] = [f"<b>{title}</b>"]
+    if billing:
         rows = []
-        for item in sorted(due_soon, key=lambda x: x.days_before):
+        for item in billing:
             sub = item.sub
-            when = format_days_left_ru(item.days_before)
-            dt_s = format_date_ru(sub.next_billing_date, today)
+            when = "сегодня" if item.days_before == 0 else format_days_left_ru(item.days_before)
+            marker = "●" if item.days_before == 0 else "·"
             row = (
-                f"· <b>{esc(sub.name)}</b> — "
-                f"<b>{_money_html(sub.amount_on(sub.next_billing_date), sub.currency)}</b> "
-                f"<i>({when}, {dt_s})</i>"
+                f"{marker} <b>{esc(sub.name)}</b> · "
+                f"{_money_html(sub.amount_on(sub.next_billing_date), sub.currency)} · {when}"
             )
-            method = parse_payment_method(sub.payment_method) if include_details else None
-            if method:
-                row += f" · {esc(method)}"
-            if include_details and sub.note:
-                row += f"\n   <i>{esc(sub.note)}</i>"
+            details = _reminder_details(sub, include_details)
+            if details:
+                row += "\n   " + " · ".join(details)
             rows.append(row)
-        lines.extend(["", "<b>Скоро списание</b>", _quote(rows)])
+        lines.append(_quote(rows))
 
     if promo_items:
         rows = []
         for item in promo_items:
             sub = item.sub
             when = format_days_left_ru(item.days_before)
-            dt_s = format_date_ru(sub.promo_end_date, today) if sub.promo_end_date else ""
             after_txt = (
                 f" → <b>{_money_html(sub.promo_after_amount_minor, sub.currency)}</b>"
                 if sub.promo_after_amount_minor
                 else ""
             )
             rows.append(
-                f"· <b>{esc(sub.name)}</b> <i>({when}, {dt_s})</i>: "
+                f"· <b>{esc(sub.name)}</b> · {when}: "
                 f"{_money_html(sub.amount_minor, sub.currency)}{after_txt}"
             )
-        lines.extend(["", "<b>Заканчивается промо-цена</b>", _quote(rows)])
+        if billing:
+            lines.extend(["", "<b>Заканчивается промо-цена</b>"])
+        lines.append(_quote(rows))
 
     return "\n".join(lines)
 
@@ -695,15 +753,9 @@ def format_snooze_reminder(
 ) -> str:
     d_left = days_until(sub.next_billing_date, today)
     rows = [
-        f"<b>{esc(sub.name)}</b> — <b>{_money_html(sub.amount_on(sub.next_billing_date), sub.currency)}</b>",
-        (
-            f"Оплата · {format_date_ru(sub.next_billing_date, today, full=True)} "
-            f"<i>({format_days_left_ru(d_left)})</i>"
-        ),
+        (f"<b>{esc(sub.name)}</b> · "
+        f"<b>{_money_html(sub.amount_on(sub.next_billing_date), sub.currency)}</b>"),
+        _due_phrase(sub.next_billing_date, today) if d_left else "сегодня",
+        *_reminder_details(sub, include_details),
     ]
-    method = parse_payment_method(sub.payment_method) if include_details else None
-    if method:
-        rows.append(f"Способ оплаты · {esc(method)}")
-    if include_details and sub.note:
-        rows.append(f"Заметка · {esc(sub.note)}")
-    return "\n".join(["<b>Отложенное напоминание</b>", "", _quote(rows)])
+    return "\n".join(["<b>Напоминаю ещё раз</b>", _quote(rows)])

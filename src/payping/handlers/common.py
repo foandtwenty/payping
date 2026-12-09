@@ -49,7 +49,7 @@ async def cmd_start(
             topic.isascii() and topic.isdecimal() and len(topic) <= 10 and 0 < int(topic) < 2**31
         ):
             await render_panel(
-                db, message, None, "Ссылка на тему устарела. Нажми «Добавить» в группе ещё раз."
+                db, message, None, "Ссылка устарела. Нажми «Добавить» в группе ещё раз."
             )
             return
         target_space = await db.get_space_by_token(token)
@@ -58,7 +58,7 @@ async def cmd_start(
                 db,
                 message,
                 None,
-                "Не удалось найти этот групповой чат. Попробуй открыть кнопку добавления из группы ещё раз.",
+                "Не нашёл эту группу. Нажми «Добавить» в группе ещё раз.",
             )
             return
         if not await can_edit_space(bot, target_space, message.from_user.id):
@@ -66,8 +66,8 @@ async def cmd_start(
                 db,
                 message,
                 None,
-                "Не удалось подтвердить право на добавление. Проверь, что ты в группе "
-                "и её настройки разрешают тебе менять платежи.",
+                "Не могу добавить платёж в эту группу: проверь, что ты в ней состоишь "
+                "и что тебе разрешено менять платежи.",
             )
             return
         await start_add_card(
@@ -212,14 +212,12 @@ async def on_my_chat_member(
         )
         username = await get_bot_username(bot)
         text = (
-            f"<b>{esc(settings.bot_display_name)}</b>\n"
-            "<i>Общий трекер подписок и регулярных оплат для этого чата</i>\n\n"
-            "<blockquote>"
-            "• Для работы со мной используй команды и кнопки.\n"
-            "• Добавление проходит в личке, а сюда приходит одна карточка платежа.\n"
-            "• Можно добавить и строкой: <code>/add Spotify 7.49$ 18</code>."
-            "</blockquote>\n\n"
-            "<i>Часовой пояс и время напоминаний задаются в Настройках.</i>"
+            f"<b>Привет! Я {esc(settings.bot_display_name)}</b>\n"
+            "Помогу следить за общими подписками и счетами этого чата "
+            "и напомню о каждом списании заранее.\n\n"
+            "<blockquote>· Добавлять удобно в личке — в группу придёт одна карточка\n"
+            "· Или одной строкой: <code>/add Spotify 7.49$ 18</code>\n"
+            "· Часовой пояс и время напоминаний — в настройках</blockquote>"
         )
         try:
             await render_screen(

@@ -18,6 +18,8 @@ from payping.parsing import parse_payment_method
 from payping.rates import FxRatesService, compute_totals, month_end_summary
 
 _BOT_USERNAME_CACHE: dict[int, str] = {}
+# A group screen more than this many messages above the user's command is re-sent below.
+GROUP_SCREEN_MAX_GAP = 5
 
 
 def payment_method_token(label: str) -> str:
@@ -153,10 +155,25 @@ async def render_screen(
     *,
     fallback_id: int | None = None,
     owner_id: int | None = None,
+    latest_message_id: int | None = None,
+    force_new: bool = False,
 ) -> int:
     async with db.screen_lock(chat_id, topic):
         screen = await db.get_screen(chat_id, topic)
         panel_id = screen[0] if screen else fallback_id
+        replaced: int | None = None
+        if panel_id is not None and (
+            force_new
+            or (
+                latest_message_id is not None
+                and latest_message_id - panel_id > GROUP_SCREEN_MAX_GAP
+            )
+        ):
+            # In a busy group an edit far above is invisible: answer with a fresh message.
+            screen_owner = screen[1] if screen else None
+            if not force_new and (screen_owner is None or screen_owner == owner_id):
+                replaced = panel_id
+            panel_id = None
         if panel_id is not None:
             try:
                 await bot.edit_message_text(
@@ -179,6 +196,11 @@ async def render_screen(
                 message_thread_id=topic or None,
             )
             panel_id = panel.message_id
+            if replaced is not None:
+                try:
+                    await bot.delete_message(chat_id=chat_id, message_id=replaced)
+                except TelegramAPIError:
+                    pass
         await db.save_screen(chat_id, topic, panel_id, owner_id)
         return panel_id
 
@@ -202,6 +224,13 @@ async def render_panel(
         reply_markup,
         fallback_id=panel_id,
         owner_id=owner_id,
+        latest_message_id=(
+            message.message_id
+            if message.chat.type != "private"
+            and message.reply_to_message is None
+            and not (message.from_user and message.from_user.is_bot)
+            else None
+        ),
     )
 
 

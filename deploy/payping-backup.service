@@ -1,0 +1,15 @@
+[Unit]
+Description=Encrypted PayPing SQLite backup
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/payping/backup.env
+ExecStart=/usr/local/sbin/payping-backup
+Nice=10
+IOSchedulingClass=idle
+PrivateTmp=yes
+ProtectHome=yes
+NoNewPrivileges=yes
+UMask=0077
