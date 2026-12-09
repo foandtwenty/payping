@@ -1240,3 +1240,26 @@ async def test_cost_sorted_second_page_survives_return_from_payment_card(dialog)
     restored = await d.tap(card, "nav:list:1:cost")
     assert restored.text == second_page.text
     assert restored.reply_markup == second_page.reply_markup
+
+
+async def test_unexpected_error_answers_the_button(dialog, monkeypatch):
+    d = dialog
+    help_page = await d.tap(await d.say("/start"), "nav:help")
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr("payping.handlers.common.home_screen", boom)
+    await d.tap(help_page, "nav:home")
+    assert d.answers[-1].show_alert and "пошло не так" in d.answers[-1].text
+
+
+async def test_busy_group_gets_a_fresh_screen_instead_of_an_edit_far_above(dialog):
+    d = dialog
+    first = await d.say("/list", chat=d.group)
+    d.ids = iter(range(first.message_id + 50, first.message_id + 10_000))
+    fresh = await d.say("/total", chat=d.group)
+    assert fresh.message_id != first.message_id
+    assert first.message_id in d.deleted
+    again = await d.say("/list", chat=d.group)
+    assert again.message_id != first.message_id

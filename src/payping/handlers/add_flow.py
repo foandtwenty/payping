@@ -694,6 +694,7 @@ async def cb_add_save(
                 add_space.thread_id or data.get("source_topic") or 0,
                 group_msg,
                 reply_markup=subscription_card_kb(sub, today=today),
+                force_new=True,
             )
         except TelegramAPIError as exc:
             receipt += "\n<i>Не смог написать в группу, но платёж сохранён — он есть в /list.</i>"
