@@ -90,7 +90,7 @@ async def test_scheduler_batches_reminders_and_is_idempotent(tmp_path: Path) -> 
 
         # On Dec 16 at 10:00 MSK (day-of reminder): fires again cleanly
         assert await sched.run_once(datetime(2026, 12, 16, 7, 0, tzinfo=UTC)) == 1
-        assert "<b>Сегодня</b>" in bot.sent[1]["text"]
+        assert "<b>Сегодня списани" in bot.sent[1]["text"]
 
         # On Dec 17 at 08:00 MSK: overdue Dec 16 subs auto-advance to Jan 16, 2027!
         await sched.run_once(datetime(2026, 12, 17, 5, 0, tzinfo=UTC))
@@ -128,7 +128,7 @@ async def test_scheduler_snooze_and_blocked_deactivation(tmp_path: Path) -> None
         sched = ReminderScheduler(bot=bot, db=db)  # type: ignore[arg-type]
         assert await sched.run_once(datetime(2026, 12, 21, 12, 59, tzinfo=UTC)) == 0
         assert await sched.run_once(datetime(2026, 12, 21, 13, 1, tzinfo=UTC)) == 1
-        assert "Отложенное напоминание" in bot.sent[0]["text"]
+        assert "Напоминаю ещё раз" in bot.sent[0]["text"]
         assert await sched.run_once(datetime(2026, 12, 21, 13, 2, tzinfo=UTC)) == 0
 
         # Blocked bot deactivates the space

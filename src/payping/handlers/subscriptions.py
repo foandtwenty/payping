@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from time import time
 from typing import Any
 
 from aiogram import Bot, F, Router
@@ -11,7 +10,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
-from payping.dates import format_date_ru, format_remind_days_ru, roll_forward_to_date, space_zone
+from payping.dates import format_date_ru, roll_forward_to_date, space_zone
 from payping.db import Database
 from payping.formatting import (
     esc,
@@ -32,7 +31,6 @@ from payping.handlers.helpers import (
 from payping.keyboards import (
     delete_confirm_kb,
     edit_cancel_kb,
-    edit_currency_kb,
     payment_methods_kb,
     payment_receipt_kb,
     period_kb,
@@ -229,7 +227,7 @@ async def cb_payment_history(call: CallbackQuery, db: Database) -> None:
         return
     payments = await db.recent_payments(sub.id, space.chat_id)
     total_count, totals_by_cur = await db.payment_history_summary(sub.id, space.chat_id)
-    lines = [f"<b>История · {esc(sub.name)}</b>"]
+    lines = [f"<b>История оплат · {esc(sub.name)}</b>"]
     if total_count:
         sum_s = " + ".join(
             esc(format_money(val, cur)) for cur, val in sorted(totals_by_cur.items())
@@ -243,7 +241,12 @@ async def cb_payment_history(call: CallbackQuery, db: Database) -> None:
             rows.append(f"<i>Показаны последние {len(payments)}</i>")
         lines.extend(["", "<blockquote>" + "\n".join(rows) + "</blockquote>"])
     else:
-        lines.extend(["", "<blockquote>Отметок об оплате пока нет.</blockquote>"])
+        lines.extend(
+            [
+                "",
+                "<i>Пока пусто. Здесь появятся оплаты, которые ты отметишь кнопкой «Оплачено».</i>",
+            ]
+        )
     back = InlineKeyboardMarkup(
         inline_keyboard=[
             [
@@ -312,9 +315,10 @@ async def cb_mark_paid(call: CallbackQuery, db: Database, bot: Bot) -> None:
         return
     today = space_today(space)
     receipt_date = format_date_ru(sub.next_billing_date, today, full=True)
-    text = f"<i>✓ Оплата отмечена за {receipt_date}</i>\n\n" + format_subscription_card(
-        updated, today
-    )
+    banner = f"✓ Оплата за {receipt_date} отмечена"
+    if updated.is_recurring and not updated.is_archived:
+        banner += f". Следующая — {format_date_ru(updated.next_billing_date, today, full=True)}"
+    text = f"<i>{banner}</i>\n\n" + format_subscription_card(updated, today)
     from_reminder = action == "paid_rem"
     markup = payment_receipt_kb(updated, from_reminder=from_reminder)
     if from_reminder:
@@ -346,13 +350,13 @@ async def cb_undo_payment(call: CallbackQuery, db: Database, bot: Bot) -> None:
         )
         return
     today = space_today(space)
-    text = "<i>Отметка об оплате отменена</i>\n\n" + format_subscription_card(updated, today)
+    text = "<i>Отметка об оплате снята</i>\n\n" + format_subscription_card(updated, today)
     markup = subscription_card_kb(updated, today=today)
     if action == "undo_rem":
         await _update_reminder_receipt(call, db, updated, text, markup, paid=False)
     else:
         await safe_edit_or_send(db, call, text, reply_markup=markup)
-    await call.answer("Отметка отменена")
+    await call.answer("Отметка снята")
 
 
 @router.callback_query(F.data.startswith("sub:snz:"))
@@ -426,7 +430,7 @@ async def cb_pause(call: CallbackQuery, db: Database, bot: Bot, state: FSMContex
             db,
             call,
             state,
-            "Когда напомнить о разовом платеже? Напиши новую дату.",
+            "<b>Когда оплатить?</b>\nНапиши новую дату, например <code>16.12</code>.",
             cancel_markup=edit_cancel_kb(f"sub:view:{sub.id}"),
         )
         await call.answer()
@@ -445,13 +449,18 @@ async def cb_pause(call: CallbackQuery, db: Database, bot: Bot, state: FSMContex
         await call.answer("Платёж уже изменился. Открой его через /list.", show_alert=True)
         return
     today = space_today(space)
+    banner = (
+        "<i>Платёж на паузе — напоминаний не будет, в расходах он не считается.</i>"
+        if updated.is_paused
+        else "<i>✓ Платёж снова активен</i>"
+    )
     await safe_edit_or_send(
         db,
         call,
-        format_subscription_card(updated, today),
+        banner + "\n\n" + format_subscription_card(updated, today),
         reply_markup=subscription_card_kb(updated, today=today),
     )
-    await call.answer("На паузе" if (updated and updated.is_paused) else "Возобновлено")
+    await call.answer("На паузе" if updated.is_paused else "Возобновлено")
 
 
 @router.callback_query(F.data.startswith("sub:archive:"))
@@ -486,13 +495,24 @@ async def cb_subscription_preference(call: CallbackQuery, db: Database, bot: Bot
         await call.answer("Платёж уже изменился. Открой его через /list.", show_alert=True)
         return
     today = space_today(space)
+    if action == "manual":
+        banner = (
+            "✓ Буду ждать, пока ты отметишь оплату кнопкой «Оплачено»"
+            if updated.manual_payment
+            else "✓ Дата будет сама переходить на следующую после списания"
+        )
+        toast = "Сохранено"
+    elif updated.is_archived:
+        banner, toast = "✓ Перенесено в архив. История оплат сохранена.", "В архиве"
+    else:
+        banner, toast = "✓ Платёж снова активен", "Возвращено из архива"
     await safe_edit_or_send(
         db,
         call,
-        format_subscription_card(updated, today),
+        f"<i>{banner}</i>\n\n" + format_subscription_card(updated, today),
         reply_markup=subscription_card_kb(updated, today=today),
     )
-    await call.answer("Настройка сохранена" if action == "manual" else "Перенесено")
+    await call.answer(toast)
 
 
 @router.callback_query(F.data.startswith("sub:del:"))
@@ -515,7 +535,8 @@ async def cb_delete_prompt(call: CallbackQuery, db: Database, bot: Bot) -> None:
     await safe_edit_or_send(
         db,
         call,
-        f"<b>Удалить платёж?</b>\n\n<blockquote><b>{esc(sub.name)}</b>\nПлатёж и история оплат будут удалены.</blockquote>",
+        f"<b>Удалить «{esc(sub.name)}» насовсем?</b>\n"
+        "Платёж и вся история оплат исчезнут. Это нельзя отменить.",
         reply_markup=delete_confirm_kb(sub.id),
     )
     await call.answer()
@@ -576,7 +597,7 @@ async def cb_edit_field(
         await safe_edit_or_send(
             db,
             call,
-            f"<b>Период · {esc(sub.name)}</b>\n<i>Выбери, как часто списывается платёж</i>",
+            f"<b>{esc(sub.name)} · период</b>\nКак часто списывается?",
             reply_markup=period_kb(
                 f"sub:eper:{sub.id}", f"sub:manage:{sub.id}", f"sub:eper:{sub.id}:custom"
             ),
@@ -588,8 +609,8 @@ async def cb_edit_field(
         await safe_edit_or_send(
             db,
             call,
-            f"<b>Напоминания · {esc(sub.name)}</b>\n"
-            f"<i>Сейчас: {format_remind_days_ru(sub.remind_days)}</i>",
+            f"<b>{esc(sub.name)} · напоминания</b>\n"
+            "За сколько дней до списания напомнить? Можно выбрать несколько.",
             reply_markup=remind_days_kb(
                 sub.remind_days,
                 toggle_prefix=f"sub:erem:{sub.id}",
@@ -603,27 +624,32 @@ async def cb_edit_field(
     prompts = {
         "name": (
             EditSubStates.name,
-            f"<b>Название</b>\n<i>Введи новое название для «{esc(sub.name)}» (до 80 символов)</i>",
+            f"<b>{esc(sub.name)} · название</b>\nНапиши новое название, до 80 символов.",
         ),
         "amount": (
             EditSubStates.amount,
-            f"<b>Сумма · {esc(sub.name)}</b>\n<i>Например: <code>20 $</code>, <code>990 ₸</code> или <code>650</code></i>",
+            (f"<b>{esc(sub.name)} · сумма</b>\nНапиши новую сумму, например <code>650</code> или "
+            f"<code>20$</code>. Без валюты оставлю {esc(sub.currency)}."),
         ),
         "date": (
             EditSubStates.date,
-            f"<b>Дата оплаты · {esc(sub.name)}</b>\n<i>Например: <code>16</code>, <code>16.12</code> или <code>19.11.2027</code></i>",
+            (f"<b>{esc(sub.name)} · дата списания</b>\nКогда следующее списание? Например, "
+            "<code>16</code>, <code>16.12</code> или <code>19.11.2027</code>."),
         ),
         "method": (
             EditSubStates.method,
-            f"<b>Способ оплаты · {esc(sub.name)}</b>\n<i>Напиши карту или отправь <code>-</code>, чтобы очистить</i>",
+            (f"<b>{esc(sub.name)} · способ оплаты</b>\nНапример, <code>Visa 4029</code>. "
+            "Чтобы убрать, отправь <code>-</code>."),
         ),
         "note": (
             EditSubStates.note,
-            f"<b>Заметка · {esc(sub.name)}</b>\n<i>Напиши заметку или ссылку на отмену. Чтобы очистить, отправь <code>-</code></i>",
+            (f"<b>{esc(sub.name)} · заметка</b>\nНапример, ссылка на отмену подписки. "
+            "Чтобы убрать, отправь <code>-</code>."),
         ),
         "promo": (
             EditSubStates.promo_date,
-            f"<b>Промо-цена · {esc(sub.name)}</b>\n<i>Дата окончания, например <code>16.02.2027</code>, или <code>-</code> чтобы убрать</i>",
+            (f"<b>{esc(sub.name)} · промо-цена</b>\nДо какого числа действует? Например, "
+            "<code>16.02</code>. Чтобы убрать промо, отправь <code>-</code>."),
         ),
     }
     if field not in prompts:
@@ -638,8 +664,8 @@ async def cb_edit_field(
         markup = payment_methods_kb(methods, f"sub:method:{sub.id}", back)
         if methods:
             prompt_text = (
-                f"<b>Способ оплаты · {esc(sub.name)}</b>\n"
-                "Выбери способ оплаты ниже или напиши свой. Чтобы очистить, отправь <code>-</code>."
+                f"<b>{esc(sub.name)} · способ оплаты</b>\n"
+                "Выбери из сохранённых или напиши новый. Чтобы убрать, отправь <code>-</code>."
             )
     await input_prompt(
         db,
@@ -778,8 +804,8 @@ async def cb_edit_remind_toggle(call: CallbackQuery, db: Database, bot: Bot) -> 
     await safe_edit_or_send(
         db,
         call,
-        f"<b>Напоминания · {esc(updated.name)}</b>\n"
-        f"<i>Сейчас: {format_remind_days_ru(updated.remind_days)}</i>",
+        f"<b>{esc(updated.name)} · напоминания</b>\n"
+        "За сколько дней до списания напомнить? Можно выбрать несколько.",
         reply_markup=remind_days_kb(
             updated.remind_days,
             toggle_prefix=f"sub:erem:{updated.id}",
@@ -817,7 +843,8 @@ async def cb_edit_remind_custom(
         db,
         call,
         state,
-        "<b>Свой интервал</b>\n<i>Введи дни напоминаний через запятую, например <code>10, 2, 0</code></i>",
+        "<b>Свой срок</b>\nЗа сколько дней напомнить? До 6 чисел через запятую, "
+        "например <code>10, 2, 0</code> (0 — в день оплаты).",
         cancel_markup=edit_cancel_kb(f"sub:edit:{sub.id}:remind"),
     )
     await call.answer()
@@ -839,7 +866,7 @@ async def _finish_edit(
         db,
         message,
         panel_id,
-        "<i>✓ Изменения сохранены</i>\n\n" + format_subscription_card(updated, today),
+        "<i>✓ Сохранено</i>\n\n" + format_subscription_card(updated, today),
         reply_markup=subscription_card_kb(updated, today=today),
     )
     await try_delete_user_message(message)
@@ -874,7 +901,8 @@ async def msg_edit_remind_custom(
             db,
             message,
             state,
-            "Введи до 6 целых чисел от 0 до 365, например <code>7, 2, 0</code>.",
+            "<b>Не понял.</b> Напиши до 6 чисел от 0 до 365 через запятую, "
+            "например <code>7, 2, 0</code>.",
             cancel_markup=edit_cancel_kb(f"sub:edit:{edit_sub.id}:remind"),
         )
         return
@@ -904,25 +932,13 @@ async def msg_edit_amount(
             db,
             message,
             state,
-            "Напиши сумму, например <code>20 $</code>, <code>990 ₸</code> или <code>650</code>.",
+            "<b>Не понял сумму.</b> Напиши, например, <code>650</code> или <code>20$</code>.",
             cancel_markup=edit_cancel_kb(f"sub:manage:{edit_sub.id}"),
         )
         return
     minor, currency = parsed
-    if currency is None:
-        await try_delete_user_message(message)
-        data = await state.get_data()
-        panel_id = data.get("panel_id") if message.chat.type == "private" else None
-        new_id = await render_panel(
-            db,
-            message,
-            panel_id,
-            f"Выбери валюту для новой суммы (сейчас {esc(edit_sub.currency)}):",
-            reply_markup=edit_currency_kb(edit_sub.id, minor),
-            owner_id=state.key.user_id,
-        )
-        await state.update_data(panel_id=new_id, pending_amount_minor=minor, last_input=time())
-        return
+    # A bare number keeps the payment's currency: changing currency needs an explicit sign.
+    currency = currency or edit_sub.currency
     await _finish_edit(message, state, db, edit_sub, **_amount_changes(edit_sub, minor, currency))
 
 
@@ -1076,13 +1092,14 @@ async def msg_edit_promo_date(
         return
     space = await ensure_chat_space(db, message)
     parsed = parse_date_input(raw, space_today(space))
-    if parsed is None:
+    if parsed is None or parsed[0] < space_today(space):
         await try_delete_user_message(message)
         await input_prompt(
             db,
             message,
             state,
-            "Напиши дату, например <code>16.02.2027</code>, или <code>-</code>.",
+            "<b>Нужна будущая дата.</b> Например, <code>16.02</code>, "
+            "или отправь <code>-</code>, чтобы убрать промо.",
             cancel_markup=edit_cancel_kb(f"sub:manage:{edit_sub.id}"),
         )
         return
@@ -1094,8 +1111,8 @@ async def msg_edit_promo_date(
         db,
         message,
         state,
-        f"Сколько будет стоить после {format_date_ru(promo_dt, full=True)}? "
-        f"Напиши сумму в {esc(edit_sub.currency)} или <code>-</code>, чтобы пропустить.",
+        f"<b>Сколько будет стоить после {format_date_ru(promo_dt, full=True)}?</b>\n"
+        f"Сумма в {esc(edit_sub.currency)}, или <code>-</code>, если не знаешь.",
         cancel_markup=edit_cancel_kb(f"sub:manage:{edit_sub.id}"),
     )
 

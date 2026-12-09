@@ -17,7 +17,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 from aiogram.utils.chat_action import ChatActionSender
 
 from payping.config import Settings
-from payping.dates import format_date_ru
+from payping.dates import format_date_ru, format_remind_days_ru
 from payping.db import Database, SubscriptionLimitReached
 from payping.formatting import esc, format_draft_card, format_subscription_card
 from payping.handlers.helpers import (
@@ -99,6 +99,12 @@ def _matches_draft(sub: Subscription, draft: dict[str, Any]) -> bool:
     )
 
 
+def _saved_banner(sub) -> str:
+    if sub.is_paused or not sub.remind_days:
+        return "<i>✓ Сохранено</i>"
+    return f"<i>✓ Сохранено. Напомню {format_remind_days_ru(sub.remind_days)}.</i>"
+
+
 async def _render_card(
     db: Database, message: Message, state: FSMContext, space: Space, *, error: str = ""
 ) -> None:
@@ -107,37 +113,62 @@ async def _render_card(
     currency = esc(draft["currency"])
     prompts = {
         "name": (
-            "Пришли название подписки или введи всё одной строкой.\n<code>ChatGPT 20$ 16</code>"
+            "<b>Как называется платёж?</b>\nНапример, <code>Netflix</code> или <code>Аренда</code>."
+            "\n\nИли напиши всё сразу: <code>Netflix 799 16</code>"
             if draft["mode"] == "review"
-            else "Напиши название платежа."
+            else "<b>Новое название?</b>"
         ),
-        "amount": f"Напиши сумму, например <code>20$</code>. Без валюты — {currency}.",
-        "date": "Напиши дату, например <code>16</code> или <code>16 декабря</code>.",
-        "period": "Как часто списывается платёж?",
+        "amount": (
+            f"<b>Сколько стоит?</b>\nНапример, <code>799</code> или <code>20$</code>. "
+            f"Без валюты посчитаю в {currency}."
+        ),
+        "date": (
+            "<b>Когда следующее списание?</b>\nВыбери ниже или напиши: "
+            "<code>16</code>, <code>16.12</code>, <code>16 декабря</code>."
+        ),
+        "period": "<b>Как часто списывается?</b>",
         "period_custom": PERIOD_INPUT_HINT,
-        "method": "Напиши название, например <code>Visa 4029</code>. Чтобы очистить, отправь <code>-</code>.",
-        "note": "Напиши заметку или ссылку на отмену. Чтобы очистить, отправь <code>-</code>.",
-        "promo": "Напиши дату окончания промо или отправь <code>-</code>, чтобы убрать его.",
-        "promo_amount": f"Напиши цену после промо в {currency} или отправь <code>-</code>, чтобы пропустить.",
-        "remind_text": "Напиши до 6 интервалов от 0 до 365 дней, например <code>7, 2, 0</code>.",
+        "method": (
+            "<b>Чем платишь?</b>\nНапример, <code>Visa 4029</code> или <code>Т-Банк</code>. "
+            "Чтобы убрать, отправь <code>-</code>."
+        ),
+        "note": (
+            "<b>Заметка</b>\nНапример, ссылка на отмену подписки. "
+            "Чтобы убрать, отправь <code>-</code>."
+        ),
+        "promo": (
+            "<b>До какого числа действует промо-цена?</b>\nНапример, <code>16.02</code>. "
+            "Чтобы убрать промо, отправь <code>-</code>."
+        ),
+        "promo_amount": (
+            f"<b>Сколько будет стоить после промо?</b>\nСумма в {currency}, "
+            "или <code>-</code>, если не знаешь."
+        ),
+        "remind_text": (
+            "<b>За сколько дней напомнить?</b>\nДо 6 чисел через запятую, "
+            "например <code>7, 2, 0</code> (0 — в день оплаты)."
+        ),
     }
     methods = await saved_payment_methods(db, space.chat_id) if field == "method" else {}
     hint = error or prompts.get(field or "", "")
     if field == "name" and not draft.get("from_photo") and not error and not space.is_group:
-        hint += "\n\nЕсть скриншот подписки? Пришли его как фото или файл PNG/JPEG."
+        hint += "\nА ещё можно прислать скриншот подписки — я заполню карточку сам."
     if methods and not error:
-        hint = "Выбери способ оплаты ниже или напиши свой. Чтобы очистить, отправь <code>-</code>."
+        hint = (
+            "<b>Чем платишь?</b>\nВыбери из сохранённых или напиши новый. "
+            "Чтобы убрать, отправь <code>-</code>."
+        )
     if field in prompts and field != "period" and message.chat.type != "private":
-        hint += "\nОтветь на эту карточку."
+        hint += "\n<i>Ответь на это сообщение.</i>"
     text = format_draft_card(draft, space_today(space))
     if draft.get("from_photo"):
-        text += "\n\n<i>Проверь данные со скриншота перед сохранением.</i>"
+        text += "\n\n<i>Заполнено по скриншоту — проверь перед сохранением.</i>"
     choices = draft.get(f"photo_{field}s", []) if field in {"amount", "date"} else []
     if choices and not error:
         hint = (
-            f"На скриншоте несколько сумм. Выбери нужную или напиши вручную (без валюты — {currency})."
+            f"<b>На скриншоте несколько сумм.</b>\nВыбери нужную или напиши свою (без валюты — {currency})."
             if field == "amount"
-            else "На скриншоте несколько дат. Выбери дату списания или напиши её вручную."
+            else "<b>На скриншоте несколько дат.</b>\nВыбери дату списания или напиши свою."
         )
     if hint:
         text += f"\n\n{hint}"
@@ -173,9 +204,9 @@ async def _render_card(
             None,
         )
         if match:
-            text += "\n\n<i>Похожий платёж уже есть.</i>"
+            text += "\n\n<i>Похоже, такой платёж уже есть.</i>"
             markup.inline_keyboard.insert(1, [
-                InlineKeyboardButton(text="Посмотреть похожий", callback_data=f"add:dupe:{match.id}")
+                InlineKeyboardButton(text="Открыть похожий", callback_data=f"add:dupe:{match.id}")
             ])
     if field == "method":
         markup = payment_methods_kb(methods, "add:method", "add:show:options")
@@ -274,11 +305,11 @@ async def cmd_add(
                 db,
                 message,
                 None,
-                "Не получилось разобрать строку. Попробуй так:\n"
-                "<code>/add ChatGPT 20$ 16</code>\n"
-                "<code>/add Spotify Duo 7.49$ 18.12 | Основная карта</code>\n"
-                "<code>/add Домен 11.84$ 19.11.2027 год</code>\n\n"
-                "Или просто напиши /add без аргументов для карточки добавления.",
+                "<b>Не понял строку</b>\nНапиши название, сумму и дату, например:\n"
+                "<blockquote><code>/add ChatGPT 20$ 16</code>\n"
+                "<code>/add Spotify 7.49$ 18.12 | Visa</code>\n"
+                "<code>/add Домен 12$ 19.11.2027 год</code></blockquote>\n"
+                "Или отправь просто /add — заполним по шагам.",
             )
             return
         await _start_card(db, message, state, space, quick=quick)
@@ -290,8 +321,9 @@ async def cmd_add(
             db,
             message,
             None,
-            "<b>Добавление платежа в этот чат</b>\n"
-            "<i>Открой карточку в личке или отправь одной строкой прямо здесь</i>\n\n"
+            "<b>Новый платёж для этого чата</b>\n"
+            "Заполни карточку в личке, чтобы не спамить в группе, "
+            "или отправь одной строкой прямо здесь:\n"
             "<code>/add Spotify 7.49$ 18</code>",
             reply_markup=group_add_launch_kb(
                 space, username, message.message_thread_id if message.is_topic_message else None
@@ -318,7 +350,10 @@ async def cb_add_start(
         await safe_edit_or_send(
             db,
             call,
-            "<b>Добавление платежа</b>\n<i>Нажми кнопку ниже, чтобы заполнить карточку в личке без лишних сообщений в группе.</i>",
+            "<b>Новый платёж для этого чата</b>\n"
+            "Заполни карточку в личке, чтобы не спамить в группе, "
+            "или отправь одной строкой прямо здесь:\n"
+            "<code>/add Spotify 7.49$ 18</code>",
             reply_markup=group_add_launch_kb(
                 space,
                 username,
@@ -519,8 +554,9 @@ async def msg_private_quick_or_hint(message: Message, state: FSMContext, db: Dat
         db,
         message,
         None,
-        "Чтобы быстро добавить платёж, напиши одной строкой:\n"
-        "<code>ChatGPT 20$ 16</code>  или  <code>Связь 750 25</code>",
+        "<b>Не понял, что добавить</b>\n"
+        "Напиши название, сумму и дату одной строкой:\n"
+        "<code>Netflix 799 16</code> или <code>ChatGPT 20$ 16</code>",
         reply_markup=quick_hint_kb(),
     )
 
@@ -557,7 +593,7 @@ def _parse_field(
         if amount is None:
             return (
                 {},
-                "Не получилось прочитать сумму. Например, <code>20$</code> или <code>650</code>.",
+                "<b>Не понял сумму.</b> Напиши, например, <code>650</code> или <code>20$</code>.",
             )
         minor, currency = amount
         if field == "amount":
@@ -575,10 +611,12 @@ def _parse_field(
         if picked is None:
             return (
                 {},
-                "Не получилось прочитать дату. Попробуй <code>16</code> или <code>16.12</code>.",
+                "<b>Не понял дату.</b> Напиши, например, <code>16</code> или <code>16.12</code>.",
             )
         if field == "date":
             return {"next_billing_date": picked[0].isoformat(), "anchor_day": picked[1]}, ""
+        if picked[0] < today:
+            return {}, "<b>Нужна будущая дата.</b> Например, <code>16.02</code>."
         return {"pending_promo_date": picked[0].isoformat(), "mode": "promo_amount"}, ""
     if field == "remind_text":
         days = [] if raw == "-" else parse_remind_days(raw)
@@ -634,13 +672,13 @@ async def cb_add_save(
         dm_space = await db.get_space(call.message.chat.id)
         username = await get_bot_username(bot)
         receipt = (
-            f"✓ Платёж <b>{esc(sub.name)}</b> добавлен в чат "
-            f"«<b>{esc(add_space.title or 'Группа')}</b>»."
+            f"✓ <b>{esc(sub.name)}</b> добавлен в чат "
+            f"«<b>{esc(add_space.title or 'Группа')}</b>». Участники увидят его в общем списке."
         )
         period_s = format_period_short(sub.billing_period)
         group_rows = [
             f"<b>{esc(sub.name)}</b> — <b>{esc(format_money(sub.amount_on(sub.next_billing_date), sub.currency))}</b>/{esc(period_s)}",
-            f"Оплата · {format_date_ru(sub.next_billing_date, today, full=True)}",
+            f"Списание · {format_date_ru(sub.next_billing_date, today, full=True)}",
         ]
         if sub.payment_method:
             group_rows.append(f"Способ оплаты · {esc(sub.payment_method)}")
@@ -658,7 +696,7 @@ async def cb_add_save(
                 reply_markup=subscription_card_kb(sub, today=today),
             )
         except TelegramAPIError as exc:
-            receipt += "\nКарточку отправить не удалось. Платёж уже есть в /list группы."
+            receipt += "\n<i>Не смог написать в группу, но платёж сохранён — он есть в /list.</i>"
             logger.warning("Failed to announce new sub in group %s: %s", add_space.chat_id, exc)
         dm_subs = await db.list_subscriptions(dm_space.chat_id) if dm_space else []
         dm_has_any = bool(dm_subs) or (
@@ -683,6 +721,6 @@ async def cb_add_save(
         await safe_edit_or_send(
             db,
             call,
-            "<i>✓ Платёж сохранён</i>\n\n" + format_subscription_card(sub, today),
+            _saved_banner(sub) + "\n\n" + format_subscription_card(sub, today),
             reply_markup=subscription_card_kb(sub, today=today),
         )

@@ -241,7 +241,7 @@ async def test_commands_exit_edit_and_do_not_become_note(dialog):
     manage = await d.tap(card, f"sub:manage:{sub.id}")
     await d.tap(manage, f"sub:edit:{sub.id}:note")
     report = await d.say("/total")
-    assert "Расходы ·" in report.text
+    assert "<b>Расходы</b>" in report.text
     await d.say("не заметка")
     assert (await d.db.get_subscription(sub.id)).note == ""
 
@@ -267,17 +267,19 @@ def test_invalid_callbacks(value):
     assert not valid_callback(value)
 
 
-async def test_edit_currency_stale_panel_and_cancel(dialog):
+async def test_edit_amount_keeps_currency_unless_typed_and_cancel(dialog):
     d = dialog
     card = await d.tap(await d.say("/add Дом 10₽ 16"), "add:save")
     (sub,) = await d.db.list_subscriptions(d.dm.id)
     manage = await d.tap(card, f"sub:manage:{sub.id}")
     await d.tap(manage, f"sub:edit:{sub.id}:amount")
-    old = await d.say("15")
-    fresh = await d.say("25")
-    await d.tap(old, f"sub:ecur:{sub.id}:1500:USD")
-    assert await d.db.get_subscription(sub.id) == sub
-    card = await d.tap(fresh, f"sub:ecur:{sub.id}:2500:USD")
+    card = await d.say("15")
+    kept = await d.db.get_subscription(sub.id)
+    assert (kept.amount_minor, kept.currency) == (1500, "RUB")
+    assert "Сохранено" in card.text
+    manage = await d.tap(card, f"sub:manage:{sub.id}")
+    await d.tap(manage, f"sub:edit:{sub.id}:amount")
+    card = await d.say("25$")
     updated = await d.db.get_subscription(sub.id)
     assert (updated.amount_minor, updated.currency) == (2500, "USD")
     manage = await d.tap(card, f"sub:manage:{sub.id}")
@@ -360,7 +362,7 @@ async def test_restricted_former_member_cannot_open_deep_link(dialog):
     space = await d.db.ensure_space(d.group.id, "supergroup", "Дом")
     d.bot.get_chat_member.return_value = SimpleNamespace(status="restricted", is_member=False)
     denied = await d.say(f"/start add_{space.invite_token}")
-    assert "Не удалось подтвердить" in denied.text
+    assert "Не могу добавить платёж" in denied.text
     d.bot.get_chat_member.return_value = SimpleNamespace(status="restricted", is_member=True)
     wizard = await d.say(f"/start add_{space.invite_token}")
     assert "Новый платёж" in wizard.text
@@ -492,10 +494,10 @@ async def test_guided_input_and_errors_keep_the_same_panel(dialog):
         await d.say(value) for value in ("Интернет", "бесплатно", "20", "31.04", "16 декабря")
     ]
     assert all(screen.message_id == panel.message_id for screen in screens)
-    assert "Без валюты — EUR" in screens[0].text
-    assert "прочитать сумму" in screens[1].text
+    assert "Без валюты посчитаю в EUR" in screens[0].text
+    assert "Не понял сумму" in screens[1].text
     assert "20\u00a0€" in screens[2].text
-    assert "прочитать дату" in screens[3].text
+    assert "Не понял дату" in screens[3].text
     assert "add:save" in _buttons(screens[4])
     cancelled = await d.say("/cancel")
     assert cancelled.message_id == panel.message_id
@@ -511,7 +513,7 @@ async def test_group_fast_add_uses_reply_to_same_card_for_corrections(dialog):
     await d.tap(panel, "add:save")  # Old version of the same message.
     assert not await d.db.list_subscriptions(d.group.id)
     amount = await d.tap(options, "add:show:amount")
-    assert "Ответь на эту карточку" in amount.text
+    assert "Ответь на это сообщение" in amount.text
     await d.say("200₽", chat=d.group)
     assert d.messages[-1] == amount
     changed = await d.say("300₽", chat=d.group, reply=amount)
@@ -576,7 +578,7 @@ async def test_group_announcement_failure_is_shown_on_private_card(dialog):
     d.bot.session.side_effect = transport
     receipt = await d.tap(draft, "add:save")
     assert receipt.message_id == panel.message_id and receipt.chat.id == d.dm.id
-    assert "Платёж уже есть в /list группы" in receipt.text
+    assert "платёж сохранён — он есть в /list" in receipt.text
     assert len(await d.db.list_subscriptions(d.group.id)) == 1
 
 
@@ -655,18 +657,18 @@ async def test_manual_overdue_and_undo_updates_report_and_same_card(dialog):
         sub.id, next_billing_date=sub.next_billing_date.replace(year=2025)
     )
     home = await d.say("/start")
-    assert "Нужно проверить" in home.text
+    assert "Ждут отметки об оплате" in home.text
     listing = await d.tap(home, "nav:list:0")
     card = await d.tap(listing, f"sub:view:{sub.id}")
     overdue = await d.db.get_subscription(sub.id)
     receipt = await d.tap(card, f"sub:paid:{sub.id}:{overdue.next_billing_date}")
-    assert "Оплата отмечена за" in receipt.text
+    assert "Оплата за" in receipt.text and "отмечена" in receipt.text
     report = await d.say("/total")
-    assert "Оплачено в этом месяце · <b>100\u00a0₽</b>" in report.text
+    assert "Отмечено оплат в " in report.text and "<b>100\u00a0₽</b>" in report.text
     undo = next(value for value in _buttons(receipt) if value.startswith("sub:undo:"))
     restored = await d.tap(receipt, undo)
     assert restored.message_id == receipt.message_id
-    assert "Отметка об оплате отменена" in restored.text
+    assert "Отметка об оплате снята" in restored.text
     fresh = await d.db.get_subscription(sub.id)
     assert fresh.next_billing_date == overdue.next_billing_date
     await d.tap(receipt, undo)
@@ -713,7 +715,7 @@ async def test_one_screen_for_commands_typed_add_and_help_navigation(dialog):
         for panel in (draft, saved, listing, totals, settings, help_page, back, help_command, final)
     )
     assert sum(isinstance(c.args[1], SendMessage) for c in d.bot.session.await_args_list) == 1
-    assert "В среднем <b>≈ 2\u00a0000\u00a0₽</b>/мес" in final.text
+    assert "<b>≈ 2\u00a0000\u00a0₽</b> в месяц" in final.text
 
 
 async def test_home_shows_one_ruble_total_and_list_has_no_duplicate_rows(dialog):
@@ -721,8 +723,8 @@ async def test_home_shows_one_ruble_total_and_list_has_no_duplicate_rows(dialog)
     for value in ("ChatGPT 20$ 16", "Google One 990₸ 18", "VPN 990₽ 21"):
         await d.tap(await d.say(f"/add {value}"), "add:save")
     home = await d.say("/start")
-    total = next(line for line in home.text.splitlines() if "В среднем" in line)
-    assert "В среднем <b>≈ 3\u00a0188\u00a0₽</b>/мес" in total
+    total = next(line for line in home.text.splitlines() if "в месяц" in line)
+    assert "<b>≈ 3\u00a0188\u00a0₽</b> в месяц" in total
     listing = await d.say("/list")
     assert "ChatGPT" not in listing.text and "Google One" not in listing.text
     rows = [
@@ -771,7 +773,7 @@ async def test_missing_rate_does_not_show_partial_ruble_total(dialog):
         "USD", {"USD": 1.0, "RUB": 100.0}, datetime.now(UTC)
     )
     home = await d.say("/start")
-    assert "В среднем за месяц · курс недоступен" in home.text
+    assert "Итог за месяц появится, когда загрузится курс валют" in home.text
     assert "990\u00a0₸" in home.text
 
 
@@ -781,7 +783,7 @@ async def test_edit_menu_and_reminders_reuse_payment_panel(dialog):
     (sub,) = await d.db.list_subscriptions(d.dm.id)
     manage = await d.tap(card, f"sub:manage:{sub.id}")
     assert [len(row) for row in manage.reply_markup.inline_keyboard] == [2, 2, 2, 2, 2, 2]
-    assert "<blockquote>" in manage.text
+    assert "Выбери, что поменять" in manage.text
     reminders = await d.tap(manage, f"sub:edit:{sub.id}:remind")
     rows = reminders.reply_markup.inline_keyboard
     assert all(len(row) <= 2 for row in rows)
@@ -869,10 +871,10 @@ async def test_month_end_expenses_and_details(dialog, monkeypatch):
     await d.tap(await d.say("/add Подписка 700₽ 28.12.2026 90д"), "add:save")
     await d.tap(await d.say("/add Разовый 200₽ 01.01.2027 разово"), "add:save")
     overview = await d.say("/total")
-    assert "До конца месяца · 700" in overview.text
+    assert "До конца " in overview.text and " · 700" in overview.text
     assert "Подписка" in overview.text and "Разовый" not in overview.text
     details = await d.tap(overview, "nav:total:1")
-    assert "В среднем за месяц и год" in details.text
+    assert "<b>В среднем</b>" in details.text
     assert details.message_id == overview.message_id
 
 
@@ -902,7 +904,7 @@ async def test_settings_remove_payment_method_from_active_and_archived_only_in_o
     confirm = await d.tap(card, key.replace("set:method:", "set:method_remove:"))
     delete = next(value for value in _buttons(confirm) if value.startswith("set:method_del:"))
     result = await d.tap(confirm, delete)
-    assert "Здесь появятся способы" in result.text
+    assert "Пока пусто. Способ оплаты" in result.text
     assert result.message_id == settings.message_id
     assert (await d.db.get_subscription(active.id)).payment_method == ""
     saved_archive = await d.db.get_subscription(archived.id)
@@ -933,11 +935,11 @@ async def test_promo_forecast_card_rename_and_duplicate_preview(dialog, monkeypa
         sub.id, promo_end_date=date(2026, 12, 15), promo_after_amount_minor=30000
     )
     forecast = await d.say("/total")
-    assert "До конца месяца · 300" in forecast.text
+    assert " · 300\u00a0₽</b>" in forecast.text
     methods = await d.tap(await d.say("/settings"), "set:methods:0")
     key = next(value for value in _buttons(methods) if value.startswith("set:method:"))
     card = await d.tap(methods, key)
-    assert "До конца месяца · 300" in card.text
+    assert " · 300\u00a0₽</b>" in card.text
     await d.tap(card, key.replace("set:method:", "set:method_rename:"))
     await d.say("Основная")
     updated = await d.db.get_subscription(sub.id)
@@ -945,7 +947,7 @@ async def test_promo_forecast_card_rename_and_duplicate_preview(dialog, monkeypa
     assert updated.amount_on(date(2026, 12, 15)) == 10000
 
     draft = await d.say("/add VPN 100₽ 18.12.2026")
-    assert "Похожий платёж уже есть" in draft.text
+    assert "такой платёж уже есть" in draft.text
     preview = await d.tap(draft, f"add:dupe:{sub.id}")
     assert "Основная" in preview.text
     draft = await d.tap(preview, "add:show:review")
@@ -1050,7 +1052,7 @@ async def test_expense_currency_returns_to_original_page(dialog):
     assert back.text == details.text
     currency = await d.tap(back, "set:cur:total:1")
     updated = await d.tap(currency, "set:curp:USD:1")
-    assert "В среднем за месяц и год" in updated.text
+    assert "<b>В среднем</b>" in updated.text
     assert updated.message_id == overview.message_id
     assert (await d.db.get_space(d.dm.id)).base_currency == "USD"
 
@@ -1176,7 +1178,7 @@ async def test_list_sort_by_cost_archive_counter_and_yearly_monthly_equiv(dialog
     await d.tap(await d.say("/add Дешёвый 100₽ 10"), "add:save")
     await d.tap(await d.say("/add Дорогой 20$ 20"), "add:save")
     card_year = await d.tap(await d.say("/add Плюс 4490₽ 25 год"), "add:save")
-    assert "≈ 374\u00a0₽/мес" in card_year.text
+    assert "≈ 374\u00a0₽ в месяц" in card_year.text
     subs = await d.db.list_subscriptions(d.dm.id)
     await d.db.update_subscription(subs[2].id, is_archived=True, is_paused=True)
     listing = await d.say("/list")
@@ -1188,7 +1190,7 @@ async def test_list_sort_by_cost_archive_counter_and_yearly_monthly_equiv(dialog
     assert listing.reply_markup.inline_keyboard[0][0].text.startswith("Дешёвый")
     by_cost = await d.tap(listing, "nav:list:0:cost")
     assert by_cost.reply_markup.inline_keyboard[0][0].text.startswith("Дорогой")
-    assert "по цене" in by_cost.text
+    assert "самые дорогие" in by_cost.text
 
 
 async def test_totals_cards_origin_navigation_and_export_files(dialog):
@@ -1201,7 +1203,7 @@ async def test_totals_cards_origin_navigation_and_export_files(dialog):
     assert "Visa 4029 · 1" in methods.reply_markup.inline_keyboard[0][0].text
     card_cb = next(val for val in _buttons(methods) if val.startswith("set:method:"))
     card = await d.tap(methods, card_cb)
-    assert "Платежей: 1" in card.text and "в среднем ≈ 2\u00a0000\u00a0₽/мес" in card.text
+    assert "Платежей: 1" in card.text and "<b>≈ 2\u00a0000\u00a0₽</b> в месяц" in card.text
     back_methods = await d.tap(card, "set:methods:0:total")
     back_totals = await d.tap(back_methods, "nav:total:0")
     assert back_totals.text == overview.text
