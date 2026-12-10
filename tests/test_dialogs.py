@@ -1187,9 +1187,9 @@ async def test_list_sort_by_cost_archive_counter_and_yearly_monthly_equiv(dialog
         for row in listing.reply_markup.inline_keyboard
         for btn in row
     )
-    assert listing.reply_markup.inline_keyboard[0][0].text.startswith("Дешёвый")
+    assert listing.reply_markup.inline_keyboard[0][0].text.removeprefix("● ").startswith("Дешёвый")  # ● marks a payment due today
     by_cost = await d.tap(listing, "nav:list:0:cost")
-    assert by_cost.reply_markup.inline_keyboard[0][0].text.startswith("Дорогой")
+    assert by_cost.reply_markup.inline_keyboard[0][0].text.removeprefix("● ").startswith("Дорогой")
     assert "самые дорогие" in by_cost.text
 
 

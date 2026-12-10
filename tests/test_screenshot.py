@@ -63,7 +63,7 @@ def test_retry_enlarges_dark_images_locally():
     image.paste("white", (50, 25, 100, 40))
     image.save(original, format="PNG")
     with Image.open(BytesIO(prepare_image(original.getvalue(), retry=True))) as retry:
-        assert retry.size == (1800, 900)
+        assert retry.size == (720, 360)  # enlarged, but at most 3x
         assert retry.mode == "L"
         assert retry.getpixel((0, 0)) == 255
 
@@ -92,3 +92,75 @@ def test_retry_caps_large_images_before_tesseract():
     Image.new("L", (3200, 2500)).save(original, format="PNG")
     with Image.open(BytesIO(prepare_image(original.getvalue(), retry=True))) as retry:
         assert retry.width * retry.height <= OCR_PIXEL_BUDGET
+
+
+def test_service_name_skips_status_bar_back_button_headers_and_icons():
+    text = (
+        "9:41 Co\n‹ Назад\nПодписки\n© Apple Music\nИндивидуальная (ежемесячно)\n"
+        "Продлится 18 дек. 2026 г.\nСтоимость 169,00 ₽"
+    )
+    fields = screenshot_fields(text, TODAY)
+    assert fields["name"] == "Apple Music"
+    assert (fields["amount_minor"], fields["billing_period"]) == (16900, "monthly")
+    assert screenshot_fields("9:41\n< Back\nПодписка Иви\n399 ₽\nСледующее списание 21 декабря", TODAY)[
+        "name"
+    ] == "Иви"
+
+
+def test_price_with_period_is_the_charge_and_sets_the_period():
+    cases = [
+        ("Яндекс Плюс\nСледующее списание 18 декабря\nСтоимость 399 ₽ в месяц", 39900, "RUB", "monthly"),
+        ("Netflix\nNext billing date: January 18, 2027\nPlan price $15.49/month", 1549, "USD", "monthly"),
+        ("YouTube Premium\nСледующий платеж: 18 дек. 2026 г.\n299,00 ₽/месяц", 29900, "RUB", "monthly"),
+        ("Kinopoisk\nГодовая подписка\n19 990 Т в год\nДата продления 15 марта 2027", 1999000, "KZT", "yearly"),
+    ]
+    for text, minor, currency, period in cases:
+        fields = screenshot_fields(text, TODAY)
+        assert (fields["amount_minor"], fields["currency"], fields["billing_period"]) == (
+            minor, currency, period,
+        ), text
+
+
+def test_monthly_equivalent_of_annual_plan_is_not_taken_as_the_charge():
+    # OCR often turns "≈" into "=" or drops it entirely.
+    for equivalent in ("≈ 1 666 ₸ в месяц", "= 1666 T в месяц", "1666 T в месяц"):
+        fields = screenshot_fields(
+            f"Kinopoisk\nГодовая подписка\n{equivalent}\nДата продления 15 марта 2027", TODAY,
+        )
+        assert "amount_minor" not in fields, equivalent
+        assert fields["billing_period"] == "yearly"
+
+
+def test_longer_due_date_labels():
+    for label in (
+        "Дата следующего списания", "Следующее продление", "Подписка действует до",
+        "Your plan auto-renews on", "Renewal date",
+    ):
+        fields = screenshot_fields(f"Acme\n{label} 25.12.2026\nСумма списания 399 ₽", TODAY)
+        assert fields["next_billing_date"] == "2026-12-25", label
+
+
+def test_spatial_lines_drop_logo_glyphs_and_low_confidence_noise():
+    header = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
+    rows = [
+        (10, 100, 40, 134, 93, "6"),  # round logo, much taller than the price
+        (90, 140, 80, 56, 93, "399"),
+        (180, 141, 30, 53, 91, "P"),
+        (10, 300, 30, 30, 22, "Co"),
+        (60, 300, 200, 30, 96, "Spotify"),
+    ]
+    tsv = header + "".join(
+        f"5\t1\t1\t1\t1\t1\t{left}\t{top}\t{width}\t{height}\t{conf}\t{text}\n"
+        for left, top, width, height, conf, text in rows
+    )
+    assert _spatial_lines(tsv) == "399 P\nSpotify"
+
+
+def test_monthly_equivalent_of_multi_month_plan_and_promotional_prices():
+    fields = screenshot_fields(
+        "Acme\nEvery 6 months\n$60\nPrice per month $10\nRenews January 18, 2027", TODAY,
+    )
+    assert (fields["amount_minor"], fields["billing_period"]) == (6000, "every:6:months")
+    for promo in ("Only $9.99/month", "Just $9.99/month"):
+        fields = screenshot_fields(f"Acme\n{promo}\nRenews January 18, 2027", TODAY)
+        assert (fields["amount_minor"], fields["billing_period"]) == (999, "monthly"), promo

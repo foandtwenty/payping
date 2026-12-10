@@ -507,7 +507,7 @@ async def msg_screenshot(message: Message, state: FSMContext, db: Database, bot:
         except (OSError, TimeoutError, TelegramAPIError) as exc:
             logger.warning("Could not read screenshot (%s)", type(exc).__name__)
     if not fields:
-        await message.answer("Не удалось прочитать данные. Пришли более чёткий скриншот или добавь платёж через /add.")
+        await message.answer("Не удалось прочитать данные. Пришли скриншот файлом, без сжатия, или добавь платёж через /add.")
         return
     await _start_card(db, message, state, space, screenshot=fields)
     await try_delete_user_message(message)
