@@ -30,6 +30,10 @@ BACKUP_DIR = Path(os.environ.get("PAYPING_BACKUP_DIR", "/var/backups/payping"))
 HEARTBEAT_MAX_AGE = int(os.environ.get("PAYPING_HEARTBEAT_MAX_AGE", "600"))
 BACKUP_MAX_AGE = int(os.environ.get("PAYPING_BACKUP_MAX_AGE", str(30 * 60 * 60)))
 REPEAT_AFTER = int(os.environ.get("PAYPING_ALERT_REPEAT", str(24 * 60 * 60)))
+# A restart or a deploy stops the bot for a few seconds. Alert only about a problem that is
+# still there on the next check, 5 minutes later.
+CONFIRM_AFTER = int(os.environ.get("PAYPING_ALERT_CONFIRM", str(4 * 60)))
+NEEDS_CONFIRMATION = {"service", "scheduler"}
 SERVICE = "payping.service"
 
 
@@ -67,8 +71,11 @@ def journal_tail(unit: str, lines: int = 8) -> str:
 
 
 def unit_active(unit: str) -> bool:
-    result = subprocess.run(["systemctl", "is-active", "--quiet", unit], check=False)
-    return result.returncode == 0
+    """True while the unit runs or is in the middle of a (re)start or stop."""
+    result = subprocess.run(
+        ["systemctl", "is-active", unit], capture_output=True, check=False, text=True
+    )
+    return result.stdout.strip() in {"active", "activating", "deactivating", "reloading"}
 
 
 def unit_enabled(unit: str) -> bool:
@@ -143,6 +150,9 @@ def check(now: float | None = None) -> int:
     state = load_state()
     problems = find_problems(now)
     for key, message in problems.items():
+        first_seen = state.setdefault(f"seen:{key}", now)
+        if key in NEEDS_CONFIRMATION and now - first_seen < CONFIRM_AFTER:
+            continue
         last = state.get(key)
         if last is None or now - last >= REPEAT_AFTER:
             if send(message):
@@ -151,7 +161,7 @@ def check(now: float | None = None) -> int:
                 state[key] = 0.0  # remember the problem so a recovery is reported later
     # While the bot is down the scheduler cannot be judged, so keep its alert open.
     unknown = {"scheduler"} if "service" in problems else set()
-    for key in [k for k in state if k not in problems and k not in unknown]:
+    for key in [k for k in state if k.removeprefix("seen:") not in problems.keys() | unknown]:
         if key in RECOVERED and state[key] > 0:
             send(RECOVERED[key])
         del state[key]

@@ -37,9 +37,9 @@ if [[ -f /etc/systemd/system/payping-update.service ]]; then
     install -m 0644 payping-update.service /etc/systemd/system/
 fi
 systemctl daemon-reload
-systemctl enable --now payping-watchdog.timer
-# The bot reads OWNER_CHAT_ID at startup.
+# The bot reads OWNER_CHAT_ID at startup. Restart it before the watchdog's first check.
 systemctl restart payping.service
+systemctl enable --now payping-watchdog.timer
 
 set -a; . "$env_file"; set +a
 if python3 /usr/local/lib/payping/payping-watchdog.py --test; then
