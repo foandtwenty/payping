@@ -91,13 +91,17 @@ def test_watchdog_alerts_once_then_reports_recovery(monkeypatch, tmp_path):
     wd.check(now + 60)
     assert sent == []
 
-    wd.check(now + 15 * 60)  # scheduler silent for 15 minutes
-    assert len(sent) == 1 and "Напоминания не уходят" in sent[0]
+    wd.check(now + 15 * 60)  # scheduler silent for 15 minutes: confirm on the next check
+    assert sent == []
     wd.check(now + 20 * 60)
+    assert len(sent) == 1 and "Напоминания не уходят" in sent[0]
+    wd.check(now + 25 * 60)
     assert len(sent) == 1  # not repeated
 
     active["payping.service"] = False
-    wd.check(now + 25 * 60)
+    wd.check(now + 30 * 60)
+    assert len(sent) == 1
+    wd.check(now + 35 * 60)
     assert "Бот не запущен" in sent[-1]
 
     active["payping.service"] = True
@@ -121,3 +125,20 @@ def test_watchdog_reports_missing_and_stale_backups(monkeypatch, tmp_path):
     (tmp_path / "state.json").unlink()
     wd.check(now)
     assert "Нет свежего бэкапа (ни одного)" in sent[-1]
+
+
+def test_watchdog_ignores_a_restart_between_checks(monkeypatch, tmp_path):
+    wd, sent = _watchdog(monkeypatch, tmp_path)
+    active = {"payping.service": False}
+    wd.unit_active = lambda unit: active[unit]
+    wd.unit_enabled = lambda unit: True
+    (tmp_path / "backups").mkdir()
+    (tmp_path / "backups" / "payping-1.sqlite.age").touch()
+    beat = tmp_path / "beat"
+    beat.touch()
+    now = beat.stat().st_mtime
+    wd.check(now)  # caught the bot mid-restart
+    active["payping.service"] = True
+    wd.check(now + 5 * 60)
+    assert sent == []
+    assert wd.load_state() == {}
