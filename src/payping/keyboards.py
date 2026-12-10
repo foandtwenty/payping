@@ -643,12 +643,27 @@ def settings_kb(
                     url=f"https://t.me/{bot_username}?startgroup=setup",
                 )
             )
+        kb.row(InlineKeyboardButton(text="Удалить мои данные", callback_data="set:erase"))
         kb.row(InlineKeyboardButton(text="‹ Главная", callback_data="nav:home"))
         return kb.as_markup()
 
     kb.row(
         InlineKeyboardButton(text="Помощь", callback_data="nav:help:settings"),
         InlineKeyboardButton(text="‹ Главная", callback_data="nav:home"),
+    )
+    return kb.as_markup()
+
+
+def erase_confirm_kb() -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.row(
+        InlineKeyboardButton(
+            text="Удалить навсегда", callback_data="set:erase:ok", style="danger"
+        )
+    )
+    kb.row(
+        InlineKeyboardButton(text="Экспорт", callback_data="set:export"),
+        InlineKeyboardButton(text="Отмена", callback_data="nav:settings"),
     )
     return kb.as_markup()
 

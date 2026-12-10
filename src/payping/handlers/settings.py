@@ -5,6 +5,7 @@ import re
 from hashlib import blake2s
 
 from aiogram import Bot, F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -20,7 +21,13 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 from payping.dates import parse_timezone_input, timezone_label
 from payping.db import Database
 from payping.export import build_subscriptions_csv, build_subscriptions_ics, export_filename
-from payping.formatting import esc, format_payment_method_card, format_settings_text
+from payping.formatting import (
+    ERASED_TEXT,
+    esc,
+    format_erase_confirm_text,
+    format_payment_method_card,
+    format_settings_text,
+)
 from payping.handlers.helpers import (
     ensure_chat_space,
     get_bot_username,
@@ -35,6 +42,7 @@ from payping.handlers.totals import show_totals_page
 from payping.keyboards import (
     base_currency_kb,
     edit_cancel_kb,
+    erase_confirm_kb,
     export_kb,
     reminder_hour_kb,
     settings_kb,
@@ -412,6 +420,32 @@ async def cb_export_download(call: CallbackQuery, db: Database, bot: Bot) -> Non
         caption=caption,
     )
     await call.answer("Файл отправлен")
+
+
+@router.callback_query(F.data == "set:erase")
+async def cb_erase_confirm(call: CallbackQuery, db: Database) -> None:
+    if not isinstance(call.message, Message) or call.message.chat.id != call.from_user.id:
+        await call.answer("Удалить свои данные можно в личном чате с ботом.", show_alert=True)
+        return
+    own, in_groups = await db.personal_data_summary(call.from_user.id)
+    await safe_edit_or_send(
+        db, call, format_erase_confirm_text(own, in_groups), reply_markup=erase_confirm_kb()
+    )
+    await call.answer()
+
+
+@router.callback_query(F.data == "set:erase:ok")
+async def cb_erase(call: CallbackQuery, state: FSMContext, db: Database) -> None:
+    if not isinstance(call.message, Message) or call.message.chat.id != call.from_user.id:
+        await call.answer("Удалить свои данные можно в личном чате с ботом.", show_alert=True)
+        return
+    await state.clear()
+    await db.erase_user_data(call.from_user.id)
+    try:
+        await call.message.edit_text(ERASED_TEXT, reply_markup=None)
+    except TelegramBadRequest:
+        await call.message.answer(ERASED_TEXT)
+    await call.answer("Данные удалены")
 
 
 @router.callback_query(F.data == "set:tz")

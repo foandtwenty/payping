@@ -132,6 +132,39 @@ CREATE INDEX IF NOT EXISTS idx_paid_chat_date ON payment_history(chat_id, paid_a
 """
 
 
+# Any change that can affect a chat's reminders makes the chat due for the scheduler
+# again, so the scheduler only visits chats whose next check time has come.
+SCHEDULE_STATEMENTS = (
+    """CREATE INDEX IF NOT EXISTS idx_spaces_next_check
+       ON spaces(is_active, next_check_utc)""",
+    """CREATE TRIGGER IF NOT EXISTS schedule_sub_insert
+       AFTER INSERT ON subscriptions
+       BEGIN
+           UPDATE spaces SET next_check_utc = NULL, check_gen = check_gen + 1
+           WHERE chat_id = NEW.chat_id;
+       END""",
+    """CREATE TRIGGER IF NOT EXISTS schedule_sub_update
+       AFTER UPDATE ON subscriptions
+       BEGIN
+           UPDATE spaces SET next_check_utc = NULL, check_gen = check_gen + 1
+           WHERE chat_id IN (OLD.chat_id, NEW.chat_id);
+       END""",
+    """CREATE TRIGGER IF NOT EXISTS schedule_space_settings
+       AFTER UPDATE OF timezone, reminder_hour, reminder_minute, is_active, thread_id, chat_id
+       ON spaces
+       BEGIN
+           UPDATE spaces SET next_check_utc = NULL, check_gen = check_gen + 1
+           WHERE chat_id = NEW.chat_id;
+       END""",
+    """CREATE TRIGGER IF NOT EXISTS schedule_snooze_fired
+       AFTER UPDATE OF fired ON snoozed_reminders
+       BEGIN
+           UPDATE spaces SET next_check_utc = NULL, check_gen = check_gen + 1
+           WHERE chat_id = NEW.chat_id;
+       END""",
+)
+
+
 def _now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
@@ -207,6 +240,16 @@ class Database:
                     await conn.execute(
                         f"ALTER TABLE subscriptions ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
                     )
+            async with conn.execute("PRAGMA table_info(spaces)") as cursor:
+                space_columns = {row["name"] for row in await cursor.fetchall()}
+            if "next_check_utc" not in space_columns:
+                await conn.execute("ALTER TABLE spaces ADD COLUMN next_check_utc TEXT")
+            if "check_gen" not in space_columns:
+                await conn.execute(
+                    "ALTER TABLE spaces ADD COLUMN check_gen INTEGER NOT NULL DEFAULT 0"
+                )
+            for statement in SCHEDULE_STATEMENTS:
+                await conn.execute(statement)
             await conn.execute("""
                 CREATE TRIGGER IF NOT EXISTS clear_archived_snoozes
                 AFTER UPDATE OF is_archived ON subscriptions WHEN NEW.is_archived = 1
@@ -355,6 +398,24 @@ class Database:
             rows = await cur.fetchall()
             return [_row_to_space(r) for r in rows]
 
+    async def list_due_spaces(self, now_utc: datetime) -> list[tuple[Space, int]]:
+        """Active chats whose next scheduler check has come, with their change counter."""
+        async with self.conn.execute(
+            """SELECT * FROM spaces
+               WHERE is_active = 1 AND (next_check_utc IS NULL OR next_check_utc <= ?)
+               ORDER BY next_check_utc IS NOT NULL, next_check_utc""",
+            (now_utc.astimezone(UTC).isoformat(),),
+        ) as cur:
+            return [(_row_to_space(r), int(r["check_gen"])) for r in await cur.fetchall()]
+
+    async def set_next_check(self, chat_id: int, next_check_utc: datetime, expected_gen: int) -> bool:
+        """Park a chat until ``next_check_utc`` unless something changed it meanwhile."""
+        cur = await self.conn.execute(
+            "UPDATE spaces SET next_check_utc = ? WHERE chat_id = ? AND check_gen = ?",
+            (next_check_utc.astimezone(UTC).isoformat(), chat_id, expected_gen),
+        )
+        return cur.rowcount > 0
+
     async def update_space(self, chat_id: int, **fields: Any) -> Space | None:
         allowed = {
             "title",
@@ -417,6 +478,49 @@ class Database:
                         new_chat_id,
                     ),
                 )
+
+    # ── Personal data ───────────────────────────────────────────────────
+
+    async def personal_data_summary(self, user_id: int) -> tuple[int, int]:
+        """(payments in the user's private chat, group payments they added)."""
+        async with self.conn.execute(
+            """SELECT
+                 (SELECT COUNT(*) FROM subscriptions WHERE chat_id = ?),
+                 (SELECT COUNT(*) FROM subscriptions WHERE created_by_user_id = ? AND chat_id != ?)""",
+            (user_id, user_id, user_id),
+        ) as cur:
+            row = await cur.fetchone()
+            return (int(row[0]), int(row[1])) if row else (0, 0)
+
+    async def erase_user_data(self, user_id: int) -> None:
+        """Delete the user's private chat with everything in it and unlink them from groups.
+
+        Group payments belong to the other members too, so they stay, but without the
+        user's name or id.
+        """
+        async with self._transaction() as conn:
+            # Subscriptions, reminders, snoozes and payment history go with the chat.
+            await conn.execute("DELETE FROM spaces WHERE chat_id = ?", (user_id,))
+            await conn.execute("DELETE FROM snoozed_reminders WHERE chat_id = ?", (user_id,))
+            await conn.execute("DELETE FROM screens WHERE chat_id = ?", (user_id,))
+            await conn.execute(
+                "UPDATE screens SET owner_id = NULL WHERE owner_id = ?", (user_id,)
+            )
+            await conn.execute(
+                """DELETE FROM dialogs
+                   WHERE json_extract(storage_key, '$.user_id') = ?
+                      OR json_extract(storage_key, '$.chat_id') = ?""",
+                (user_id, user_id),
+            )
+            await conn.execute(
+                """UPDATE subscriptions SET created_by_user_id = 0, created_by_name = ''
+                   WHERE created_by_user_id = ?""",
+                (user_id,),
+            )
+            await conn.execute(
+                "UPDATE payment_history SET paid_by_user_id = 0 WHERE paid_by_user_id = ?",
+                (user_id,),
+            )
 
     # ── Subscriptions ───────────────────────────────────────────────────
 
@@ -673,7 +777,8 @@ class Database:
         async with self.conn.execute(
             """SELECT r.subscription_id, r.billing_date, r.days_before, r.kind
                FROM subscriptions s JOIN sent_reminders r ON r.subscription_id=s.id
-               WHERE s.chat_id=? AND r.billing_date >= ? AND r.billing_date <= date(?, '+365 days')
+               WHERE s.chat_id=? AND r.billing_date >= date(?, '-60 days')
+                 AND r.billing_date <= date(?, '+365 days')
                  AND julianday(r.billing_date) - julianday(?) = r.days_before""",
             (chat_id, today.isoformat(), today.isoformat(), today.isoformat()),
         ) as cur:

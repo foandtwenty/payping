@@ -6,8 +6,10 @@ from datetime import UTC, date, datetime
 from aiogram.types import InlineKeyboardMarkup
 
 from payping.formatting import (
+    ERASED_TEXT,
     DueReminderItem,
     format_draft_card,
+    format_erase_confirm_text,
     format_help_text,
     format_home_text,
     format_list_text,
@@ -25,6 +27,7 @@ from payping.keyboards import (
     base_currency_kb,
     delete_confirm_kb,
     edit_currency_kb,
+    erase_confirm_kb,
     export_kb,
     group_add_launch_kb,
     help_kb,
@@ -183,6 +186,7 @@ def test_all_keyboards_have_no_colored_emojis_and_safe_button_widths() -> None:
         settings_kb(grp, "pay_ping_bot", is_forum=True),
         settings_kb(replace(grp, group_edit_policy="admins"), "pay_ping_bot", is_forum=False),
         export_kb(),
+        erase_confirm_kb(),
         timezone_kb("Europe/Moscow"),
         timezone_kb("Europe/Belgrade"),
         reminder_hour_kb(10, 0),
@@ -273,6 +277,18 @@ def test_all_screens_are_monochrome_and_balanced_html() -> None:
             [DueReminderItem(sub, 0, "billing"), DueReminderItem(sub, 3, "promo")], today
         ),
         format_snooze_reminder(sub, today),
+        format_reminder_digest([DueReminderItem(overdue_sub, -3, "overdue")], today),
+        format_reminder_digest(
+            [
+                DueReminderItem(sub, 0, "billing"),
+                DueReminderItem(overdue_sub, -3, "overdue"),
+                DueReminderItem(sub, 3, "promo"),
+            ],
+            today,
+        ),
+        format_erase_confirm_text(4, 2),
+        format_erase_confirm_text(0, 0),
+        ERASED_TEXT,
     ]
     for screen in screens:
         assert not _has_colored_emoji(screen), f"Colored emoji found in screen:\n{screen}"

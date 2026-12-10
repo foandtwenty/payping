@@ -11,14 +11,17 @@ from payping.db import Database
 from payping.handlers import add_flow, common, settings, subscriptions, totals
 from payping.handlers.guards import STALE, guard_callback, guard_message
 from payping.handlers.helpers import render_panel
+from payping.monitoring import OwnerAlerts
 
 logger = logging.getLogger(__name__)
 ERROR_TEXT = "Что-то пошло не так. Попробуй ещё раз или открой /start."
 
 
-async def on_error(event: ErrorEvent) -> bool:
+async def on_error(event: ErrorEvent, alerts: OwnerAlerts | None = None) -> bool:
     """Log unexpected failures and never leave a button spinning without an answer."""
     logger.exception("Unhandled error in update %s", event.update.update_id, exc_info=event.exception)
+    if alerts is not None:
+        await alerts.error("обработка сообщения", event.exception)
     call = event.update.callback_query
     message = event.update.message
     try:

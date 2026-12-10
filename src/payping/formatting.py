@@ -624,6 +624,37 @@ def format_settings_text(space: Space) -> str:
     return "\n".join([title, "", _quote(rows)])
 
 
+def format_erase_confirm_text(own_count: int, group_count: int) -> str:
+    rows = [
+        (f"Все платежи этого чата ({own_count}), история оплат и настройки"
+         if own_count
+         else "Настройки и история этого чата"),
+        "Черновики и незавершённые диалоги",
+    ]
+    if group_count:
+        rows.append(
+            f"В группах твои платежи ({group_count}) останутся для участников, "
+            "но без твоего имени"
+        )
+    return "\n".join(
+        [
+            "<b>Удалить мои данные?</b>",
+            "Сотру всё, что храню о тебе:",
+            _quote(rows),
+            (
+                "<i>Отменить это нельзя. Из резервных копий данные исчезнут за 14 дней. "
+                "Сначала можно скачать экспорт.</i>"
+            ),
+        ]
+    )
+
+
+ERASED_TEXT = (
+    "<b>Данные удалены</b>\n"
+    "Я больше ничего не храню о тебе. Чтобы начать заново, отправь /start."
+)
+
+
 def format_help_text(bot_name: str, *, is_group: bool) -> str:
     prefix = "/add " if is_group else ""
     examples = [
@@ -666,7 +697,7 @@ def format_help_text(bot_name: str, *, is_group: bool) -> str:
 class DueReminderItem:
     sub: Subscription
     days_before: int
-    kind: str  # "billing" | "promo"
+    kind: str  # "billing" | "overdue" | "promo"
 
 
 def _reminder_details(sub: Subscription, include_details: bool) -> list[str]:
@@ -688,8 +719,27 @@ def format_reminder_digest(
         (i for i in items if i.kind == "billing"), key=lambda x: (x.days_before, x.sub.id)
     )
     promo_items = [i for i in items if i.kind == "promo"]
+    overdue = sorted(
+        (i for i in items if i.kind == "overdue"), key=lambda x: (x.days_before, x.sub.id)
+    )
 
-    if len(billing) == 1 and not promo_items:
+    if len(overdue) == 1 and not billing and not promo_items:
+        sub = overdue[0].sub
+        rows = [
+            (f"<b>{esc(sub.name)}</b> · "
+            f"<b>{_money_html(sub.amount_on(sub.next_billing_date), sub.currency)}</b>"),
+            _due_phrase(sub.next_billing_date, today),
+            *_reminder_details(sub, include_details),
+        ]
+        return "\n".join(
+            [
+                "<b>Оплата не отмечена</b>",
+                _quote(rows),
+                "<i>Если уже оплачено, нажми «Оплачено».</i>",
+            ]
+        )
+
+    if len(billing) == 1 and not promo_items and not overdue:
         item = billing[0]
         sub = item.sub
         when = format_days_left_ru(item.days_before)
@@ -702,7 +752,9 @@ def format_reminder_digest(
         ]
         return "\n".join([f"<b>{title}</b>", _quote(rows)])
 
-    if not billing:
+    if not billing and overdue:
+        title = "Не отмечена оплата"
+    elif not billing:
         title = "Заканчивается промо-цена"
     elif all(i.days_before == 0 for i in billing):
         title = "Сегодня списания"
@@ -727,6 +779,23 @@ def format_reminder_digest(
             rows.append(row)
         lines.append(_quote(rows))
 
+    if overdue:
+        rows = []
+        for item in overdue:
+            sub = item.sub
+            row = (
+                f"· <b>{esc(sub.name)}</b> · "
+                f"{_money_html(sub.amount_on(sub.next_billing_date), sub.currency)} · "
+                f"{format_days_left_ru(item.days_before)}"
+            )
+            details = _reminder_details(sub, include_details)
+            if details:
+                row += "\n   " + " · ".join(details)
+            rows.append(row)
+        if billing:
+            lines.extend(["", "<b>Не отмечена оплата</b>"])
+        lines.append(_quote(rows))
+
     if promo_items:
         rows = []
         for item in promo_items:
@@ -741,7 +810,7 @@ def format_reminder_digest(
                 f"· <b>{esc(sub.name)}</b> · {when}: "
                 f"{_money_html(sub.amount_minor, sub.currency)}{after_txt}"
             )
-        if billing:
+        if billing or overdue:
             lines.extend(["", "<b>Заканчивается промо-цена</b>"])
         lines.append(_quote(rows))
 

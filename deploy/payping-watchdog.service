@@ -1,0 +1,15 @@
+[Unit]
+Description=Check that PayPing, its reminders and backups are alive
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/payping/payping.env
+EnvironmentFile=-/etc/payping/backup.env
+Environment=DB_PATH=/var/lib/payping/payping.db
+ExecStart=/usr/bin/python3 /usr/local/lib/payping/payping-watchdog.py
+StateDirectory=payping-watchdog
+PrivateTmp=yes
+ProtectHome=yes
+NoNewPrivileges=yes

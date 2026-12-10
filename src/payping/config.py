@@ -10,6 +10,7 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        env_ignore_empty=True,
     )
 
     bot_token: str
@@ -17,6 +18,12 @@ class Settings(BaseSettings):
     db_path: Path = Path("data/payping.db")
     scheduler_interval_seconds: int = 30
     log_level: str = "INFO"
+    # Telegram user id that receives alerts about crashes and failures. Empty disables them.
+    owner_chat_id: int | None = None
+
+    @property
+    def state_dir(self) -> Path:
+        return self.db_path.parent
 
 
 def load_settings() -> Settings:
