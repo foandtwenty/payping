@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -460,3 +460,126 @@ async def test_undeliverable_snooze_is_dropped_and_missing_chat_deactivated(
         assert reloaded is not None and not reloaded.is_active
     finally:
         await db.close()
+
+
+async def _manual_sub(db, chat_id=42, *, due=date(2027, 1, 10), period="monthly", name="Аренда"):
+    await db.ensure_space(chat_id, "private")
+    sub = await db.create_subscription(
+        chat_id=chat_id,
+        created_by_user_id=chat_id,
+        created_by_name="А",
+        name=name,
+        amount_minor=5000000,
+        currency="RUB",
+        billing_period=period,
+        next_billing_date=due,
+        anchor_day=due.day,
+        remind_days=[0],
+    )
+    await db.conn.execute(
+        "UPDATE subscriptions SET created_at='2026-12-01T10:00:00+00:00', manual_payment=1 WHERE id=?",
+        (sub.id,),
+    )
+    return await db.get_subscription(sub.id)
+
+
+async def test_unpaid_manual_payment_is_reminded_again_after_due_date(db):
+    sub = await _manual_sub(db)
+    bot = FakeBot()
+    scheduler = ReminderScheduler(bot, db)
+    # 10:00 MSK on each day from the due date to two weeks later.
+    sent_on = []
+    for day in range(10, 25):
+        now = datetime(2027, 1, day, 7, 0, tzinfo=UTC)
+        if await scheduler.run_once(now):
+            sent_on.append(day)
+        assert await scheduler.run_once(now) == 0  # never twice a day
+    assert sent_on == [10, 11, 13, 17]
+    overdue = bot.sent[1]
+    assert overdue["text"].startswith("<b>Оплата не отмечена</b>")
+    assert "просрочено на 1 дн." in overdue["text"]
+    buttons = [b.callback_data for row in overdue["reply_markup"].inline_keyboard for b in row]
+    assert f"sub:paid_rem:{sub.id}:2027-01-10" in buttons
+    assert f"sub:snz:{sub.id}:1d:2027-01-10" in buttons
+    # The payment was never moved forward without confirmation.
+    assert (await db.get_subscription(sub.id)).next_billing_date == date(2027, 1, 10)
+
+
+async def test_paid_or_snoozed_overdue_payment_is_not_reminded(db):
+    paid = await _manual_sub(db, name="Оплаченный")
+    snoozed = await _manual_sub(db, name="Отложенный")
+    auto = await _manual_sub(db, name="Автосписание")
+    await db.update_subscription(auto.id, manual_payment=False)
+    await db.pay_subscription(paid, 42)
+    await db.add_snooze(snoozed.id, 42, datetime(2027, 1, 11, 15, tzinfo=UTC), snoozed.next_billing_date)
+    bot = FakeBot()
+    scheduler = ReminderScheduler(bot, db)
+    assert await scheduler.run_once(datetime(2027, 1, 11, 7, 0, tzinfo=UTC)) == 0
+    assert bot.sent == []
+
+
+async def test_overdue_and_upcoming_share_one_digest(db):
+    await _manual_sub(db, name="Аренда", due=date(2027, 1, 10))
+    await _manual_sub(db, name="Интернет", due=date(2027, 1, 11))
+    bot = FakeBot()
+    scheduler = ReminderScheduler(bot, db)
+    assert await scheduler.run_once(datetime(2027, 1, 11, 7, 0, tzinfo=UTC)) == 1
+    text = bot.sent[0]["text"]
+    assert "Сегодня списание" not in text
+    assert "<b>Не отмечена оплата</b>" in text
+    assert text.index("Интернет") < text.index("Не отмечена оплата") < text.index("Аренда")
+
+
+async def test_scheduler_skips_chats_until_their_next_check(db, monkeypatch):
+    for chat_id in (1, 2):
+        await _manual_sub(db, chat_id, due=date(2027, 1, 20))
+    bot = FakeBot()
+    scheduler = ReminderScheduler(bot, db)
+    visited: list[int] = []
+    original = scheduler._process_space
+
+    async def spy(space, now):
+        visited.append(space.chat_id)
+        return await original(space, now)
+
+    monkeypatch.setattr(scheduler, "_process_space", spy)
+    morning = datetime(2027, 1, 15, 5, 0, tzinfo=UTC)  # 08:00 MSK, before reminder time
+    await scheduler.run_once(morning)
+    assert sorted(visited) == [1, 2]
+    visited.clear()
+    for minutes in (1, 30, 119):
+        await scheduler.run_once(morning + timedelta(minutes=minutes))
+    assert visited == []  # nothing to do before 10:00 MSK
+
+    # Changing a payment or the reminder time makes only that chat due again.
+    sub = (await db.list_subscriptions(2))[0]
+    await db.update_subscription(sub.id, name="Новое имя")
+    await scheduler.run_once(morning + timedelta(minutes=120 - 1))
+    assert visited == [2]
+    visited.clear()
+    await db.update_space(1, reminder_hour=9)
+    await scheduler.run_once(morning + timedelta(minutes=119))
+    assert visited == [1]
+    visited.clear()
+
+    # Chat 1 is past its new 09:00 slot and already sleeps until midnight; chat 2 wakes at 10:00.
+    await scheduler.run_once(morning + timedelta(hours=2))
+    assert visited == [2]
+    visited.clear()
+    await scheduler.run_once(morning + timedelta(hours=10))
+    assert visited == []
+    await scheduler.run_once(datetime(2027, 1, 15, 21, 0, tzinfo=UTC))  # 00:00 MSK
+    assert sorted(visited) == [1, 2]
+
+
+async def test_failed_delivery_keeps_chat_due(db):
+    await _manual_sub(db, due=date(2027, 1, 15))
+    bot = FakeBot(fail_forbidden=True)
+    scheduler = ReminderScheduler(bot, db)
+    now = datetime(2027, 1, 15, 7, 0, tzinfo=UTC)
+    assert await scheduler.run_once(now) == 0
+    # Blocked chats are deactivated and no longer visited.
+    assert await db.list_due_spaces(now) == []
+    await db.ensure_space(42, "private")
+    bot.fail_forbidden = False
+    assert await scheduler.run_once(now) == 1

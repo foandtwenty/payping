@@ -161,6 +161,8 @@ def valid_callback(value: str) -> bool:
         "set:time_custom",
         "set:cur",
         "set:export",
+        "set:erase",
+        "set:erase:ok",
         "set:export:csv",
         "set:export:ics",
         "set:policy:all",

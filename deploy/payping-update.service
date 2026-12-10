@@ -1,4 +1,5 @@
 [Unit]
+OnFailure=payping-alert@%n.service
 Description=Install a verified PayPing release
 Wants=network-online.target
 After=network-online.target

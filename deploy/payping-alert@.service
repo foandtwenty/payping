@@ -1,0 +1,10 @@
+[Unit]
+Description=Tell the PayPing owner that %i failed
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/payping/payping.env
+ExecStart=/usr/bin/python3 /usr/local/lib/payping/payping-watchdog.py --failed %i
+PrivateTmp=yes
+ProtectHome=yes
+NoNewPrivileges=yes

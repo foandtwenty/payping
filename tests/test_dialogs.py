@@ -1263,3 +1263,48 @@ async def test_busy_group_gets_a_fresh_screen_instead_of_an_edit_far_above(dialo
     assert first.message_id in d.deleted
     again = await d.say("/list", chat=d.group)
     assert again.message_id != first.message_id
+
+
+async def test_erase_my_data_removes_private_chat_and_unlinks_groups(dialog):
+    d = dialog
+    card = await d.say("/add Личный 10₽ 15")
+    await d.tap(card, "add:save")
+    group_card = await d.say("/add Общий 20₽ 16", chat=d.group)
+    await d.tap(group_card, "add:save")
+    (shared,) = await d.db.list_subscriptions(d.group.id)
+    await d.db.pay_subscription(shared, d.user.id)
+
+    settings = await d.say("/settings")
+    assert "set:erase" in _buttons(settings)
+    confirm = await d.tap(settings, "set:erase")
+    assert "Удалить мои данные?" in confirm.text
+    assert "(1)" in confirm.text and "без твоего имени" in confirm.text
+    assert set(_buttons(confirm)) == {"set:erase:ok", "set:export", "nav:settings"}
+
+    done = await d.tap(confirm, "set:erase:ok")
+    assert done.text.startswith("<b>Данные удалены</b>")
+    assert await d.db.get_space(d.dm.id) is None
+    async with d.db.conn.execute("SELECT COUNT(*) FROM subscriptions WHERE chat_id=?", (d.dm.id,)) as cur:
+        assert (await cur.fetchone())[0] == 0
+    (kept,) = await d.db.list_subscriptions(d.group.id)
+    assert (kept.created_by_user_id, kept.created_by_name) == (0, "")
+    async with d.db.conn.execute(
+        "SELECT COUNT(*) FROM payment_history WHERE paid_by_user_id=?", (d.user.id,)
+    ) as cur:
+        assert (await cur.fetchone())[0] == 0
+    async with d.db.conn.execute("SELECT COUNT(*) FROM screens WHERE chat_id=?", (d.dm.id,)) as cur:
+        assert (await cur.fetchone())[0] == 0
+
+    # Starting again works from a clean slate.
+    home = await d.say("/start")
+    assert home.text
+    assert await d.db.list_subscriptions(d.dm.id) == []
+
+
+async def test_erase_is_not_offered_in_groups(dialog):
+    d = dialog
+    settings = await d.say("/settings", chat=d.group)
+    assert "set:erase" not in _buttons(settings)
+    await d.tap(settings, "set:erase:ok")
+    assert d.answers[-1].show_alert
+    assert await d.db.get_space(d.group.id) is not None

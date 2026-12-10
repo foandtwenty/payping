@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
+from pathlib import Path
 from time import monotonic
 
 from aiogram import Bot
@@ -24,6 +26,7 @@ from payping.formatting import (
 )
 from payping.keyboards import reminder_actions_kb
 from payping.models import Space, Subscription
+from payping.monitoring import OwnerAlerts, touch_heartbeat
 
 logger = logging.getLogger(__name__)
 
@@ -31,11 +34,34 @@ SNOOZE_GIVE_UP_AFTER = timedelta(hours=12)
 
 PROMO_REMIND_DAYS = (3, 0)
 
+# Days after the due date to remind again about a payment nobody marked as paid.
+OVERDUE_REMIND_DAYS = (1, 3, 7)
+
+# How soon to try a chat again after its processing raised an error.
+RETRY_FAILED_SPACE = timedelta(minutes=5)
+
+
+@dataclass(slots=True)
+class SpaceOutcome:
+    next_check: datetime
+    sent: int = 0
+    own_updates: int = 0
+
 
 class ReminderScheduler:
-    def __init__(self, bot: Bot, db: Database, interval_seconds: int = 30) -> None:
+    def __init__(
+        self,
+        bot: Bot,
+        db: Database,
+        interval_seconds: int = 30,
+        *,
+        alerts: OwnerAlerts | None = None,
+        heartbeat_path: Path | None = None,
+    ) -> None:
         self._bot = bot
         self._db = db
+        self._alerts = alerts
+        self._heartbeat_path = heartbeat_path
         self._interval = max(5, interval_seconds)
         self._retry_after: dict[int, float] = {}
         self._stop_event = asyncio.Event()
@@ -61,8 +87,10 @@ class ReminderScheduler:
         while not self._stop_event.is_set():
             try:
                 await self.run_once()
-            except Exception:
+            except Exception as exc:
                 logger.exception("Unhandled error in reminder scheduler tick")
+                if self._alerts is not None:
+                    await self._alerts.error("напоминания", exc)
             try:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=self._interval)
             except TimeoutError:
@@ -73,33 +101,55 @@ class ReminderScheduler:
         async with self._db.scheduler_slot() as acquired:
             if not acquired:
                 return 0
-            return await self._tick((now_utc or datetime.now(UTC)).astimezone(UTC))
+            sent = await self._tick((now_utc or datetime.now(UTC)).astimezone(UTC))
+            if self._heartbeat_path is not None:
+                touch_heartbeat(self._heartbeat_path)
+            return sent
 
     async def _tick(self, now: datetime) -> int:
         await self._db.prune_dialogs(int(now.timestamp()))
         sent_count = 0
 
-        spaces = await self._db.list_active_spaces()
-        for space in spaces:
+        # Only chats whose next check time has come; a change to a chat's payments or
+        # settings makes it due again (see SCHEDULE_STATEMENTS in db.py).
+        for space, generation in await self._db.list_due_spaces(now):
             try:
-                batch_count = await self._process_space(space, now)
-                if batch_count:
-                    sent_count += batch_count
-                    await asyncio.sleep(0.05)
-            except Exception:
+                outcome = await self._process_space(space, now)
+            except Exception as exc:
                 logger.exception("Error processing space chat_id=%s", space.chat_id)
+                if self._alerts is not None:
+                    await self._alerts.error("напоминания чата", exc)
+                await self._db.set_next_check(space.chat_id, now + RETRY_FAILED_SPACE, generation)
+                continue
+            if outcome.sent:
+                sent_count += outcome.sent
+                await asyncio.sleep(0.05)
+            await self._db.set_next_check(
+                space.chat_id, outcome.next_check, generation + outcome.own_updates
+            )
 
         sent_count += await self._process_snoozes(now)
         return sent_count
 
-    async def _process_space(self, space: Space, now_utc: datetime) -> int:
+    async def _process_space(self, space: Space, now_utc: datetime) -> SpaceOutcome:
         tz = space_zone(space.timezone)
         now_local = now_utc.astimezone(tz)
         today = now_local.date()
+        reminder_dt_today = datetime.combine(
+            today,
+            time(space.reminder_hour, space.reminder_minute),
+            tzinfo=tz,
+        )
+        # Nothing changes for this chat before its reminder time or the next local midnight.
+        next_midnight = datetime.combine(today + timedelta(days=1), time.min, tzinfo=tz)
+        outcome = SpaceOutcome(
+            next_check=reminder_dt_today if now_local < reminder_dt_today else next_midnight
+        )
 
         subs = await self._db.list_subscriptions(space.chat_id)
         if not subs:
-            return 0
+            outcome.next_check = next_midnight
+            return outcome
 
         # 1. Auto-advance recurring subscriptions whose billing date has strictly passed.
         snoozed = await self._db.snoozed_subscriptions(space.chat_id, datetime.combine(today, time.min, tzinfo=tz))
@@ -122,22 +172,18 @@ class ReminderScheduler:
                 )
                 if updated is None:
                     continue
+                outcome.own_updates += 1
                 sub = updated
             refreshed_subs.append(sub)
 
         if not refreshed_subs:
-            return 0
+            return outcome
 
         # 2. Check whether we have reached today's reminder wall-clock time in this space's TZ.
-        reminder_dt_today = datetime.combine(
-            today,
-            time(space.reminder_hour, space.reminder_minute),
-            tzinfo=tz,
-        )
         if now_local < reminder_dt_today:
-            return 0
+            return outcome
 
-        # 3. Collect all due billing & promo reminders not yet sent.
+        # 3. Collect all due billing, overdue & promo reminders not yet sent.
         sent_keys = await self._db.reminders_sent_for_day(space.chat_id, today)
         due_items: list[DueReminderItem] = []
         for sub in refreshed_subs:
@@ -154,6 +200,15 @@ class ReminderScheduler:
             ):
                 due_items.append(DueReminderItem(sub=sub, days_before=d_left, kind="billing"))
 
+            # A payment nobody marked as paid: remind again a few days after the due date.
+            if (
+                sub.requires_confirmation
+                and sub.id not in snoozed
+                and -d_left in OVERDUE_REMIND_DAYS
+                and (sub.id, sub.next_billing_date.isoformat(), d_left, "overdue") not in sent_keys
+            ):
+                due_items.append(DueReminderItem(sub=sub, days_before=d_left, kind="overdue"))
+
             if sub.promo_end_date is not None:
                 p_left = days_until(sub.promo_end_date, today)
                 if (
@@ -163,9 +218,8 @@ class ReminderScheduler:
                     due_items.append(DueReminderItem(sub=sub, days_before=p_left, kind="promo"))
 
         if not due_items:
-            return 0
+            return outcome
 
-        sent = 0
         batch: list[DueReminderItem] = []
         for item in due_items:
             if batch and (
@@ -173,15 +227,20 @@ class ReminderScheduler:
                 or len(format_reminder_digest([*batch, item], today, include_details=not space.is_group).encode("utf-16-le")) > 8192
             ):
                 if not await self._deliver_batch(space, batch, today):
-                    return sent
-                sent += 1
+                    outcome.next_check = now_utc  # try again on the next tick
+                    return outcome
+                outcome.sent += 1
                 batch = []
             batch.append(item)
-        return sent + int(await self._deliver_batch(space, batch, today))
+        if await self._deliver_batch(space, batch, today):
+            outcome.sent += 1
+        else:
+            outcome.next_check = now_utc  # try again on the next tick
+        return outcome
 
     async def _deliver_batch(self, space: Space, batch: list[DueReminderItem], today: date) -> bool:
         subs = {item.sub.id: item.sub for item in batch}
-        billing_ids = {item.sub.id for item in batch if item.kind == "billing"}
+        billing_ids = {item.sub.id for item in batch if item.kind in {"billing", "overdue"}}
         if not await self._send_safe(
             space,
             format_reminder_digest(batch, today, include_details=not space.is_group),

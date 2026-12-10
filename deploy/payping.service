@@ -1,4 +1,5 @@
 [Unit]
+OnFailure=payping-alert@%n.service
 Description=PayPing Telegram subscription reminder bot
 Wants=network-online.target
 After=network-online.target

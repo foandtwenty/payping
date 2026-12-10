@@ -18,6 +18,7 @@ from payping.config import load_settings
 from payping.db import Database
 from payping.fsm_storage import SQLiteStorage
 from payping.handlers import register_routers
+from payping.monitoring import OwnerAlerts, RunMarker
 from payping.rates import FxRatesService
 from payping.scheduler import ReminderScheduler
 
@@ -61,10 +62,14 @@ async def main() -> None:
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
     fx_service = FxRatesService(db)
+    alerts = OwnerAlerts(bot, settings.owner_chat_id)
+    run_marker = RunMarker(settings.state_dir / "payping.running")
     scheduler = ReminderScheduler(
         bot=bot,
         db=db,
         interval_seconds=settings.scheduler_interval_seconds,
+        alerts=alerts,
+        heartbeat_path=settings.state_dir / "scheduler.heartbeat",
     )
 
     dp = Dispatcher(
@@ -75,16 +80,26 @@ async def main() -> None:
     dp["db"] = db
     dp["fx_service"] = fx_service
     dp["settings"] = settings
+    dp["alerts"] = alerts
     register_routers(dp)
 
     try:
         me = await bot.get_me()
         logger.info("Starting %s (@%s, id=%s)", settings.bot_display_name, me.username, me.id)
         await setup_commands(bot)
+        if run_marker.start() is not None:
+            logger.warning("The previous run did not stop cleanly")
+            await alerts.send(
+                "restart",
+                "перезапуск после сбоя",
+                "Предыдущий запуск бота завершился аварийно. Подробности: "
+                "journalctl -u payping.service",
+            )
         scheduler.start()
         allowed = dp.resolve_used_update_types()
         logger.info("Allowed updates: %s", allowed)
         await dp.start_polling(bot, allowed_updates=allowed)
+        run_marker.clear()
     finally:
         await scheduler.stop()
         await db.close()
