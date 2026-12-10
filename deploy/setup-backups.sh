@@ -36,6 +36,16 @@ if ! grep -Eq '^PAYPING_BACKUP_RECIPIENT=age1' "$env_file"; then
     echo "Put your age public key into $env_file and run this script again."
     exit 0
 fi
+recipient=$(sed -nE 's/^PAYPING_BACKUP_RECIPIENT=//p' "$env_file" | tail -n 1)
+# age-keygen 1.4+ makes post-quantum keys (age1pq1...) by default, and Debian's age cannot
+# encrypt to them. Check the key with the installed age before enabling the timer.
+if ! printf '' | age --encrypt --recipient "$recipient" >/dev/null 2>&1; then
+    echo "age on this server cannot use the key in $env_file." >&2
+    if [[ $recipient == age1pq1* ]]; then
+        echo "It is a post-quantum key. Make a classic one: age-keygen -pq=false -o key.txt" >&2
+    fi
+    exit 1
+fi
 systemctl enable --now payping-backup.timer
 systemctl start payping-backup.service
 echo "Daily backups enabled. Check: journalctl -u payping-backup.service"
