@@ -91,7 +91,7 @@ sudo bash deploy/setup-monitoring.sh 123456789
 sudo bash deploy/setup-backups.sh
 ```
 
-Скрипт поставит `age`, systemd-таймер `payping-backup.timer` (каждый день около 03:30) и создаст `/etc/payping/backup.env`. Впиши туда публичный age-ключ (`PAYPING_BACKUP_RECIPIENT=age1...`) и запусти команду ещё раз. Копии лежат в `/var/backups/payping`, хранятся последние 14. Чтобы копия уходила за пределы сервера, укажи rclone-адрес в `PAYPING_BACKUP_RCLONE_REMOTE`. Журнал: `journalctl -u payping-backup.service`.
+Скрипт поставит `age`, systemd-таймер `payping-backup.timer` (каждый день около 03:30) и создаст `/etc/payping/backup.env`. Впиши туда публичный age-ключ (`PAYPING_BACKUP_RECIPIENT=age1...`) и запусти команду ещё раз. Ключ нужен классический: `age-keygen -pq=false -o key.txt`. Начиная с age 1.4 `age-keygen` по умолчанию делает постквантовый ключ `age1pq1...`, а age из Debian шифровать им не умеет. Скрипт проверит ключ перед включением таймера. Копии лежат в `/var/backups/payping`, хранятся последние 14. Чтобы копия уходила за пределы сервера, укажи rclone-адрес в `PAYPING_BACKUP_RCLONE_REMOTE`. Журнал: `journalctl -u payping-backup.service`.
 
 Ручной снимок:
 
