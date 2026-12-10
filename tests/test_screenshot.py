@@ -154,3 +154,13 @@ def test_spatial_lines_drop_logo_glyphs_and_low_confidence_noise():
         for left, top, width, height, conf, text in rows
     )
     assert _spatial_lines(tsv) == "399 P\nSpotify"
+
+
+def test_monthly_equivalent_of_multi_month_plan_and_promotional_prices():
+    fields = screenshot_fields(
+        "Acme\nEvery 6 months\n$60\nPrice per month $10\nRenews January 18, 2027", TODAY,
+    )
+    assert (fields["amount_minor"], fields["billing_period"]) == (6000, "every:6:months")
+    for promo in ("Only $9.99/month", "Just $9.99/month"):
+        fields = screenshot_fields(f"Acme\n{promo}\nRenews January 18, 2027", TODAY)
+        assert (fields["amount_minor"], fields["billing_period"]) == (999, "monthly"), promo

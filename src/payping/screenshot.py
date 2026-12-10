@@ -14,6 +14,7 @@ from typing import Any
 
 from PIL import Image, ImageOps
 
+from payping.models import period_spec
 from payping.parsing import (
     MONTH_NAMES_RU,
     parse_amount_and_currency,
@@ -74,9 +75,12 @@ _PRICE_PERIODS = (
                 r"|\byearly\s+plan|\(yearly\)|\(annual\)|\(годовая\)", re.IGNORECASE), "yearly"),
     (re.compile(r"\bмесячн\w+\s+(?:подписк|тариф|план)|\bmonthly\s+plan", re.IGNORECASE), "monthly"),
 )
+_MONTHLY_FIGURE = re.compile(
+    r"(?:\bв\s*|/\s*|\bper\s+|\ba\s+)(?:месяц|мес\.?|month|mo)\b", re.IGNORECASE
+)
 _EQUIVALENT = re.compile(
     r"(?:^|\s)[≈~=]\s*(?:US)?[$€£₽₸]?\s*\d|около|примерно|в среднем|всего\s+\d"
-    r"|monthly average|equivalent|only\s+[$€£]|just\s+[$€£]",
+    r"|monthly average|equivalent",
     re.IGNORECASE,
 )
 _PERIOD = re.compile(
@@ -249,15 +253,24 @@ def _date_values(value: str, today: date) -> set[tuple[date, int]]:
             if (parsed := parse_date_input(candidate, today)) and parsed[0] >= today}
 
 
-def _yearly_plan(lines: list[str]) -> bool:
-    """On an annual plan a "per month" figure is only the equivalent."""
-    return any(_PRICE_PERIODS[1][0].search(line) or _PRICE_PERIODS[3][0].search(line)
-               for line in lines)
+def _periods(lines: list[str]) -> set[str]:
+    found = {
+        period for match in _PERIOD.finditer("\n".join(lines))
+        if (period := parse_period_input(match[0].strip("()+ ").lower().removeprefix("every ").replace("annually", "yearly")))
+    }
+    return found | {period for line in lines for pattern, period in _PRICE_PERIODS if pattern.search(line)}
 
 
-def _amount_options(lines: list[str], due_rows: set[int]) -> list[dict[str, Any]]:
+def _longer_than_month(period: str) -> bool:
+    spec = period_spec(period)
+    if spec is None:
+        return False
+    count, unit = spec
+    return {"days": count / 30, "weeks": count / 4.3, "months": count, "years": count * 12}.get(unit, 0) > 1.5
+
+
+def _amount_options(lines: list[str], due_rows: set[int], long_plan: bool) -> list[dict[str, Any]]:
     options: dict[tuple[int, str], tuple[int, str]] = {}
-    yearly_plan = _yearly_plan(lines)
     for index, line in enumerate(lines):
         matches = list(_AMOUNT.finditer(line))
         if not matches:
@@ -267,7 +280,7 @@ def _amount_options(lines: list[str], due_rows: set[int]) -> list[dict[str, Any]
         if prev and _AMOUNT.fullmatch(line) and not _AMOUNT.search(prev) and not _DATE.search(prev):
             label_line = f"{prev} {line}"
         other = next((label for pattern, label in _OTHER_AMOUNT if pattern.search(label_line)), "")
-        if not other and yearly_plan and _PRICE_PERIODS[0][0].search(line):
+        if not other and long_plan and _MONTHLY_FIGURE.search(line):
             other = "в месяц"  # the "≈" can be lost by OCR
         primary = bool(_PRIMARY_AMOUNT.search(label_line))
         nearby = any(0 <= due_index - index <= 2 for due_index in due_rows)
@@ -333,23 +346,21 @@ def screenshot_fields(text: str, today: date, caption: str = "") -> dict[str, An
             fields.update(choices[0])
         else:
             fields["photo_dates"] = choices[:4]
-    amounts = _amount_options(lines_for_fields, due_rows)
+    # On a quarterly or annual plan a "per month" figure is only the equivalent,
+    # even when OCR lost the "≈".
+    base_lines = [line for line in lines_for_fields if not _EQUIVALENT.search(line)]
+    long_plan = any(
+        _longer_than_month(period)
+        for period in _periods([line for line in base_lines if not _MONTHLY_FIGURE.search(line)])
+    )
+    amounts = _amount_options(lines_for_fields, due_rows, long_plan)
     if len(amounts) == 1:
         fields.update({key: value for key, value in amounts[0].items() if key != "label"})
     elif amounts:
         fields["photo_amounts"] = amounts
-    yearly_plan = _yearly_plan(lines_for_fields)
-    period_lines = [
-        line for line in lines_for_fields
-        if not _EQUIVALENT.search(line) and not (yearly_plan and _PRICE_PERIODS[0][0].search(line))
-    ]
-    periods = {
-        period for match in _PERIOD.finditer("\n".join(period_lines))
-        if (period := parse_period_input(match[0].strip("()+ ").lower().removeprefix("every ").replace("annually", "yearly")))
-    }
-    periods |= {
-        period for line in period_lines for pattern, period in _PRICE_PERIODS if pattern.search(line)
-    }
+    periods = _periods(
+        [line for line in base_lines if not (long_plan and _MONTHLY_FIGURE.search(line))]
+    )
     if len(periods) == 1:
         fields["billing_period"] = periods.pop()
 
