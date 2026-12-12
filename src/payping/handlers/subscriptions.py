@@ -85,6 +85,35 @@ async def _load_owned_sub(
     return sub
 
 
+NO_EDIT_RIGHTS = "Нет прав менять платежи этого чата."
+
+
+async def _editable_space(
+    call: CallbackQuery, db: Database, bot: Bot, denied: str = NO_EDIT_RIGHTS,
+) -> Space | None:
+    """Return the chat's space if the user may change it; otherwise answer the button."""
+    assert isinstance(call.message, Message)
+    space = await ensure_chat_space(db, call.message)
+    if not await can_edit_space(bot, space, call.from_user.id):
+        await call.answer(denied, show_alert=True)
+        return None
+    return space
+
+
+async def _editable_sub(
+    call: CallbackQuery, db: Database, bot: Bot, sub_id: int,
+) -> tuple[Space, Subscription] | None:
+    """Return an active payment of this chat that the user may change; otherwise answer."""
+    space = await _editable_space(call, db, bot)
+    if space is None:
+        return None
+    sub = await _load_owned_sub(db, space.chat_id, sub_id)
+    if sub is None or sub.is_archived:
+        await call.answer("Платёж не найден", show_alert=True)
+        return None
+    return space, sub
+
+
 async def _render_list(
     target: Message | CallbackQuery,
     db: Database,
@@ -398,9 +427,8 @@ async def cb_undo_payment(call: CallbackQuery, db: Database, bot: Bot, state: FS
     except ValueError:
         await call.answer("Эта кнопка устарела.", show_alert=True)
         return
-    space = await ensure_chat_space(db, call.message)
-    if not await can_edit_space(bot, space, call.from_user.id):
-        await call.answer("Нет прав менять оплату.", show_alert=True)
+    space = await _editable_space(call, db, bot, "Нет прав менять оплату.")
+    if space is None:
         return
     updated = await db.undo_payment(
         int(sub_id), space.chat_id, call.from_user.id, paid_at.isoformat()
@@ -440,9 +468,8 @@ async def cb_snooze(call: CallbackQuery, db: Database, bot: Bot) -> None:
         return
     sub_id = int(parts[2])
     duration = parts[3]
-    space = await ensure_chat_space(db, call.message)
-    if not await can_edit_space(bot, space, call.from_user.id):
-        await call.answer("Нет прав менять напоминания в этом чате", show_alert=True)
+    space = await _editable_space(call, db, bot, "Нет прав менять напоминания в этом чате")
+    if space is None:
         return
     sub = await _load_owned_sub(db, space.chat_id, sub_id)
     if (
@@ -479,14 +506,10 @@ async def cb_pause(call: CallbackQuery, db: Database, bot: Bot, state: FSMContex
     if not sub_id_s.isdigit():
         await call.answer()
         return
-    space = await ensure_chat_space(db, call.message)
-    if not await can_edit_space(bot, space, call.from_user.id):
-        await call.answer("Нет прав менять платежи этого чата.", show_alert=True)
+    found = await _editable_sub(call, db, bot, int(sub_id_s))
+    if found is None:
         return
-    sub = await _load_owned_sub(db, space.chat_id, int(sub_id_s))
-    if sub is None or sub.is_archived:
-        await call.answer("Платёж не найден", show_alert=True)
-        return
+    space, sub = found
     if int(previous) != sub.is_paused:
         await call.answer("Статус уже изменился. Открой платёж через /list.", show_alert=True)
         return
@@ -598,9 +621,8 @@ async def cb_delete_prompt(call: CallbackQuery, db: Database, bot: Bot) -> None:
     if not sub_id_s.isdigit():
         await call.answer()
         return
-    space = await ensure_chat_space(db, call.message)
-    if not await can_edit_space(bot, space, call.from_user.id):
-        await call.answer("Нет прав удалять платежи этого чата.", show_alert=True)
+    space = await _editable_space(call, db, bot, "Нет прав удалять платежи этого чата.")
+    if space is None:
         return
     sub = await _load_owned_sub(db, space.chat_id, int(sub_id_s))
     if sub is None or not sub.is_archived:
@@ -625,9 +647,8 @@ async def cb_delete_confirm(call: CallbackQuery, db: Database, bot: Bot) -> None
     if not sub_id_s.isdigit():
         await call.answer()
         return
-    space = await ensure_chat_space(db, call.message)
-    if not await can_edit_space(bot, space, call.from_user.id):
-        await call.answer("Нет прав удалять в этом чате", show_alert=True)
+    space = await _editable_space(call, db, bot, "Нет прав удалять в этом чате")
+    if space is None:
         return
     deleted = await db.delete_subscription(int(sub_id_s), space.chat_id, archived_only=True)
     await _render_list(call, db, bot, space, archived=True)
@@ -653,14 +674,10 @@ async def cb_edit_field(
         return
     sub_id = int(parts[2])
     field = parts[3]
-    space = await ensure_chat_space(db, call.message)
-    if not await can_edit_space(bot, space, call.from_user.id):
-        await call.answer("Нет прав менять платежи этого чата.", show_alert=True)
+    found = await _editable_sub(call, db, bot, sub_id)
+    if found is None:
         return
-    sub = await _load_owned_sub(db, space.chat_id, sub_id)
-    if sub is None or sub.is_archived:
-        await call.answer("Платёж не найден", show_alert=True)
-        return
+    space, sub = found
 
     await state.clear()
     await state.update_data(
@@ -757,9 +774,8 @@ async def cb_select_payment_method(
 ) -> None:
     assert isinstance(call.message, Message) and call.data
     _, _, sub_id, token = call.data.split(":")
-    space = await ensure_chat_space(db, call.message)
-    if not await can_edit_space(bot, space, call.from_user.id):
-        await call.answer("Нет прав", show_alert=True)
+    space = await _editable_space(call, db, bot)
+    if space is None:
         return
     sub = await _load_owned_sub(db, space.chat_id, int(sub_id))
     draft = await state.get_data()
@@ -800,14 +816,10 @@ async def cb_edit_period_apply(
         await call.answer()
         return
     sub_id, period = int(parts[2]), ":".join(parts[3:])
-    space = await ensure_chat_space(db, call.message)
-    if not await can_edit_space(bot, space, call.from_user.id):
-        await call.answer("Нет прав", show_alert=True)
+    found = await _editable_sub(call, db, bot, sub_id)
+    if found is None:
         return
-    sub = await _load_owned_sub(db, space.chat_id, sub_id)
-    if sub is None or sub.is_archived:
-        await call.answer("Платёж не найден", show_alert=True)
-        return
+    space, sub = found
     if period == "custom":
         await state.set_state(EditSubStates.period_custom)
         await state.update_data(
@@ -853,14 +865,10 @@ async def cb_edit_remind_toggle(call: CallbackQuery, db: Database, bot: Bot) -> 
         await call.answer()
         return
     sub_id, day = int(parts[2]), int(parts[3])
-    space = await ensure_chat_space(db, call.message)
-    if not await can_edit_space(bot, space, call.from_user.id):
-        await call.answer("Нет прав", show_alert=True)
+    found = await _editable_sub(call, db, bot, sub_id)
+    if found is None:
         return
-    sub = await _load_owned_sub(db, space.chat_id, sub_id)
-    if sub is None or sub.is_archived:
-        await call.answer("Платёж не найден", show_alert=True)
-        return
+    _, sub = found
     current = set(sub.remind_days)
     if day in current:
         current.remove(day)
