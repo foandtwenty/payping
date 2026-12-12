@@ -225,6 +225,9 @@ async def guard_callback(handler: Handler, call: CallbackQuery, data: dict[str, 
                 await call.answer("Нет доступа к этому чату.", show_alert=True)
                 return
             data["add_space"] = target
+    elif value.startswith("sub:snz:"):
+        # Snoozing a separate reminder leaves the current form in place.
+        return await handler(call, data)
     elif value.startswith(("nav:", "set:", "sub:", "add:start")):
         await state.clear()
     return await handler(call, data)

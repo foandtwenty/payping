@@ -4,12 +4,13 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from aiogram import Bot, F, Router
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
+from payping.config import Settings
 from payping.dates import format_date_ru, roll_forward_to_date, space_zone
 from payping.db import Database
 from payping.formatting import (
@@ -21,16 +22,19 @@ from payping.formatting import (
 from payping.handlers.helpers import (
     ensure_chat_space,
     get_bot_username,
+    home_screen,
     input_prompt,
     render_panel,
     safe_edit_or_send,
     saved_payment_methods,
     space_today,
+    topic_id,
     try_delete_user_message,
 )
 from payping.keyboards import (
     delete_confirm_kb,
     edit_cancel_kb,
+    home_payment_row,
     payment_methods_kb,
     payment_receipt_kb,
     period_kb,
@@ -214,6 +218,8 @@ async def cb_view_sub(call: CallbackQuery, state: FSMContext, db: Database) -> N
         markup = subscription_card_kb(sub, page, today=today, sort_by=sort_by)
     await safe_edit_or_send(db, call, text, reply_markup=markup)
     await call.answer()
+    if action == "view":
+        await _dismiss_reminder(db, call.message, "Платёж открыт")
 
 
 @router.callback_query(F.data.startswith("sub:history:"))
@@ -263,6 +269,39 @@ async def cb_payment_history(call: CallbackQuery, db: Database) -> None:
 # ── Mark Paid / Snooze / Pause / Delete ─────────────────────────────────
 
 
+def _is_digest(message: Message) -> bool:
+    return bool(message.reply_markup and any(
+        button.callback_data == "nav:list:0"
+        for row in message.reply_markup.inline_keyboard
+        for button in row
+    ))
+
+
+async def _dismiss_reminder(db: Database, message: Message, fallback: str) -> None:
+    if message.chat.type != "private" or not message.reply_markup or _is_digest(message):
+        return
+    buttons = [b.callback_data or "" for row in message.reply_markup.inline_keyboard for b in row]
+    # Promo reminders have only Open and Archive, also on older keyboards.
+    promo = (
+        len(buttons) == 2
+        and buttons[0].startswith("sub:view:")
+        and buttons[1].startswith("sub:archive:")
+    )
+    if not promo and not any(b.startswith(("sub:paid_rem:", "sub:undo_rem:")) for b in buttons):
+        return
+    screen = await db.get_screen(message.chat.id, topic_id(message))
+    if screen and screen[0] == message.message_id:
+        return
+    try:
+        await message.delete()
+    except TelegramAPIError:
+        # Older messages may still be editable. Retire their action buttons.
+        try:
+            await message.edit_text(esc(fallback), reply_markup=None)
+        except TelegramAPIError:
+            pass
+
+
 async def _update_reminder_receipt(
     call: CallbackQuery, db: Database, sub: Subscription, text: str, markup: InlineKeyboardMarkup,
     *, paid: bool,
@@ -270,11 +309,7 @@ async def _update_reminder_receipt(
     assert isinstance(call.message, Message)
     keyboard = call.message.reply_markup
     try:
-        if keyboard and any(
-            button.callback_data == "nav:list:0"
-            for row in keyboard.inline_keyboard
-            for button in row
-        ):
+        if keyboard and _is_digest(call.message):
             target = f"sub:{'paid_rem' if paid else 'undo_rem'}:{sub.id}:"
             rows = [
                 reminder_payment_row(sub, paid=paid)
@@ -298,7 +333,9 @@ async def _update_reminder_receipt(
 
 @router.callback_query(F.data.startswith("sub:paid:"))
 @router.callback_query(F.data.startswith("sub:paid_rem:"))
-async def cb_mark_paid(call: CallbackQuery, db: Database, bot: Bot) -> None:
+async def cb_mark_paid(
+    call: CallbackQuery, db: Database, bot: Bot, settings: Settings, fx_service: FxRatesService,
+) -> None:
     assert isinstance(call.message, Message) and call.data
     _, action, sub_id, due = call.data.split(":")
     space = await ensure_chat_space(db, call.message)
@@ -314,6 +351,16 @@ async def cb_mark_paid(call: CallbackQuery, db: Database, bot: Bot) -> None:
         await call.answer("Платёж уже изменился. Открой его через /list.", show_alert=True)
         return
     today = space_today(space)
+    if action == "paid_rem" and call.message.chat.type == "private" and not _is_digest(call.message):
+        confirmation = f"✓ {updated.name[:40]} · оплачено"
+        if updated.is_recurring and not updated.is_archived:
+            confirmation += f" · далее {format_date_ru(updated.next_billing_date, today)}"
+        await call.answer(confirmation)
+        text, menu = await home_screen(db, space, settings.bot_display_name, fx_service, None)
+        menu.inline_keyboard.append(home_payment_row(updated))
+        await safe_edit_or_send(db, call, text, reply_markup=menu)
+        await _dismiss_reminder(db, call.message, confirmation)
+        return
     receipt_date = format_date_ru(sub.next_billing_date, today, full=True)
     banner = f"✓ Оплата за {receipt_date} отмечена"
     if updated.is_recurring and not updated.is_archived:
@@ -395,7 +442,9 @@ async def cb_snooze(call: CallbackQuery, db: Database, bot: Bot) -> None:
     if not await db.add_snooze(sub.id, space.chat_id, fire_at, sub.next_billing_date):
         await call.answer("Платёж уже изменился. Открой его через /list.", show_alert=True)
         return
-    await call.answer(f"Напомню {label}", show_alert=True)
+    confirmation = f"Напомню {label}"
+    await call.answer(confirmation)
+    await _dismiss_reminder(db, call.message, confirmation)
 
 
 @router.callback_query(F.data.startswith("sub:pause:"))
@@ -513,6 +562,8 @@ async def cb_subscription_preference(call: CallbackQuery, db: Database, bot: Bot
         reply_markup=subscription_card_kb(updated, today=today),
     )
     await call.answer(toast)
+    if action == "archive" and enabled:
+        await _dismiss_reminder(db, call.message, toast)
 
 
 @router.callback_query(F.data.startswith("sub:del:"))

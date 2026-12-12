@@ -372,6 +372,13 @@ def _undo_payment_button(
     return InlineKeyboardButton(text=label, callback_data=f"sub:{action}:{sub.id}:{timestamp}")
 
 
+def home_payment_row(sub: Subscription) -> list[InlineKeyboardButton]:
+    return [
+        _undo_payment_button(sub, from_reminder=False),
+        InlineKeyboardButton(text=_reminder_name(sub), callback_data=f"sub:view:{sub.id}"),
+    ]
+
+
 def payment_receipt_kb(sub: Subscription, *, from_reminder: bool = False) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     if sub.is_recurring:

@@ -1139,7 +1139,7 @@ async def test_archive_restores_fresh_date_only_for_automatic_subscription(dialo
     assert not restored.is_archived and not restored.is_paused
 
 
-async def test_single_reminder_paid_and_undone_in_place(dialog):
+async def test_single_reminder_paid_and_undone_on_home(dialog):
     from payping.keyboards import reminder_actions_kb
 
     d = dialog
@@ -1150,11 +1150,90 @@ async def test_single_reminder_paid_and_undone_in_place(dialog):
         update={"reply_markup": reminder_actions_kb([sub])}
     )
     receipt = await d.tap(reminder, f"sub:paid_rem:{sub.id}:{sub.next_billing_date}")
-    assert receipt.message_id == reminder.message_id != card.message_id
-    undo = next(value for value in _buttons(receipt) if value.startswith("sub:undo_rem:"))
+    assert receipt.message_id == card.message_id
+    assert reminder.message_id in d.deleted
+    assert "Мои платежи" in receipt.text
+    assert "Интернет" in d.answers[-1].text and not d.answers[-1].show_alert
+    updated = await d.db.get_subscription(sub.id)
+    from payping.dates import format_date_ru
+    from payping.handlers.helpers import space_today
+
+    today = space_today(await d.db.get_space(d.dm.id))
+    assert format_date_ru(updated.next_billing_date, today) in receipt.text
+    undo = next(value for value in _buttons(receipt) if value.startswith("sub:undo:"))
     reverted = await d.tap(receipt, undo)
-    assert reverted.message_id == reminder.message_id
+    assert reverted.message_id == card.message_id
     assert (await d.db.get_subscription(sub.id)).next_billing_date == sub.next_billing_date
+
+
+@pytest.mark.parametrize("action", ["3h", "1d", "view", "archive"])
+async def test_private_reminder_dismissed_after_action(dialog, action):
+    from payping.keyboards import reminder_actions_kb
+
+    d = dialog
+    card = await d.tap(await d.say("/add Интернет 100₽ завтра"), "add:save")
+    (sub,) = await d.db.list_subscriptions(d.dm.id)
+    kb = reminder_actions_kb([sub], billing_ids=set() if action == "archive" else None)
+    reminder = d.message(d.dm, d.me, "Напоминание", reply_markup=kb)
+    if action in ("3h", "1d"):
+        key = f"sub:snz:{sub.id}:{action}:{sub.next_billing_date}"
+    elif action == "archive":
+        key = f"sub:archive:{sub.id}:1"
+    else:
+        key = f"sub:view:{sub.id}"
+    panel = await d.tap(reminder, key)
+    assert panel.message_id == card.message_id
+    assert reminder.message_id in d.deleted and card.message_id not in d.deleted
+    assert not d.answers[-1].show_alert
+
+
+async def test_snooze_preserves_open_draft(dialog):
+    from payping.keyboards import reminder_actions_kb
+
+    d = dialog
+    await d.tap(await d.say("/add Интернет 100₽ завтра"), "add:save")
+    (sub,) = await d.db.list_subscriptions(d.dm.id)
+    reminder = d.message(d.dm, d.me, "Напоминание", reply_markup=reminder_actions_kb([sub]))
+    draft = await d.say("/add Телефон 200₽ завтра")
+    await d.tap(reminder, f"sub:snz:{sub.id}:3h:{sub.next_billing_date}")
+    await d.tap(draft, "add:save")
+    assert {s.name for s in await d.db.list_subscriptions(d.dm.id)} == {"Интернет", "Телефон"}
+
+
+async def test_private_digest_keeps_other_payments(dialog):
+    from payping.keyboards import reminder_actions_kb
+
+    d = dialog
+    for name in ("Интернет", "Телефон"):
+        await d.tap(await d.say(f"/add {name} 100₽ завтра"), "add:save")
+    first, second = await d.db.list_subscriptions(d.dm.id)
+    kb = reminder_actions_kb([first, second])
+    digest = d.message(d.dm, d.me, "Напоминание", reply_markup=kb)
+    result = await d.tap(digest, f"sub:paid_rem:{first.id}:{first.next_billing_date}")
+    assert digest.message_id not in d.deleted
+    assert f"sub:paid_rem:{second.id}:{second.next_billing_date}" in _buttons(result)
+
+
+async def test_old_reminder_delete_failure_retires_buttons(dialog):
+    from aiogram.exceptions import TelegramBadRequest
+
+    from payping.keyboards import reminder_actions_kb
+
+    d = dialog
+    await d.tap(await d.say("/add Интернет 100₽ завтра"), "add:save")
+    (sub,) = await d.db.list_subscriptions(d.dm.id)
+    reminder = d.message(d.dm, d.me, "Напоминание", reply_markup=reminder_actions_kb([sub]))
+
+    async def transport(bot, method, **kwargs):
+        if isinstance(method, DeleteMessage):
+            raise TelegramBadRequest(method=method, message="message can't be deleted")
+        return await d.transport(bot, method, **kwargs)
+
+    d.bot.session.side_effect = transport
+    closed = await d.tap(reminder, f"sub:paid_rem:{sub.id}:{sub.next_billing_date}")
+    assert closed.message_id == reminder.message_id
+    assert "оплачено" in closed.text and closed.reply_markup is None
+    assert (await d.db.get_subscription(sub.id)).next_billing_date > sub.next_billing_date
 
 
 async def test_home_respects_base_currency_and_overdue_quick_button(dialog):
@@ -1175,12 +1254,13 @@ async def test_home_respects_base_currency_and_overdue_quick_button(dialog):
 
 async def test_list_sort_by_cost_archive_counter_and_yearly_monthly_equiv(dialog):
     d = dialog
-    await d.tap(await d.say("/add Дешёвый 100₽ 10"), "add:save")
-    await d.tap(await d.say("/add Дорогой 20$ 20"), "add:save")
+    await d.tap(await d.say("/add Дешёвый 100₽ завтра"), "add:save")
+    await d.tap(await d.say("/add Дорогой 20$ послезавтра"), "add:save")
     card_year = await d.tap(await d.say("/add Плюс 4490₽ 25 год"), "add:save")
     assert "≈ 374\u00a0₽ в месяц" in card_year.text
     subs = await d.db.list_subscriptions(d.dm.id)
-    await d.db.update_subscription(subs[2].id, is_archived=True, is_paused=True)
+    annual = next(sub for sub in subs if sub.name == "Плюс")
+    await d.db.update_subscription(annual.id, is_archived=True, is_paused=True)
     listing = await d.say("/list")
     assert any(
         btn.text == "Архив · 1"
