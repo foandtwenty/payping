@@ -52,22 +52,8 @@ def send(text: str) -> bool:
         ) as response:
             return response.status == 200
     except OSError as exc:
-        print(f"Telegram alert failed: {exc}", file=sys.stderr)
+        print(f"Telegram alert failed ({type(exc).__name__})", file=sys.stderr)
         return False
-
-
-def journal_tail(unit: str, lines: int = 8) -> str:
-    try:
-        out = subprocess.run(
-            ["journalctl", "-u", unit, "-n", str(lines), "--no-pager", "-o", "cat"],
-            capture_output=True,
-            check=False,
-            text=True,
-            timeout=15,
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
-        return ""
-    return out.strip()[-1500:]
 
 
 def unit_active(unit: str) -> bool:
@@ -103,13 +89,13 @@ def find_problems(now: float) -> dict[str, str]:
     """Return {problem key: message} for everything that is wrong right now."""
     problems: dict[str, str] = {}
     if not unit_active(SERVICE):
-        problems["service"] = "Бот не запущен.\n" + journal_tail(SERVICE)
+        problems["service"] = "Бот не запущен. Подробности в журнале payping.service."
     else:
         beat = age(HEARTBEAT, now)
         if beat is None or beat > HEARTBEAT_MAX_AGE:
             silent = "давно" if beat is None else hours(beat)
             problems["scheduler"] = (
-                f"Напоминания не уходят: планировщик молчит {silent}.\n" + journal_tail(SERVICE)
+                f"Напоминания не уходят: планировщик молчит {silent}."
             )
     if not unit_enabled("payping-backup.timer"):
         problems["backup"] = "Бэкапы не включены. Запусти: sudo bash deploy/setup-backups.sh"
@@ -117,9 +103,7 @@ def find_problems(now: float) -> dict[str, str]:
         backup = newest_backup_age(now)
         if backup is None or backup > BACKUP_MAX_AGE:
             when = "ни одного" if backup is None else f"последний {hours(backup)} назад"
-            problems["backup"] = f"Нет свежего бэкапа ({when}).\n" + journal_tail(
-                "payping-backup.service"
-            )
+            problems["backup"] = f"Нет свежего бэкапа ({when}). Подробности в журнале payping-backup.service."
     return problems
 
 
@@ -184,7 +168,7 @@ def main() -> int:
             "payping-update.service": "Обновление не установилось",
         }
         title = names.get(unit, f"Сбой {unit}")
-        return 0 if send(f"{title}.\n{journal_tail(unit)}") else 1
+        return 0 if send(f"{title}. Подробности в журнале {unit}.") else 1
     return check()
 
 

@@ -5,7 +5,7 @@ import logging
 from dataclasses import asdict
 from datetime import date
 from io import BytesIO
-from time import time
+from time import monotonic, time
 from typing import Any
 
 from aiogram import Bot, F, Router
@@ -74,6 +74,8 @@ from payping.screenshot import (
 logger = logging.getLogger(__name__)
 router = Router(name="add_flow")
 _ocr_lock = asyncio.Lock()
+_ocr_recent: dict[int, float] = {}
+OCR_COOLDOWN = 15
 
 
 class AddSubStates(StatesGroup):
@@ -477,6 +479,14 @@ async def msg_screenshot(message: Message, state: FSMContext, db: Database, bot:
     if _ocr_lock.locked():
         await message.answer("Сейчас распознаю другой скриншот. Попробуй через несколько секунд.")
         return
+    now = monotonic()
+    for chat_id, deadline in list(_ocr_recent.items()):
+        if deadline <= now:
+            del _ocr_recent[chat_id]
+    if message.chat.id in _ocr_recent:
+        await message.answer("Подожди несколько секунд перед следующим скриншотом.")
+        return
+    _ocr_recent[message.chat.id] = now + OCR_COOLDOWN
     fields: dict[str, Any] = {}
     async with _ocr_lock, ChatActionSender.typing(chat_id=message.chat.id, bot=bot):
         try:

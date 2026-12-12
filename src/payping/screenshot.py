@@ -152,7 +152,7 @@ def _join_row(row: list[tuple[int, int, str]]) -> str:
 
 def supported_document_image(image: bytes) -> bool:
     try:
-        with Image.open(BytesIO(image)) as source:
+        with Image.open(BytesIO(image), formats=["JPEG", "PNG"]) as source:
             return (
                 source.format in {"JPEG", "PNG"}
                 and source.width * source.height <= MAX_PHOTO_PIXELS
@@ -176,7 +176,7 @@ def prepare_image(image: bytes, *, retry: bool) -> bytes:
     Telegram shrinks photos to 1280 px, which leaves phone UI text around 10-15 px tall;
     Tesseract is most accurate at roughly 25-35 px, so small screenshots are enlarged.
     """
-    with Image.open(BytesIO(image)) as source:
+    with Image.open(BytesIO(image), formats=["JPEG", "PNG"]) as source:
         width, height = source.size
         pixels = width * height
         if pixels > MAX_PHOTO_PIXELS:

@@ -115,7 +115,8 @@ class Dialog:
 
 
 @pytest.fixture
-def dialog(dispatcher, db):
+def dialog(dispatcher, db, monkeypatch):
+    monkeypatch.setattr("payping.handlers.add_flow._ocr_recent", {})
     return Dialog(dispatcher, db)
 
 
@@ -1119,6 +1120,9 @@ async def test_screenshot_as_png_document(dialog, monkeypatch):
     assert "19.90\u00a0$" in d.messages[-1].text
     assert "add:save" in _buttons(d.messages[-1])
     d.bot.send_chat_action.assert_awaited()
+    await d.feed(message=message)
+    assert "Подожди несколько секунд" in d.messages[-1].text
+    d.bot.download.assert_awaited_once()
 
 
 async def test_archive_restores_fresh_date_only_for_automatic_subscription(dialog, monkeypatch):
@@ -1164,6 +1168,40 @@ async def test_single_reminder_paid_and_undone_on_home(dialog):
     reverted = await d.tap(receipt, undo)
     assert reverted.message_id == card.message_id
     assert (await d.db.get_subscription(sub.id)).next_billing_date == sub.next_billing_date
+
+
+@pytest.mark.parametrize("with_draft", [False, True])
+async def test_reminder_payment_survives_expired_callback(dialog, with_draft):
+    from aiogram.exceptions import TelegramBadRequest
+
+    from payping.keyboards import reminder_actions_kb
+
+    d = dialog
+    card = await d.tap(await d.say("/add Интернет 100₽ завтра"), "add:save")
+    (sub,) = await d.db.list_subscriptions(d.dm.id)
+    reminder = d.message(d.dm, d.me, "Напоминание", reply_markup=reminder_actions_kb([sub]))
+    if with_draft:
+        draft = await d.say("/add Телефон 200₽ завтра")
+
+    async def transport(bot, method, **kwargs):
+        if isinstance(method, AnswerCallbackQuery):
+            raise TelegramBadRequest(method=method, message="query is too old")
+        return await d.transport(bot, method, **kwargs)
+
+    d.bot.session.side_effect = transport
+    result = await d.tap(reminder, f"sub:paid_rem:{sub.id}:{sub.next_billing_date}")
+    d.bot.session.side_effect = d.transport
+    assert await d.db.was_paid(sub.id, sub.next_billing_date)
+    if with_draft:
+        assert result.message_id == reminder.message_id
+        undo = next(key for key in _buttons(result) if key.startswith("sub:undo_rem:"))
+        await d.tap(result, undo)
+        assert not await d.db.was_paid(sub.id, sub.next_billing_date)
+        await d.tap(draft, "add:save")
+        assert {item.name for item in await d.db.list_subscriptions(d.dm.id)} == {"Интернет", "Телефон"}
+    else:
+        assert reminder.message_id in d.deleted
+        assert result.message_id == card.message_id
 
 
 @pytest.mark.parametrize("action", ["3h", "1d", "view", "archive"])

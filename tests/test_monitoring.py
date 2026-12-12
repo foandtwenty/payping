@@ -27,7 +27,8 @@ async def test_alerts_are_rate_limited_and_escaped():
     assert await alerts.error("напоминания", KeyError("other kind"))
     assert len(bot.sent) == 2
     assert bot.sent[0]["chat_id"] == 7
-    assert "&lt;boom&gt;" in bot.sent[0]["text"]
+    assert "ValueError" in bot.sent[0]["text"]
+    assert "boom" not in bot.sent[0]["text"]
 
 
 async def test_alerts_without_owner_do_nothing():
@@ -60,7 +61,8 @@ async def test_scheduler_writes_heartbeat_and_alerts_on_failure(db, tmp_path, mo
     await db.update_space(42, reminder_hour=11)
     await scheduler.run_once(datetime(2027, 1, 1, 7, 1, tzinfo=UTC))
     assert len(bot.sent) == 1
-    assert "database is locked" in bot.sent[0]["text"]
+    assert "RuntimeError" in bot.sent[0]["text"]
+    assert "database is locked" not in bot.sent[0]["text"]
 
 
 def _watchdog(monkeypatch, tmp_path):
@@ -72,7 +74,6 @@ def _watchdog(monkeypatch, tmp_path):
     spec.loader.exec_module(module)
     sent: list[str] = []
     module.send = lambda text: sent.append(text) or True
-    module.journal_tail = lambda unit, lines=8: ""
     return module, sent
 
 

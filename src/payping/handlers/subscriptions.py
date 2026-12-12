@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -331,10 +332,17 @@ async def _update_reminder_receipt(
         await safe_edit_or_send(db, call, text, reply_markup=markup)
 
 
+async def _answer_after_commit(call: CallbackQuery, text: str) -> None:
+    # A callback may expire while the payment is being saved.
+    with suppress(TelegramAPIError):
+        await call.answer(text)
+
+
 @router.callback_query(F.data.startswith("sub:paid:"))
 @router.callback_query(F.data.startswith("sub:paid_rem:"))
 async def cb_mark_paid(
     call: CallbackQuery, db: Database, bot: Bot, settings: Settings, fx_service: FxRatesService,
+    state: FSMContext,
 ) -> None:
     assert isinstance(call.message, Message) and call.data
     _, action, sub_id, due = call.data.split(":")
@@ -355,7 +363,13 @@ async def cb_mark_paid(
         confirmation = f"✓ {updated.name[:40]} · оплачено"
         if updated.is_recurring and not updated.is_archived:
             confirmation += f" · далее {format_date_ru(updated.next_billing_date, today)}"
-        await call.answer(confirmation)
+        await _answer_after_commit(call, confirmation)
+        if await state.get_state():
+            # Keep the draft screen and its buttons intact.
+            await call.message.edit_text(
+                esc(confirmation), reply_markup=payment_receipt_kb(updated, from_reminder=True)
+            )
+            return
         text, menu = await home_screen(db, space, settings.bot_display_name, fx_service, None)
         menu.inline_keyboard.append(home_payment_row(updated))
         await safe_edit_or_send(db, call, text, reply_markup=menu)
@@ -376,7 +390,7 @@ async def cb_mark_paid(
 
 
 @router.callback_query(F.data.startswith(("sub:undo:", "sub:undo_rem:")))
-async def cb_undo_payment(call: CallbackQuery, db: Database, bot: Bot) -> None:
+async def cb_undo_payment(call: CallbackQuery, db: Database, bot: Bot, state: FSMContext) -> None:
     assert isinstance(call.message, Message) and call.data
     _, action, sub_id, stamp = call.data.split(":")
     try:
@@ -399,6 +413,15 @@ async def cb_undo_payment(call: CallbackQuery, db: Database, bot: Bot) -> None:
     today = space_today(space)
     text = "<i>Отметка об оплате снята</i>\n\n" + format_subscription_card(updated, today)
     markup = subscription_card_kb(updated, today=today)
+    if (
+        action == "undo_rem"
+        and call.message.chat.type == "private"
+        and not _is_digest(call.message)
+        and await state.get_state()
+    ):
+        await _answer_after_commit(call, "Отметка снята")
+        await _dismiss_reminder(db, call.message, "Отметка снята")
+        return
     if action == "undo_rem":
         await _update_reminder_receipt(call, db, updated, text, markup, paid=False)
     else:
@@ -443,7 +466,7 @@ async def cb_snooze(call: CallbackQuery, db: Database, bot: Bot) -> None:
         await call.answer("Платёж уже изменился. Открой его через /list.", show_alert=True)
         return
     confirmation = f"Напомню {label}"
-    await call.answer(confirmation)
+    await _answer_after_commit(call, confirmation)
     await _dismiss_reminder(db, call.message, confirmation)
 
 

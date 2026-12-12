@@ -227,7 +227,7 @@ class ReminderScheduler:
                 or len(format_reminder_digest([*batch, item], today, include_details=not space.is_group).encode("utf-16-le")) > 8192
             ):
                 if not await self._deliver_batch(space, batch, today):
-                    outcome.next_check = now_utc  # try again on the next tick
+                    outcome.next_check = now_utc
                     return outcome
                 outcome.sent += 1
                 batch = []
@@ -235,7 +235,7 @@ class ReminderScheduler:
         if await self._deliver_batch(space, batch, today):
             outcome.sent += 1
         else:
-            outcome.next_check = now_utc  # try again on the next tick
+            outcome.next_check = now_utc
         return outcome
 
     async def _deliver_batch(self, space: Space, batch: list[DueReminderItem], today: date) -> bool:
@@ -319,15 +319,20 @@ class ReminderScheduler:
                     logger.warning("Chat %s no longer exists, deactivating", chat_id)
                     await self._db.update_space(chat_id, is_active=0)
                     return False
-                if thread_id is None or "thread" not in str(exc).lower():
-                    logger.warning("Cannot send reminder in chat %s: %s", chat_id, exc)
-                    return False
-                logger.warning(
-                    "Reminder topic unavailable for chat %s, topic %s", chat_id, thread_id
-                )
-                self._retry_after[chat_id] = monotonic() + 300
+                await self._report_delivery_failure(chat_id, exc)
                 return False
             except TelegramAPIError as exc:
-                logger.warning("Reminder delivery failed for chat %s: %s", chat_id, exc)
+                await self._report_delivery_failure(chat_id, exc)
                 return False
         return False
+
+    async def _report_delivery_failure(self, chat_id: int, exc: TelegramAPIError) -> None:
+        kind = type(exc).__name__
+        logger.warning("Reminder delivery failed for chat %s (%s)", chat_id, kind)
+        self._retry_after[chat_id] = monotonic() + RETRY_FAILED_SPACE.total_seconds()
+        if self._alerts is not None:
+            await self._alerts.send(
+                f"reminder_delivery:{kind}",
+                "не удалось доставить напоминание",
+                f"Чат {chat_id}. Ошибка Telegram: {kind}. Повторю через несколько минут.",
+            )

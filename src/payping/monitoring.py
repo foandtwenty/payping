@@ -46,14 +46,14 @@ class OwnerAlerts:
             await self._bot.send_message(chat_id=self._chat_id, text=text, parse_mode="HTML")
             return True
         except TelegramAPIError as exc:
-            logger.warning("Could not alert the owner: %s", exc)
+            logger.warning("Could not alert the owner (%s)", type(exc).__name__)
         except Exception:
             logger.exception("Could not alert the owner")
         return False
 
     async def error(self, where: str, exc: BaseException) -> bool:
         kind = type(exc).__name__
-        return await self.send(f"error:{where}:{kind}", f"ошибка · {where}", f"{kind}: {exc}")
+        return await self.send(f"error:{where}:{kind}", f"ошибка · {where}", f"{kind}. Подробности в журнале payping.service.")
 
 
 class RunMarker:

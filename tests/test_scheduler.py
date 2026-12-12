@@ -583,3 +583,29 @@ async def test_failed_delivery_keeps_chat_due(db):
     await db.ensure_space(42, "private")
     bot.fail_forbidden = False
     assert await scheduler.run_once(now) == 1
+
+
+async def test_delivery_failure_alerts_owner_and_backs_off(db, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from aiogram.exceptions import TelegramBadRequest
+
+    await _manual_sub(db)
+    clock = [1000.0]
+    monkeypatch.setattr("payping.scheduler.monotonic", lambda: clock[0])
+    bot = FakeBot()
+    send = bot.send_message
+    bot.send_message = AsyncMock(side_effect=TelegramBadRequest(
+        method=SendMessage(chat_id=42, text="private content"), message="private content"
+    ))
+    alerts = AsyncMock()
+    scheduler = ReminderScheduler(bot, db, alerts=alerts)
+    now = datetime(2027, 1, 10, 7, tzinfo=UTC)
+    assert await scheduler.run_once(now) == 0
+    assert await scheduler.run_once(now + timedelta(minutes=1)) == 0
+    assert bot.send_message.await_count == 1
+    assert alerts.send.await_count == 1
+    assert "private content" not in repr(alerts.send.call_args)
+    clock[0] += 300
+    bot.send_message.side_effect = send
+    assert await scheduler.run_once(now + timedelta(minutes=5)) == 1
