@@ -79,7 +79,7 @@ uv run python -m payping
 ```sh
 # на своём компьютере: собрать файлы для сервера
 mkdir -p /tmp/payping-deploy
-cp -r src pyproject.toml README.md deploy/payping.service deploy/install-vps.sh /tmp/payping-deploy/
+cp -r src pyproject.toml uv.lock README.md deploy/payping.service deploy/install-vps.sh /tmp/payping-deploy/
 cp .env /tmp/payping-deploy/payping.env
 scp -r /tmp/payping-deploy my-server:/tmp/
 
@@ -141,7 +141,16 @@ sudo bash deploy/setup-backups.sh
 python3 deploy/backup-sqlite.py --db /var/lib/payping/payping.db --recipient "$PAYPING_BACKUP_RECIPIENT" --out payping-backup.sqlite.age
 ```
 
-Перенеси шифрованную копию за пределы сервера. Для проверки восстановления расшифруй её в отдельный каталог и проверь `PRAGMA integrity_check` через SQLite. Приватный ключ храни отдельно от сервера. Черновики диалогов в копию не входят.
+Перенеси шифрованную копию за пределы сервера. Приватный ключ храни отдельно от сервера. Черновики диалогов в копию не входят.
+
+Проверка восстановления. Скачай копию туда, где лежит приватный ключ, и запусти:
+
+```sh
+scp my-server:/var/backups/payping/payping-20261212-033000.sqlite.age .
+python3 deploy/verify-backup.py --backup payping-20261212-033000.sqlite.age --identity ~/.config/payping/backup-key.txt
+```
+
+Скрипт расшифрует копию во временный каталог, проверит `PRAGMA integrity_check` и наличие таблиц, покажет число чатов, платежей и записей об оплате и удалит расшифрованный файл. Шифрование и восстановление на тестовой базе проверяет `tests/test_backup.py`.
 
 ## Разработка
 
