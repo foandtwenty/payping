@@ -5,9 +5,12 @@ import logging
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
+from aiogram.client.session.middlewares.base import NextRequestMiddlewareType
 from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.fsm.storage.memory import SimpleEventIsolation
 from aiogram.fsm.strategy import FSMStrategy
+from aiogram.methods import AnswerCallbackQuery, TelegramMethod
 from aiogram.types import (
     BotCommand,
     BotCommandScopeAllGroupChats,
@@ -27,24 +30,40 @@ logger = logging.getLogger(__name__)
 
 async def setup_commands(bot: Bot) -> None:
     private_cmds = [
-        BotCommand(command="start", description="Главное меню"),
-        BotCommand(command="add", description="Добавить подписку или платёж"),
-        BotCommand(command="list", description="Список платежей"),
-        BotCommand(command="total", description="Подсчёт общих расходов"),
-        BotCommand(command="settings", description="Часовой пояс, время и валюта"),
-        BotCommand(command="help", description="Справка и быстрый ввод"),
-        BotCommand(command="cancel", description="Отменить текущий шаг"),
+        # /start always sends a new screen, /menu updates the one that is already in the chat.
+        BotCommand(command="menu", description="Главный экран"),
+        BotCommand(command="add", description="Добавить платёж"),
+        BotCommand(command="list", description="Все платежи"),
+        BotCommand(command="total", description="Расходы"),
+        BotCommand(command="settings", description="Напоминания, часовой пояс, валюта"),
+        BotCommand(command="help", description="Как пользоваться"),
+        BotCommand(command="cancel", description="Отменить ввод"),
     ]
     group_cmds = [
-        BotCommand(command="add", description="Добавить платёж в этот чат"),
-        BotCommand(command="list", description="Общий список платежей"),
-        BotCommand(command="total", description="Общие расходы чата"),
-        BotCommand(command="settings", description="Настройки чата и времени"),
-        BotCommand(command="help", description="Справка"),
-        BotCommand(command="cancel", description="Отменить текущий ввод"),
+        BotCommand(command="add", description="Добавить общий платёж"),
+        BotCommand(command="list", description="Все общие платежи"),
+        BotCommand(command="total", description="Общие расходы"),
+        BotCommand(command="settings", description="Напоминания, права, валюта"),
+        BotCommand(command="help", description="Как пользоваться"),
+        BotCommand(command="cancel", description="Отменить ввод"),
     ]
     await bot.set_my_commands(private_cmds, scope=BotCommandScopeAllPrivateChats())
     await bot.set_my_commands(group_cmds, scope=BotCommandScopeAllGroupChats())
+
+
+async def ignore_late_answers(
+    make_request: NextRequestMiddlewareType, bot: Bot, method: TelegramMethod
+) -> object:
+    """A button pressed while the bot was restarting can no longer be answered.
+
+    What it does has already happened by then, so this is not an error.
+    """
+    try:
+        return await make_request(bot, method)
+    except TelegramBadRequest as exc:
+        if isinstance(method, AnswerCallbackQuery) and "query is too old" in str(exc).lower():
+            return True
+        raise
 
 
 async def main() -> None:
@@ -59,8 +78,10 @@ async def main() -> None:
 
     bot = Bot(
         token=settings.bot_token,
-        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+        # A link in a note must not unfold a preview larger than the screen itself.
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML, link_preview_is_disabled=True),
     )
+    bot.session.middleware(ignore_late_answers)
     fx_service = FxRatesService(db)
     alerts = OwnerAlerts(bot, settings.owner_chat_id)
     run_marker = RunMarker(settings.state_dir / "payping.running")
@@ -68,6 +89,8 @@ async def main() -> None:
         bot=bot,
         db=db,
         interval_seconds=settings.scheduler_interval_seconds,
+        fx_service=fx_service,
+        bot_name=settings.bot_display_name,
         alerts=alerts,
         heartbeat_path=settings.state_dir / "scheduler.heartbeat",
     )

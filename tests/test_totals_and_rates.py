@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import csv
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time
 from io import StringIO
 
 from payping.export import build_subscriptions_csv, build_subscriptions_ics
@@ -53,8 +53,12 @@ def test_csv_exports_user_fields_as_text() -> None:
     assert row["Название"] == "'" + sub.name
     assert row["Способ оплаты"] == "'" + sub.payment_method
     assert row["Заметка"] == "'" + sub.note
-    assert row["Сумма"] == "100.50"
+    assert row["Сумма"] == "100,50" and row["Статус"] == "Активен"
     assert plain_row["Название"] == plain.name
+    plain.is_paused = plain.is_settled = True
+    payload = build_subscriptions_csv([plain]).decode("utf-8-sig")
+    (settled_row,) = csv.DictReader(StringIO(payload, newline=""), delimiter=";")
+    assert settled_row["Статус"] == "Оплачен"
 
 
 def test_ics_clamps_month_end_and_changes_price_after_inclusive_promo() -> None:
@@ -78,8 +82,17 @@ def test_ics_clamps_month_end_and_changes_price_after_inclusive_promo() -> None:
     assert "UID:payping-sub-1-1@payping.bot\r\n" in regular
     for event in (promo, regular):
         assert "Строка 1\\nСтрока 2" in event
-        assert "TRIGGER:-P2D\r\n" in event
-        assert "TRIGGER:-PT0M\r\n" in event
+        # The calendar rings at the time of the bot's reminders, 10:00 unless it was changed.
+        assert "TRIGGER:-P1DT14H\r\n" in event
+        assert "TRIGGER:PT10H\r\n" in event
+        assert "TRANSP:TRANSPARENT\r\n" in event
+    for at, first, last in (
+        (time(9, 30), "-P1DT14H30M", "PT9H30M"),
+        (time(0, 0), "-P2D", "PT0M"),
+        (time(0, 5), "-P1DT23H55M", "PT5M"),
+    ):
+        calendar = build_subscriptions_ics([sub], remind_at=at).decode()
+        assert f"TRIGGER:{first}\r\n" in calendar and f"TRIGGER:{last}\r\n" in calendar
 
 
 def test_ics_preserves_leap_day_anchor_and_custom_monthly_intervals() -> None:
@@ -170,6 +183,30 @@ async def test_rate_outage_single_fetch_fallback_and_stale_cache(db):
     service._fetch_live_rates = AsyncMock(return_value=None)
     assert await service.get_rates() == old
     assert await service.get_rates() == old
+    service._fetch_live_rates.assert_awaited_once()
+
+
+async def test_rates_in_use_are_renewed_before_they_expire(db):
+    from datetime import timedelta
+    from unittest.mock import AsyncMock
+
+    from payping.rates import FxRatesService
+
+    def rates(hours_ago):
+        return FxRatesSnapshot(
+            "USD", {"USD": 1.0, "RUB": 90.0}, datetime.now(UTC) - timedelta(hours=hours_ago)
+        )
+
+    old, new = rates(23.5), rates(0)
+    await db.save_fx_rates(old)
+    service = FxRatesService(db)
+    service._fetch_live_rates = AsyncMock(return_value=new)
+    await service.refresh_ahead()  # Nobody needs the rates yet.
+    assert await service.get_rates() == old
+    service._fetch_live_rates.assert_not_awaited()
+    await service.refresh_ahead()
+    await service.refresh_ahead()
+    assert await service.get_rates() == new
     service._fetch_live_rates.assert_awaited_once()
 
 

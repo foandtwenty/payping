@@ -2,17 +2,28 @@
 
 from collections.abc import Awaitable, Callable
 from datetime import date
-from time import time
+from time import monotonic, time
 from typing import Any
 
 from aiogram.types import CallbackQuery, Message
 
-from payping.handlers.helpers import render_panel, topic_id, try_delete_user_message
+from payping.handlers.helpers import (
+    render_panel,
+    show_home,
+    topic_id,
+    try_delete_user_message,
+)
+from payping.keyboards import way_out_kb
 from payping.models import CURRENCIES, TIMEZONE_PRESETS, is_valid_period
 from payping.permissions import can_edit_space, can_manage_settings
 
-STALE = "Эта кнопка устарела. Открой /list, /settings или начни добавление через /add."
+STALE = "Эта кнопка устарела. Отправь /start — открою свежий экран."
+FORM_CLOSED = "Этот черновик уже закрыт. Открываю главный экран."
 Handler = Callable[[Any, dict[str, Any]], Awaitable[Any]]
+
+# A second tap on the same button this many seconds after the first was handled is accidental.
+DOUBLE_TAP = 2
+_last_taps: dict[int, tuple[float, tuple[int, int, str], int | None]] = {}
 
 
 def expired(draft: dict[str, Any]) -> bool:
@@ -42,7 +53,7 @@ def valid_callback(value: str) -> bool:
         args = parts[3:]
         if action in {"undo", "undo_rem"}:
             return len(args) == 1 and len(args[0]) == 20 and args[0].isdecimal()
-        if action in {"paid", "paid_rem"}:
+        if action in {"paid", "paid_rem", "later"}:
             return len(args) == 1 and _occurrence(args[0])
         if action == "snz":
             return len(args) == 2 and args[0] in {"3h", "1d"} and _occurrence(args[1])
@@ -54,13 +65,8 @@ def valid_callback(value: str) -> bool:
             return len(args) == 1 and _method_token(args[0])
         if action == "erem":
             return len(args) == 1 and args[0].isdecimal() and int(args[0]) <= 365
-        if action == "ecur":
-            return (
-                len(args) == 2
-                and args[0].isdecimal()
-                and 0 < int(args[0]) <= 10_000_000_000
-                and args[1] in CURRENCIES
-            )
+        if action == "clear":
+            return len(args) == 1 and args[0] in {"method", "note", "promo", "promo_amount"}
         if action == "edit":
             return len(args) == 1 and args[0] in {
                 "name",
@@ -157,6 +163,9 @@ def valid_callback(value: str) -> bool:
         "nav:total",
         "set:tz",
         "set:tz_custom",
+        "set:remind",
+        "set:remind:home",
+        "set:remind:separate",
         "set:time",
         "set:time_custom",
         "set:cur",
@@ -171,6 +180,8 @@ def valid_callback(value: str) -> bool:
         "set:topic:off",
         "add:start",
         "add:cancel",
+        "add:skip",
+        "add:clear",
         "add:date:today",
         "add:date:tomorrow",
         "add:date:d1",
@@ -178,41 +189,81 @@ def valid_callback(value: str) -> bool:
     }
 
 
+def _is_double_tap(call: CallbackQuery, message: Message, shown: bool) -> bool:
+    """Whether the first tap on this button has just been handled and changed the screen."""
+    previous = _last_taps.get(call.from_user.id)
+    return (
+        previous is not None
+        and monotonic() - previous[0] < DOUBLE_TAP
+        and previous[1] == (message.chat.id, message.message_id, call.data)
+        and (not shown or previous[2] == message.edit_date)
+    )
+
+
+async def _remember_tap(handler: Handler, call: CallbackQuery, data: dict[str, Any]) -> Any:
+    message = call.message
+    assert isinstance(message, Message)
+    result = await handler(call, data)
+    now = monotonic()
+    for user_id, (at, _, _) in list(_last_taps.items()):
+        if now - at >= DOUBLE_TAP:
+            del _last_taps[user_id]
+    tap = (message.chat.id, message.message_id, call.data or "")
+    _last_taps[call.from_user.id] = (now, tap, message.edit_date)
+    return result
+
+
+async def _close_form(call: CallbackQuery, data: dict[str, Any], text: str) -> None:
+    """The form on the screen is gone: open the main screen instead of leaving dead buttons."""
+    await data["state"].clear()
+    await call.answer(text, show_alert=True)
+    await show_home(data["db"], call, data["settings"].bot_display_name, data["fx_service"])
+
+
 async def guard_callback(handler: Handler, call: CallbackQuery, data: dict[str, Any]) -> Any:
     message, value = call.message, call.data or ""
-    if (
-        not isinstance(message, Message)
-        or not valid_callback(value)
-        or not message.reply_markup
-        or not any(
-            button.callback_data == value
-            for row in message.reply_markup.inline_keyboard
-            for button in row
-        )
-    ):
+    if not isinstance(message, Message):
         await call.answer(STALE, show_alert=True)
-        return
+        return None
+    shown = bool(message.reply_markup) and any(
+        button.callback_data == value
+        for row in message.reply_markup.inline_keyboard
+        for button in row
+    )
+    if _is_double_tap(call, message, shown):
+        await call.answer()
+        return None
+    if not shown or not valid_callback(value):
+        await call.answer(STALE, show_alert=True)
+        return None
     state = data["state"]
-    if (value.startswith("add:") and value != "add:start") or value.startswith(("sub:ecur:", "sub:method:")):
-        if message.chat.type != "private":
-            screen = await data["db"].get_screen(message.chat.id, topic_id(message))
-            if screen != (message.message_id, call.from_user.id):
-                await call.answer(STALE, show_alert=True)
-                return
-        draft = await state.get_data()
-        if draft.get("panel_id") != message.message_id or (
-            value.startswith("add:")
-            and (
-                data.get("raw_state") != "AddSubStates:card"
-                or value not in draft.get("panel_buttons", ())
-            )
+    if (value.startswith("add:") and value != "add:start") or value.startswith(
+        ("sub:method:", "sub:clear:")
+    ):
+        screen = await data["db"].get_screen(message.chat.id, topic_id(message))
+        on_screen = screen is not None and screen.message_id == message.message_id
+        if message.chat.type != "private" and (
+            not on_screen or screen.owner_id != call.from_user.id
         ):
+            someone_else = on_screen and screen.owner_id is not None
+            text = "Этот черновик заполняет другой участник." if someone_else else STALE
+            await call.answer(text, show_alert=True)
+            return None
+        draft = await state.get_data()
+        in_card = data.get("raw_state") == "AddSubStates:card"
+        if (
+            draft.get("panel_id") != message.message_id
+            or (value.startswith("add:") and not in_card)
+            or expired(draft)
+        ):
+            if on_screen and not (in_card and not expired(draft)):
+                await _close_form(call, data, FORM_CLOSED)
+            else:
+                await call.answer(STALE, show_alert=True)
+            return None
+        if value.startswith("add:") and value not in draft.get("panel_buttons", ()):
             await call.answer(STALE, show_alert=True)
-            return
-        if expired(draft):
-            await state.clear()
-            await call.answer(STALE, show_alert=True)
-            return
+            return None
         if value.startswith("add:") and value != "add:cancel":
             target = await data["db"].get_space(draft.get("target_chat_id"))
             if (
@@ -221,88 +272,81 @@ async def guard_callback(handler: Handler, call: CallbackQuery, data: dict[str, 
                 or (message.chat.type != "private" and target.chat_id != message.chat.id)
                 or not await can_edit_space(data["bot"], target, call.from_user.id)
             ):
-                await state.clear()
-                await call.answer("Нет доступа к этому чату.", show_alert=True)
-                return
+                await _close_form(call, data, "Нет доступа к этому чату.")
+                return None
             data["add_space"] = target
     elif value.startswith(("sub:snz:", "sub:paid_rem:", "sub:undo_rem:")):
         # Actions on a separate reminder leave the current form in place.
-        return await handler(call, data)
+        pass
     elif value.startswith(("nav:", "set:", "sub:", "add:start")):
+        data["suggested_name"] = (await state.get_data()).get("suggested_name", "")
         await state.clear()
-    return await handler(call, data)
+    return await _remember_tap(handler, call, data)
 
 
 async def guard_message(handler: Handler, message: Message, data: dict[str, Any]) -> Any:
     state = data.get("state")
     if state is None:
         return await handler(message, data)
-    if "command" in data:
-        if data["command"].command != "cancel":
-            await state.clear()
+    if "command" in data or "typed_words" in data:
+        await state.clear()
         result = await handler(message, data)
         await try_delete_user_message(message)
         return result
+    raw_state = data.get("raw_state") or ""
     if (
-        data.get("raw_state")
-        and not (message.text or "").startswith("/")
-        and not (message.migrate_to_chat_id or message.migrate_from_chat_id)
+        not raw_state
+        or (message.text or "").startswith("/")
+        or message.migrate_to_chat_id
+        or message.migrate_from_chat_id
     ):
-        draft = await state.get_data()
+        return await handler(message, data)
+
+    draft = await state.get_data()
+    if message.chat.type != "private":
         reply = message.reply_to_message
-        if reply and reply.message_id not in {draft.get("reply_id"), draft.get("panel_id")}:
-            return
-        if message.chat.type != "private":
-            screen = await data["db"].get_screen(message.chat.id, topic_id(message))
-            if (
-                not reply
-                or not message.from_user
-                or screen != (reply.message_id, message.from_user.id)
-            ):
-                return
-        if expired(draft):
-            await state.clear()
-            await render_panel(
-                data["db"],
-                message,
-                None,
-                "Прошли сутки без ответа. Начни заново через /add, /list или /settings.",
-            )
-            return
-        raw_state = data.get("raw_state") or ""
-        check_access = (
-            can_manage_settings if raw_state.startswith("SettingsStates:") else can_edit_space
-        )
-        chat_id = draft.get("target_chat_id", message.chat.id)
-        space = await data["db"].get_space(chat_id)
+        screen = await data["db"].get_screen(message.chat.id, topic_id(message))
         if (
-            not space
-            or not space.is_active
+            not reply
             or not message.from_user
-            or message.sender_chat
-            or (message.chat.type != "private" and chat_id != message.chat.id)
-            or draft.get("edit_chat_id", message.chat.id) != message.chat.id
-            or not await check_access(data["bot"], space, message.from_user.id)
+            or screen is None
+            or (screen.message_id, screen.owner_id) != (reply.message_id, message.from_user.id)
         ):
-            await state.clear()
-            await render_panel(
-                data["db"], message, None, "Доступ к платежу изменился. Открой список через /list."
-            )
-            return
-        if data.get("raw_state") == "AddSubStates:card":
-            data["add_space"] = space
-        if "edit_version" in draft:
-            sub = await data["db"].get_subscription(draft["edit_sub_id"])
-            if (
-                not sub
-                or sub.is_archived
-                or sub.chat_id != chat_id
-                or sub.updated_at != draft["edit_version"]
-            ):
-                await state.clear()
-                await render_panel(
-                    data["db"], message, None, "Платёж уже изменился. Открой его через /list."
-                )
-                return
-            data["edit_sub"] = sub
+            return None
+
+    async def close(text: str) -> None:
+        await state.clear()
+        await render_panel(data["db"], message, None, text, reply_markup=way_out_kb())
+        await try_delete_user_message(message)
+
+    if expired(draft):
+        await close("<b>Прошли сутки без ответа.</b> Начни, пожалуйста, заново.")
+        return None
+    check_access = can_manage_settings if raw_state.startswith("SettingsStates:") else can_edit_space
+    chat_id = draft.get("target_chat_id", message.chat.id)
+    space = await data["db"].get_space(chat_id)
+    if (
+        not space
+        or not space.is_active
+        or not message.from_user
+        or message.sender_chat
+        or (message.chat.type != "private" and chat_id != message.chat.id)
+        or draft.get("edit_chat_id", message.chat.id) != message.chat.id
+        or not await check_access(data["bot"], space, message.from_user.id)
+    ):
+        await close("<b>Доступ изменился.</b> Менять платежи этого чата сейчас нельзя.")
+        return None
+    if raw_state == "AddSubStates:card":
+        data["add_space"] = space
+    if "edit_version" in draft:
+        sub = await data["db"].get_subscription(draft["edit_sub_id"])
+        if (
+            not sub
+            or sub.is_archived
+            or sub.chat_id != chat_id
+            or sub.updated_at != draft["edit_version"]
+        ):
+            await close("<b>Платёж уже изменился.</b> Открой его заново.")
+            return None
+        data["edit_sub"] = sub
     return await handler(message, data)

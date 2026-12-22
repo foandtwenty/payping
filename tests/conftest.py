@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import aiohttp
 import pytest
 from aiogram import Dispatcher
 from aiogram.fsm.storage.memory import SimpleEventIsolation
@@ -7,6 +8,16 @@ from aiogram.fsm.strategy import FSMStrategy
 
 from payping.db import Database
 from payping.handlers import register_routers
+
+
+@pytest.fixture(autouse=True)
+def no_live_rates(monkeypatch):
+    """Exchange rates never come from the network in tests."""
+
+    def offline(**kwargs):
+        raise aiohttp.ClientError("offline")
+
+    monkeypatch.setattr("payping.rates.aiohttp.ClientSession", offline)
 
 
 @pytest.fixture(scope="session")

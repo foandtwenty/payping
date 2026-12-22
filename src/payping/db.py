@@ -14,7 +14,16 @@ from weakref import WeakValueDictionary
 import aiosqlite
 
 from payping.dates import advance_billing_date
-from payping.models import FxRatesSnapshot, SnoozedReminder, Space, Subscription, validated_rates
+from payping.models import (
+    FxRatesSnapshot,
+    ReminderMessage,
+    ReminderState,
+    Screen,
+    SnoozedReminder,
+    Space,
+    Subscription,
+    validated_rates,
+)
 from payping.parsing import parse_payment_method
 
 SCHEMA_SQL = """
@@ -101,6 +110,13 @@ CREATE TABLE IF NOT EXISTS screens (
     PRIMARY KEY (chat_id, topic_id)
 );
 
+CREATE TABLE IF NOT EXISTS reminder_messages (
+    chat_id INTEGER PRIMARY KEY,
+    message_id INTEGER NOT NULL,
+    sent_at_utc TEXT NOT NULL,
+    content TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS dialogs (
     storage_key TEXT PRIMARY KEY,
     state TEXT,
@@ -165,8 +181,41 @@ SCHEDULE_STATEMENTS = (
 )
 
 
+# A paid one-off payment is stored as paused, but for the user it is done.
+IS_SETTLED = """(
+    is_paused = 1 AND billing_period = 'once' AND EXISTS (
+        SELECT 1 FROM payment_history h
+        WHERE h.subscription_id = subscriptions.id
+          AND h.paid_for_date = subscriptions.next_billing_date
+    )
+) AS is_settled"""
+SUB_COLUMNS = f"subscriptions.*, {IS_SETTLED}"
+
+# Columns added after the first release: table, name, definition.
+ADDED_COLUMNS = (
+    ("subscriptions", "is_archived", "INTEGER NOT NULL DEFAULT 0"),
+    ("subscriptions", "manual_payment", "INTEGER NOT NULL DEFAULT 0"),
+    ("subscriptions", "archived_was_paused", "INTEGER NOT NULL DEFAULT 0"),
+    ("spaces", "next_check_utc", "TEXT"),
+    ("spaces", "check_gen", "INTEGER NOT NULL DEFAULT 0"),
+    ("spaces", "reminder_mode", "TEXT"),
+    ("screens", "anchor_id", "INTEGER"),
+    ("screens", "is_static", "INTEGER NOT NULL DEFAULT 0"),
+    ("screens", "sent_at_utc", "TEXT"),
+    ("screens", "shown_at_utc", "TEXT"),
+)
+
+
 def _now_iso() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def _utc_iso(moment: datetime | None) -> str | None:
+    return moment.astimezone(UTC).isoformat() if moment else None
+
+
+def _moment(value: str | None) -> datetime | None:
+    return datetime.fromisoformat(value) if value else None
 
 
 def _row_to_space(row: aiosqlite.Row) -> Space:
@@ -184,6 +233,18 @@ def _row_to_space(row: aiosqlite.Row) -> Space:
         invite_token=row["invite_token"],
         created_at=row["created_at"],
         updated_at=row["updated_at"],
+        reminder_mode=row["reminder_mode"],
+    )
+
+
+def _row_to_screen(row: aiosqlite.Row) -> Screen:
+    return Screen(
+        message_id=row["message_id"],
+        owner_id=row["owner_id"],
+        anchor_id=row["anchor_id"],
+        is_static=bool(row["is_static"]),
+        sent_at=_moment(row["sent_at_utc"]),
+        shown_at=_moment(row["shown_at_utc"]),
     )
 
 
@@ -210,6 +271,8 @@ def _row_to_sub(row: aiosqlite.Row) -> Subscription:
         is_archived=bool(row["is_archived"]),
         manual_payment=bool(row["manual_payment"]),
         archived_was_paused=bool(row["archived_was_paused"]),
+        # "in row" would look through the values, not the column names.
+        is_settled="is_settled" in row.keys() and bool(row["is_settled"]),  # noqa: SIM118
         created_at=row["created_at"],
         updated_at=row["updated_at"],
     )
@@ -233,21 +296,15 @@ class Database:
         self._conn.row_factory = aiosqlite.Row
         await self._conn.executescript(SCHEMA_SQL)
         async with self._transaction() as conn:
-            async with conn.execute("PRAGMA table_info(subscriptions)") as cursor:
-                columns = {row["name"] for row in await cursor.fetchall()}
-            for column in ("is_archived", "manual_payment", "archived_was_paused"):
+            for table, column, definition in ADDED_COLUMNS:
+                async with conn.execute(f"PRAGMA table_info({table})") as cursor:
+                    columns = {row["name"] for row in await cursor.fetchall()}
                 if column not in columns:
-                    await conn.execute(
-                        f"ALTER TABLE subscriptions ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
-                    )
-            async with conn.execute("PRAGMA table_info(spaces)") as cursor:
-                space_columns = {row["name"] for row in await cursor.fetchall()}
-            if "next_check_utc" not in space_columns:
-                await conn.execute("ALTER TABLE spaces ADD COLUMN next_check_utc TEXT")
-            if "check_gen" not in space_columns:
-                await conn.execute(
-                    "ALTER TABLE spaces ADD COLUMN check_gen INTEGER NOT NULL DEFAULT 0"
-                )
+                    await conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+            # Earlier releases kept the person's name as the title of their private chat.
+            await conn.execute(
+                "UPDATE spaces SET title = '' WHERE chat_type = 'private' AND title != ''"
+            )
             for statement in SCHEDULE_STATEMENTS:
                 await conn.execute(statement)
             await conn.execute("""
@@ -265,22 +322,106 @@ class Database:
             lock = self._screen_locks[key] = asyncio.Lock()
         return lock
 
-    async def get_screen(self, chat_id: int, topic_id: int) -> tuple[int, int | None] | None:
+    async def get_screen(self, chat_id: int, topic_id: int) -> Screen | None:
         async with self.conn.execute(
-            "SELECT message_id, owner_id FROM screens WHERE chat_id=? AND topic_id=?",
-            (chat_id, topic_id),
+            "SELECT * FROM screens WHERE chat_id=? AND topic_id=?", (chat_id, topic_id)
         ) as cursor:
             row = await cursor.fetchone()
-            return (row["message_id"], row["owner_id"]) if row else None
+            return _row_to_screen(row) if row else None
 
-    async def save_screen(
-        self, chat_id: int, topic_id: int, message_id: int, owner_id: int | None
-    ) -> None:
+    async def list_screens(self, chat_id: int) -> list[tuple[int, Screen]]:
+        async with self.conn.execute(
+            "SELECT * FROM screens WHERE chat_id=? ORDER BY topic_id", (chat_id,)
+        ) as cursor:
+            return [(row["topic_id"], _row_to_screen(row)) for row in await cursor.fetchall()]
+
+    async def save_screen(self, chat_id: int, topic_id: int, screen: Screen) -> None:
         await self.conn.execute(
-            """INSERT INTO screens(chat_id, topic_id, message_id, owner_id) VALUES (?,?,?,?)
-               ON CONFLICT(chat_id,topic_id) DO UPDATE SET
-                 message_id=excluded.message_id, owner_id=excluded.owner_id""",
-            (chat_id, topic_id, message_id, owner_id),
+            """INSERT OR REPLACE INTO screens
+               (chat_id, topic_id, message_id, owner_id, anchor_id, is_static,
+                sent_at_utc, shown_at_utc)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            (
+                chat_id,
+                topic_id,
+                screen.message_id,
+                screen.owner_id,
+                screen.anchor_id,
+                int(screen.is_static),
+                _utc_iso(screen.sent_at),
+                _utc_iso(screen.shown_at),
+            ),
+        )
+
+    async def outdate_screens(self, chat_id: int, idle_since: datetime) -> None:
+        """Have the scheduler renew the screens nobody has used since ``idle_since``."""
+        async with self._transaction() as conn:
+            await conn.execute(
+                """UPDATE screens SET shown_at_utc = NULL
+                   WHERE chat_id = ? AND is_static = 0 AND shown_at_utc <= ?""",
+                (chat_id, _utc_iso(idle_since)),
+            )
+            await conn.execute(
+                """UPDATE spaces SET next_check_utc = NULL, check_gen = check_gen + 1
+                   WHERE chat_id = ?""",
+                (chat_id,),
+            )
+
+    async def forget_screen(self, chat_id: int, topic_id: int, message_id: int) -> None:
+        await self.conn.execute(
+            "DELETE FROM screens WHERE chat_id=? AND topic_id=? AND message_id=?",
+            (chat_id, topic_id, message_id),
+        )
+
+    async def get_reminder_message(self, chat_id: int) -> ReminderMessage | None:
+        async with self.conn.execute(
+            "SELECT * FROM reminder_messages WHERE chat_id=?", (chat_id,)
+        ) as cursor:
+            row = await cursor.fetchone()
+        if row is None:
+            return None
+        return ReminderMessage(
+            chat_id=row["chat_id"],
+            message_id=row["message_id"],
+            sent_at=datetime.fromisoformat(row["sent_at_utc"]),
+            content=row["content"],
+        )
+
+    async def save_reminder_message(self, reminder: ReminderMessage) -> None:
+        await self.conn.execute(
+            """INSERT OR REPLACE INTO reminder_messages
+               (chat_id, message_id, sent_at_utc, content) VALUES (?,?,?,?)""",
+            (
+                reminder.chat_id,
+                reminder.message_id,
+                _utc_iso(reminder.sent_at),
+                reminder.content,
+            ),
+        )
+
+    async def forget_reminder_message(self, chat_id: int, message_id: int) -> None:
+        await self.conn.execute(
+            "DELETE FROM reminder_messages WHERE chat_id=? AND message_id=?", (chat_id, message_id)
+        )
+
+    async def open_form_until(self, chat_id: int, now: datetime) -> datetime | None:
+        """When an unfinished form in the chat expires; until then the screen must keep it."""
+        async with self.conn.execute(
+            """SELECT MAX(expires_at) FROM dialogs
+               WHERE state IS NOT NULL AND expires_at > ?
+                 AND NOT COALESCE(json_extract(data, '$.optional'), 0)
+                 AND json_extract(storage_key, '$.chat_id') = ?""",
+            (int(now.timestamp()), chat_id),
+        ) as cursor:
+            (expires_at,) = await cursor.fetchone()
+        return datetime.fromtimestamp(expires_at, UTC) if expires_at else None
+
+    async def forget_optional_questions(self, chat_id: int) -> None:
+        """Called when another screen replaces a question that needed no answer."""
+        await self.conn.execute(
+            """DELETE FROM dialogs WHERE json_extract(data, '$.optional')
+               AND json_extract(storage_key, '$.chat_id') = ?""",
+            (chat_id,),
         )
 
     async def prune_dialogs(self, now: int) -> None:
@@ -400,11 +541,17 @@ class Database:
 
     async def list_due_spaces(self, now_utc: datetime) -> list[tuple[Space, int]]:
         """Active chats whose next scheduler check has come, with their change counter."""
+        now = now_utc.astimezone(UTC).isoformat()
         async with self.conn.execute(
             """SELECT * FROM spaces
-               WHERE is_active = 1 AND (next_check_utc IS NULL OR next_check_utc <= ?)
+               WHERE is_active = 1 AND (
+                   next_check_utc IS NULL OR next_check_utc <= ?
+                   OR EXISTS (SELECT 1 FROM snoozed_reminders z
+                              WHERE z.chat_id = spaces.chat_id AND z.fired = 0
+                                AND z.fire_at_utc <= ?)
+               )
                ORDER BY next_check_utc IS NOT NULL, next_check_utc""",
-            (now_utc.astimezone(UTC).isoformat(),),
+            (now, now),
         ) as cur:
             return [(_row_to_space(r), int(r["check_gen"])) for r in await cur.fetchall()]
 
@@ -426,6 +573,7 @@ class Database:
             "base_currency",
             "group_edit_policy",
             "is_active",
+            "reminder_mode",
         }
         updates = {k: v for k, v in fields.items() if k in allowed}
         if not updates:
@@ -458,7 +606,8 @@ class Database:
                     f"UPDATE {table} SET chat_id=? WHERE chat_id=?", (new_chat_id, old_chat_id)
                 )
             # Message ids of the old group are meaningless after migration.
-            await conn.execute("DELETE FROM screens WHERE chat_id=?", (old_chat_id,))
+            for table in ("screens", "reminder_messages"):
+                await conn.execute(f"DELETE FROM {table} WHERE chat_id=?", (old_chat_id,))
             if destination is not None:
                 await conn.execute("DELETE FROM spaces WHERE chat_id=?", (old_chat_id,))
                 await conn.execute(
@@ -500,9 +649,8 @@ class Database:
         """
         async with self._transaction() as conn:
             # Subscriptions, reminders, snoozes and payment history go with the chat.
-            await conn.execute("DELETE FROM spaces WHERE chat_id = ?", (user_id,))
-            await conn.execute("DELETE FROM snoozed_reminders WHERE chat_id = ?", (user_id,))
-            await conn.execute("DELETE FROM screens WHERE chat_id = ?", (user_id,))
+            for table in ("spaces", "snoozed_reminders", "screens", "reminder_messages"):
+                await conn.execute(f"DELETE FROM {table} WHERE chat_id = ?", (user_id,))
             await conn.execute(
                 "UPDATE screens SET owner_id = NULL WHERE owner_id = ?", (user_id,)
             )
@@ -586,15 +734,15 @@ class Database:
 
     async def get_subscription(self, sub_id: int) -> Subscription | None:
         async with self.conn.execute(
-            "SELECT * FROM subscriptions WHERE id = ?", (sub_id,)
+            f"SELECT {SUB_COLUMNS} FROM subscriptions WHERE id = ?", (sub_id,)
         ) as cur:
             row = await cur.fetchone()
             return _row_to_sub(row) if row else None
 
     async def list_subscriptions(self, chat_id: int, *, archived: bool = False) -> list[Subscription]:
         async with self.conn.execute(
-            """
-            SELECT * FROM subscriptions
+            f"""
+            SELECT {SUB_COLUMNS} FROM subscriptions
             WHERE chat_id = ? AND is_archived = ?
             ORDER BY is_paused ASC, next_billing_date ASC, id ASC
             """,
@@ -683,7 +831,7 @@ class Database:
             condition += " AND chat_id = ? AND updated_at = ?"
             params.extend((expected.chat_id, expected.updated_at))
         async with self.conn.execute(
-            f"UPDATE subscriptions SET {cols} WHERE {condition} RETURNING *", params
+            f"UPDATE subscriptions SET {cols} WHERE {condition} RETURNING *, {IS_SETTLED}", params
         ) as cur:
             row = await cur.fetchone()
             return _row_to_sub(row) if row else None
@@ -771,27 +919,39 @@ class Database:
         ) as cur:
             return {row[0] for row in await cur.fetchall()}
 
-    async def reminders_sent_for_day(
-        self, chat_id: int, today: date
-    ) -> set[tuple[int, str, int, str]]:
+    async def reminder_state(self, chat_id: int) -> ReminderState:
+        """What the chat was already told about its payments, and what it asked to repeat."""
+        state = ReminderState()
         async with self.conn.execute(
             """SELECT r.subscription_id, r.billing_date, r.days_before, r.kind
                FROM subscriptions s JOIN sent_reminders r ON r.subscription_id=s.id
-               WHERE s.chat_id=? AND r.billing_date >= date(?, '-60 days')
-                 AND r.billing_date <= date(?, '+365 days')
-                 AND julianday(r.billing_date) - julianday(?) = r.days_before""",
-            (chat_id, today.isoformat(), today.isoformat(), today.isoformat()),
+                AND r.billing_date IN (s.next_billing_date, s.promo_end_date)
+               WHERE s.chat_id=?""",
+            (chat_id,),
         ) as cur:
-            return {tuple(row) for row in await cur.fetchall()}
+            state.sent = {tuple(row) for row in await cur.fetchall()}
+        async with self.conn.execute(
+            """SELECT subscription_id, fire_at_utc FROM snoozed_reminders
+               WHERE chat_id=? AND fired=0""",
+            (chat_id,),
+        ) as cur:
+            state.snoozed = {
+                row["subscription_id"]: datetime.fromisoformat(row["fire_at_utc"])
+                for row in await cur.fetchall()
+            }
+        return state
 
-    async def list_due_snoozes(self, now_utc: datetime) -> list[SnoozedReminder]:
+    async def list_due_snoozes(
+        self, now_utc: datetime, chat_id: int | None = None
+    ) -> list[SnoozedReminder]:
+        """Repeats whose time has come, in one chat or in all of them."""
         async with self.conn.execute(
             """
             SELECT * FROM snoozed_reminders
-            WHERE fired = 0 AND fire_at_utc <= ?
-            ORDER BY fire_at_utc ASC
+            WHERE fired = 0 AND fire_at_utc <= ? AND (? IS NULL OR chat_id = ?)
+            ORDER BY fire_at_utc ASC, id ASC
             """,
-            (now_utc.astimezone(UTC).isoformat(),),
+            (now_utc.astimezone(UTC).isoformat(), chat_id, chat_id),
         ) as cur:
             rows = await cur.fetchall()
             return [
@@ -805,14 +965,14 @@ class Database:
                 for r in rows
             ]
 
-    async def pending_snooze_subscription(self, snooze: SnoozedReminder) -> Subscription | None:
-        async with self.conn.execute(
-            """SELECT s.* FROM subscriptions s JOIN snoozed_reminders r ON r.subscription_id=s.id
-               WHERE r.id=? AND r.fired=0 AND s.chat_id=r.chat_id AND r.chat_id=? AND s.is_paused=0 AND s.is_archived=0""",
-            (snooze.id, snooze.chat_id),
-        ) as cur:
-            row = await cur.fetchone()
-            return _row_to_sub(row) if row else None
+    async def drop_snoozes_of_inactive_chats(self, now_utc: datetime) -> None:
+        """A chat that blocked the bot must not get an old repeat when it comes back."""
+        await self.conn.execute(
+            """UPDATE snoozed_reminders SET fired = 1
+               WHERE fired = 0 AND fire_at_utc <= ?
+                 AND chat_id IN (SELECT chat_id FROM spaces WHERE is_active = 0)""",
+            (now_utc.astimezone(UTC).isoformat(),),
+        )
 
     async def mark_snooze_fired(self, snooze_id: int, delivered_at: datetime | None = None) -> None:
         await self.conn.execute(
@@ -826,6 +986,15 @@ class Database:
             (sub_id, due.isoformat()),
         ) as cur:
             return await cur.fetchone() is not None
+
+    async def paid_date(self, sub_id: int, paid_at: str) -> date | None:
+        """The date covered by the payment marked at ``paid_at``, unless the mark was removed."""
+        async with self.conn.execute(
+            "SELECT paid_for_date FROM payment_history WHERE subscription_id=? AND paid_at_utc=?",
+            (sub_id, paid_at),
+        ) as cur:
+            row = await cur.fetchone()
+        return date.fromisoformat(row[0]) if row else None
 
     async def pay_subscription(self, sub: Subscription, user_id: int) -> Subscription | None:
         next_date = advance_billing_date(sub.next_billing_date, sub.billing_period, sub.anchor_day)
@@ -862,7 +1031,9 @@ class Database:
                     paid_at,
                 ),
             )
-        return _row_to_sub(row)
+        paid = _row_to_sub(row)
+        paid.is_settled = not paid.is_recurring
+        return paid
 
     async def undo_payment(
         self, sub_id: int, chat_id: int, user_id: int, paid_at: str

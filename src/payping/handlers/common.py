@@ -13,19 +13,24 @@ from payping.db import Database
 from payping.formatting import esc, format_help_text
 from payping.handlers.add_flow import start_add_card
 from payping.handlers.helpers import (
+    Words,
     ensure_chat_space,
     get_bot_username,
-    home_screen,
     render_panel,
     render_screen,
     safe_edit_or_send,
+    show_home,
 )
-from payping.keyboards import help_kb, main_menu_kb
+from payping.keyboards import help_kb, main_menu_kb, way_out_kb
 from payping.permissions import can_edit_space
 from payping.rates import FxRatesService
 
 logger = logging.getLogger(__name__)
 router = Router(name="common")
+
+
+async def _refuse_link(db: Database, message: Message, text: str) -> None:
+    await render_panel(db, message, None, text, reply_markup=way_out_kb())
 
 
 @router.message(CommandStart())
@@ -39,7 +44,6 @@ async def cmd_start(
     fx_service: FxRatesService,
 ) -> None:
     await state.clear()
-    space = await ensure_chat_space(db, message)
     args = (command.args or "").strip()
 
     # Deep-link from a group chat: /start add_<invite_token>
@@ -48,24 +52,18 @@ async def cmd_start(
         if topic and not (
             topic.isascii() and topic.isdecimal() and len(topic) <= 10 and 0 < int(topic) < 2**31
         ):
-            await render_panel(
-                db, message, None, "Ссылка устарела. Нажми «Добавить» в группе ещё раз."
-            )
+            await _refuse_link(db, message, "Ссылка устарела. Нажми «Добавить» в группе ещё раз.")
             return
         target_space = await db.get_space_by_token(token)
         if target_space is None or not target_space.is_group or not target_space.is_active:
-            await render_panel(
-                db,
-                message,
-                None,
-                "Не нашёл эту группу. Нажми «Добавить» в группе ещё раз.",
+            await _refuse_link(
+                db, message, "Не нашёл эту группу. Нажми «Добавить» в группе ещё раз."
             )
             return
         if not await can_edit_space(bot, target_space, message.from_user.id):
-            await render_panel(
+            await _refuse_link(
                 db,
                 message,
-                None,
                 "Не могу добавить платёж в эту группу: проверь, что ты в ней состоишь "
                 "и что тебе разрешено менять платежи.",
             )
@@ -75,13 +73,38 @@ async def cmd_start(
         )
         return
 
-    username = await get_bot_username(bot)
-    topic = message.message_thread_id if message.is_topic_message else None
-    text, kb = await home_screen(db, space, settings.bot_display_name, fx_service, username, topic)
-    await render_panel(db, message, None, text, reply_markup=kb)
+    await show_home(db, message, settings.bot_display_name, fx_service)
+
+
+@router.message(Command("menu"))
+@router.message(
+    Words(
+        "привет",
+        "здравствуй",
+        "здравствуйте",
+        "добрый день",
+        "добрый вечер",
+        "доброе утро",
+        "спасибо",
+        "меню",
+        "главная",
+        "главное меню",
+        "главный экран",
+        "старт",
+        "начать",
+        "start",
+        "hello",
+        "hi",
+    )
+)
+async def msg_home(
+    message: Message, db: Database, settings: Settings, fx_service: FxRatesService
+) -> None:
+    await show_home(db, message, settings.bot_display_name, fx_service)
 
 
 @router.message(Command("help"))
+@router.message(Words("помощь", "помоги", "справка", "help", "?", "как это работает", "что ты умеешь"))
 async def cmd_help(
     message: Message,
     db: Database,
@@ -98,23 +121,16 @@ async def cmd_help(
 
 
 @router.message(StateFilter("*"), Command("cancel"))
+@router.message(StateFilter("*"), Words("отмена", "отменить", "cancel", any_state=True))
 async def cmd_cancel(
     message: Message,
-    state: FSMContext,
     db: Database,
-    bot: Bot,
     settings: Settings,
     fx_service: FxRatesService,
+    raw_state: str | None = None,
 ) -> None:
-    current = await state.get_state()
-    panel_id = (await state.get_data()).get("panel_id") if current else None
-    await state.clear()
-    space = await ensure_chat_space(db, message)
-    username = await get_bot_username(bot)
-    topic = message.message_thread_id if message.is_topic_message else None
-    prefix = "Действие отменено.\n\n" if current else ""
-    text, kb = await home_screen(db, space, settings.bot_display_name, fx_service, username, topic)
-    await render_panel(db, message, panel_id, prefix + text, reply_markup=kb)
+    notice = "<i>Отменено</i>\n\n" if raw_state else ""
+    await show_home(db, message, settings.bot_display_name, fx_service, notice=notice)
 
 
 @router.callback_query(StateFilter("*"), F.data == "nav:home")
@@ -122,20 +138,12 @@ async def cb_home(
     call: CallbackQuery,
     state: FSMContext,
     db: Database,
-    bot: Bot,
     settings: Settings,
     fx_service: FxRatesService,
 ) -> None:
     await state.clear()
-    if not isinstance(call.message, Message):
-        await call.answer()
-        return
-    space = await ensure_chat_space(db, call.message)
     await call.answer()
-    username = await get_bot_username(bot)
-    topic = call.message.message_thread_id if call.message.is_topic_message else None
-    text, kb = await home_screen(db, space, settings.bot_display_name, fx_service, username, topic)
-    await safe_edit_or_send(db, call, text, reply_markup=kb)
+    await show_home(db, call, settings.bot_display_name, fx_service)
 
 
 @router.callback_query(StateFilter("*"), F.data.in_({"nav:help", "nav:help:settings"}))

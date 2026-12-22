@@ -26,21 +26,11 @@ PERIOD_LABELS: dict[str, str] = {
     BillingPeriod.ONCE: "Разовый платёж",
 }
 
-PERIOD_SHORT_LABELS: dict[str, str] = {
-    BillingPeriod.MONTHLY: "мес",
-    BillingPeriod.EVERY_30D: "30 дн.",
-    BillingPeriod.EVERY_28D: "28 дн.",
-    BillingPeriod.WEEKLY: "нед",
-    BillingPeriod.QUARTERLY: "3 мес",
-    BillingPeriod.YEARLY: "год",
-    BillingPeriod.ONCE: "разово",
-}
-
 PERIOD_PICKER_PRESETS: tuple[tuple[str, str], ...] = (
     (BillingPeriod.MONTHLY, "Каждый месяц"),
     (BillingPeriod.YEARLY, "Раз в год"),
-    (BillingPeriod.QUARTERLY, "Раз в 3 мес."),
-    ("every:6:months", "Раз в 6 мес."),
+    (BillingPeriod.QUARTERLY, "Раз в 3 месяца"),
+    ("every:6:months", "Раз в 6 месяцев"),
     (BillingPeriod.WEEKLY, "Раз в неделю"),
     (BillingPeriod.EVERY_30D, "Раз в 30 дней"),
 )
@@ -98,7 +88,8 @@ def is_valid_period(period: str) -> bool:
     return period == BillingPeriod.ONCE or period_spec(period) is not None
 
 
-def _plural_ru(n: int, one: str, few: str, many: str) -> str:
+def plural_ru(n: int, one: str, few: str, many: str) -> str:
+    """The word form for a number: 1 день, 2 дня, 5 дней."""
     mod10, mod100 = n % 10, n % 100
     if mod10 == 1 and mod100 != 11:
         return one
@@ -117,34 +108,18 @@ def format_period_label(period: str) -> str:
     if unit == "days":
         if count == 1:
             return "Каждый день"
-        return f"Каждые {count} {_plural_ru(count, 'день', 'дня', 'дней')}"
+        return f"Каждые {count} {plural_ru(count, 'день', 'дня', 'дней')}"
     if unit == "weeks":
         if count == 1:
             return "Раз в неделю"
-        return f"Раз в {count} {_plural_ru(count, 'неделю', 'недели', 'недель')}"
+        return f"Раз в {count} {plural_ru(count, 'неделю', 'недели', 'недель')}"
     if unit == "months":
         if count == 1:
             return "Каждый месяц"
-        return f"Каждые {count} {_plural_ru(count, 'месяц', 'месяца', 'месяцев')}"
+        return f"Каждые {count} {plural_ru(count, 'месяц', 'месяца', 'месяцев')}"
     if count == 1:
         return "Раз в год"
-    return f"Каждые {count} {_plural_ru(count, 'год', 'года', 'лет')}"
-
-
-def format_period_short(period: str) -> str:
-    if period in PERIOD_SHORT_LABELS:
-        return PERIOD_SHORT_LABELS[period]
-    spec = period_spec(period)
-    if spec is None:
-        return period
-    count, unit = spec
-    if unit == "days":
-        return "день" if count == 1 else f"{count} дн."
-    if unit == "weeks":
-        return "нед" if count == 1 else f"{count} нед."
-    if unit == "months":
-        return "мес" if count == 1 else f"{count} мес."
-    return "год" if count == 1 else f"{count} г."
+    return f"Каждые {count} {plural_ru(count, 'год', 'года', 'лет')}"
 
 
 def format_period_button(period: str) -> str:
@@ -184,16 +159,15 @@ CURRENCIES: dict[str, str] = {
     "CNY": "¥",
 }
 
-POPULAR_CURRENCIES: tuple[str, ...] = ("RUB", "USD", "EUR", "KZT", "BYN", "RSD", "TRY", "GBP")
 ALL_CURRENCIES: tuple[str, ...] = tuple(CURRENCIES.keys())
 
 TIMEZONE_PRESETS: tuple[tuple[str, str], ...] = (
-    ("Москва (+3)", "Europe/Moscow"),
-    ("Минск (+3)", "Europe/Minsk"),
-    ("Алматы (+5)", "Asia/Almaty"),
-    ("Белград (+1)", "Europe/Belgrade"),
-    ("Тбилиси (+4)", "Asia/Tbilisi"),
-    ("Дубай (+4)", "Asia/Dubai"),
+    ("Москва", "Europe/Moscow"),
+    ("Минск", "Europe/Minsk"),
+    ("Алматы", "Asia/Almaty"),
+    ("Белград", "Europe/Belgrade"),
+    ("Тбилиси", "Asia/Tbilisi"),
+    ("Дубай", "Asia/Dubai"),
 )
 
 REMINDER_HOUR_PRESETS: tuple[int, ...] = (8, 9, 10, 11, 12, 15, 18, 20, 21)
@@ -249,10 +223,21 @@ class Space:
     invite_token: str
     created_at: str
     updated_at: str
+    # "home", "separate" or None while the chat keeps the default.
+    reminder_mode: str | None = None
 
     @property
     def is_group(self) -> bool:
         return self.chat_type in {"group", "supergroup"}
+
+    @property
+    def reminders_on_home(self) -> bool:
+        """Reminders bring the main screen back instead of adding a message of their own.
+
+        A group's screen is shared and gets buried in the conversation, so groups always
+        receive a separate message.
+        """
+        return not self.is_group and self.reminder_mode != "separate"
 
 
 @dataclass(slots=True)
@@ -279,6 +264,8 @@ class Subscription:
     is_archived: bool = False
     manual_payment: bool = False
     archived_was_paused: bool = False
+    # A one-off payment already marked as paid. It is stored as paused.
+    is_settled: bool = False
 
     def amount_on(self, due: date) -> int:
         if (
@@ -296,6 +283,60 @@ class Subscription:
     @property
     def is_recurring(self) -> bool:
         return self.billing_period != BillingPeriod.ONCE
+
+
+@dataclass(slots=True)
+class Screen:
+    """The one message of a chat (or topic) that commands and buttons keep updating."""
+
+    message_id: int
+    owner_id: int | None = None
+    # The usual place of the screen while a copy sent below, with a notification, is in use.
+    anchor_id: int | None = None
+    # Has no relative dates, so it is never refreshed in the background.
+    is_static: bool = False
+    sent_at: datetime | None = None
+    # When the content was written: its «завтра» is wrong on any other day.
+    shown_at: datetime | None = None
+
+
+@dataclass(slots=True)
+class ReminderMessage:
+    """The current separate reminder of a chat. There is at most one."""
+
+    chat_id: int
+    message_id: int
+    sent_at: datetime
+    # JSON: the day it was written for, its payments and other messages to remove with it.
+    content: str
+
+
+@dataclass(slots=True)
+class DueReminderItem:
+    sub: Subscription
+    days_before: int
+    kind: str  # "billing" | "overdue" | "promo"
+
+    @property
+    def due(self) -> date:
+        day = self.sub.promo_end_date if self.kind == "promo" else self.sub.next_billing_date
+        assert day is not None
+        return day
+
+    @property
+    def order(self) -> tuple[int, int, int]:
+        """What comes first in the text and in the buttons under it."""
+        kinds = ("billing", "overdue", "promo")
+        return kinds.index(self.kind), self.days_before, self.sub.id
+
+
+@dataclass(slots=True)
+class ReminderState:
+    # (payment id, date reminded about, days before it, kind) for the current dates only.
+    sent: set[tuple[int, str, int, str]] = field(default_factory=set)
+    # Payment id → when to repeat the reminder.
+    snoozed: dict[int, datetime] = field(default_factory=dict)
+
 
 @dataclass(slots=True)
 class SnoozedReminder:

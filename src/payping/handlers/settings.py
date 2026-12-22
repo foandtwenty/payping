@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-import re
+from datetime import time
 from hashlib import blake2s
 
 from aiogram import Bot, F, Router
@@ -25,10 +25,14 @@ from payping.formatting import (
     ERASED_TEXT,
     esc,
     format_erase_confirm_text,
+    format_misread,
     format_payment_method_card,
+    format_reminder_settings_text,
     format_settings_text,
 )
 from payping.handlers.helpers import (
+    Words,
+    ask_again,
     ensure_chat_space,
     get_bot_username,
     input_prompt,
@@ -45,16 +49,17 @@ from payping.keyboards import (
     erase_confirm_kb,
     export_kb,
     reminder_hour_kb,
+    reminder_settings_kb,
     settings_kb,
     timezone_kb,
 )
-from payping.models import Space, Subscription
-from payping.parsing import parse_payment_method
+from payping.models import Space, Subscription, plural_ru
+from payping.parsing import PAYMENT_METHOD_HINT, parse_payment_method, parse_time_input
 from payping.permissions import can_edit_space, can_manage_settings, is_group_admin, is_group_member
 from payping.rates import FxRatesService, compute_totals, month_end_summary
+from payping.screens import retire_reminder
 
 router = Router(name="settings")
-_TIME_RE = re.compile(r"^(\d{1,2})(?::(\d{2}))?$")
 
 
 class SettingsStates(StatesGroup):
@@ -63,34 +68,102 @@ class SettingsStates(StatesGroup):
     method_name = State()
 
 
-@router.message(Command("settings"))
-async def cmd_settings(message: Message, db: Database, bot: Bot) -> None:
-    space = await ensure_chat_space(db, message)
+async def _show_settings(
+    db: Database,
+    bot: Bot,
+    message: Message,
+    space: Space,
+    *,
+    panel_id: int | None = None,
+    notice: str = "",
+) -> None:
     username = await get_bot_username(bot)
     await render_panel(
         db,
         message,
-        None,
-        format_settings_text(space),
+        panel_id,
+        notice + format_settings_text(space),
         reply_markup=settings_kb(space, username, is_forum=bool(message.chat.is_forum)),
     )
+
+
+async def _show_reminder_settings(
+    db: Database,
+    bot: Bot,
+    message: Message,
+    space: Space,
+    *,
+    panel_id: int | None = None,
+    notice: str = "",
+) -> None:
+    if space.is_group:
+        # A group has nothing to choose here except the time.
+        await _show_settings(db, bot, message, space, panel_id=panel_id, notice=notice)
+        return
+    await render_panel(
+        db,
+        message,
+        panel_id,
+        notice + format_reminder_settings_text(space),
+        reply_markup=reminder_settings_kb(space),
+    )
+
+
+@router.message(Command("settings"))
+@router.message(Words("настройки", "параметры"))
+async def cmd_settings(message: Message, db: Database, bot: Bot) -> None:
+    await _show_settings(db, bot, message, await ensure_chat_space(db, message))
 
 
 @router.callback_query(F.data == "nav:settings")
 async def cb_settings(call: CallbackQuery, state: FSMContext, db: Database, bot: Bot) -> None:
     await state.clear()
+    if isinstance(call.message, Message):
+        await _show_settings(db, bot, call.message, await ensure_chat_space(db, call.message))
+    await call.answer()
+
+
+@router.callback_query(F.data == "set:remind")
+@router.callback_query(F.data.in_({"set:remind:home", "set:remind:separate"}))
+async def cb_reminder_settings(call: CallbackQuery, db: Database, bot: Bot) -> None:
     if not isinstance(call.message, Message):
         await call.answer()
         return
     space = await ensure_chat_space(db, call.message)
-    username = await get_bot_username(bot)
-    await safe_edit_or_send(
-        db,
-        call,
-        format_settings_text(space),
-        reply_markup=settings_kb(space, username, is_forum=bool(call.message.chat.is_forum)),
-    )
-    await call.answer()
+    if space.is_group or not await can_manage_settings(bot, space, call.from_user.id):
+        await call.answer("Эта настройка есть только в личном чате.", show_alert=True)
+        return
+    mode = (call.data or "").removeprefix("set:remind").removeprefix(":")
+    toast = None
+    if mode:
+        space = await db.update_space(space.chat_id, reminder_mode=mode) or space
+        toast = (
+            "Напоминания — на главном экране"
+            if space.reminders_on_home
+            else "Напоминания — отдельным сообщением"
+        )
+    await _show_reminder_settings(db, bot, call.message, space)
+    await call.answer(toast)
+    reminder = await db.get_reminder_message(space.chat_id)
+    if space.reminders_on_home and reminder is not None:
+        await retire_reminder(db, bot, space, reminder)
+
+
+async def _ask_with_choices(
+    db: Database,
+    call: CallbackQuery,
+    state: FSMContext,
+    space: Space,
+    step: State,
+    text: str,
+    markup: InlineKeyboardMarkup,
+) -> None:
+    """Show ready answers. In a private chat the answer can also be typed right away."""
+    if space.is_group:
+        await safe_edit_or_send(db, call, text, reply_markup=markup)
+        return
+    await state.set_state(step)
+    await input_prompt(db, call, state, text, cancel_markup=markup, optional=True)
 
 
 async def _methods_panel(
@@ -111,11 +184,7 @@ async def _methods_panel(
     kb = InlineKeyboardBuilder()
     for token, (label, rows) in ordered[page * page_size : (page + 1) * page_size]:
         count = len(rows)
-        suffix = f" · {count} " + (
-            "платёж" if count % 10 == 1 and count % 100 != 11
-            else "платежа" if 2 <= count % 10 <= 4 and not 12 <= count % 100 <= 14
-            else "платежей"
-        )
+        suffix = f" · {count} {plural_ru(count, 'платёж', 'платежа', 'платежей')}"
         name_limit = max(8, min(22, 34 - len(suffix)))
         short = label if len(label) <= name_limit else label[: name_limit - 1].rstrip() + "…"
         kb.row(
@@ -142,7 +211,7 @@ async def _methods_panel(
     back_cb = "nav:total:0" if from_total else "nav:settings"
     kb.row(InlineKeyboardButton(text=back_label, callback_data=back_cb))
     hint = (
-        "Открой карту или счёт, чтобы увидеть, сколько с неё спишется."
+        "Открой любой, чтобы увидеть, сколько с него спишется."
         if ordered
         else "Пока пусто. Способ оплаты можно указать в любом платеже: "
         "«Изменить» → «Способ оплаты»."
@@ -262,7 +331,7 @@ async def cb_payment_methods(
             db,
             call,
             state,
-            f"<b>{esc(label)}</b>\n<i>Напиши новое название способа оплаты (до 80 символов).</i>",
+            f"<b>{esc(label)}</b>\nНапиши новое название — оно поменяется во всех платежах.",
             cancel_markup=edit_cancel_kb(f"set:method:{token}{origin_suffix}"),
         )
         await call.answer()
@@ -288,9 +357,9 @@ async def cb_payment_methods(
         await safe_edit_or_send(
             db,
             call,
-            f"<b>{esc(label)}</b>\n\n"
-            f"<blockquote>Убрать этот способ оплаты?\n"
-            f"Связанных платежей: {len(rows)}, включая архив. Сами платежи сохранятся.</blockquote>",
+            f"<b>Убрать «{esc(label)}» из платежей?</b>\n"
+            f"Он указан в {len(rows)} {plural_ru(len(rows), 'платеже', 'платежах', 'платежах')}"
+            ", включая архив. Сами платежи останутся.",
             reply_markup=markup,
         )
         await call.answer()
@@ -317,24 +386,16 @@ async def msg_method_name(message: Message, state: FSMContext, db: Database) -> 
     data = await state.get_data()
     label = parse_payment_method(message.text or "")
     old_label = data["method_label"]
-    token = payment_method_token(old_label)
     origin_suffix = data.get("method_origin", "")
     if not label:
-        await try_delete_user_message(message)
-        await input_prompt(
-            db,
-            message,
-            state,
-            "Напиши название способа оплаты, до 80 символов.",
-            cancel_markup=edit_cancel_kb(f"set:method:{token}{origin_suffix}"),
-        )
+        await ask_again(db, message, state, format_misread(message.text or "", PAYMENT_METHOD_HINT))
         return
     rows = [tuple(row) for row in data["method_rows"]]
     updated = await db.replace_payment_method(data["method_chat_id"], old_label, rows, label)
     toast = (
-        f"<i>✓ Способ оплаты переименован в «{esc(label)}».</i>"
+        f"<i>✓ Сохранено. Теперь это «{esc(label)}».</i>"
         if updated
-        else "Список платежей изменился. Открой способ оплаты заново."
+        else "<b>Платежи успели измениться.</b> Открой способ оплаты заново."
     )
     await state.clear()
     await render_panel(
@@ -412,7 +473,11 @@ async def cb_export_download(call: CallbackQuery, db: Database, bot: Bot) -> Non
             await call.answer("Нет активных платежей для календаря.", show_alert=True)
             return
         cal_name = f"PayPing · {space.title}" if space.is_group and space.title else "PayPing"
-        payload = build_subscriptions_ics(active, cal_name=cal_name)
+        payload = build_subscriptions_ics(
+            active,
+            cal_name=cal_name,
+            remind_at=time(space.reminder_hour, space.reminder_minute),
+        )
         caption = f"Календарь платежей ({len(active)} шт.)"
 
     await call.message.answer_document(
@@ -449,7 +514,7 @@ async def cb_erase(call: CallbackQuery, state: FSMContext, db: Database) -> None
 
 
 @router.callback_query(F.data == "set:tz")
-async def cb_tz_menu(call: CallbackQuery, db: Database, bot: Bot) -> None:
+async def cb_tz_menu(call: CallbackQuery, state: FSMContext, db: Database, bot: Bot) -> None:
     if not isinstance(call.message, Message):
         await call.answer()
         return
@@ -457,12 +522,15 @@ async def cb_tz_menu(call: CallbackQuery, db: Database, bot: Bot) -> None:
     if not await can_manage_settings(bot, space, call.from_user.id):
         await call.answer("Нет прав менять настройки этого чата.", show_alert=True)
         return
-    await safe_edit_or_send(
+    await _ask_with_choices(
         db,
         call,
+        state,
+        space,
+        SettingsStates.custom_timezone,
         f"<b>Часовой пояс</b>\nСейчас <b>{esc(timezone_label(space.timezone))}</b>. "
         "По нему я считаю даты и время напоминаний.",
-        reply_markup=timezone_kb(space.timezone),
+        timezone_kb(space.timezone),
     )
     await call.answer()
 
@@ -478,14 +546,8 @@ async def cb_tz_pick(call: CallbackQuery, db: Database, bot: Bot) -> None:
         await call.answer("Настройки группы меняют администраторы.", show_alert=True)
         return
     updated = await db.update_space(space.chat_id, timezone=tz)
-    username = await get_bot_username(bot)
     if updated:
-        await safe_edit_or_send(
-            db,
-            call,
-            format_settings_text(updated),
-            reply_markup=settings_kb(updated, username, is_forum=bool(call.message.chat.is_forum)),
-        )
+        await _show_settings(db, bot, call.message, updated)
     await call.answer("Часовой пояс сохранён")
 
 
@@ -503,8 +565,9 @@ async def cb_tz_custom(call: CallbackQuery, state: FSMContext, db: Database, bot
         db,
         call,
         state,
-        "<b>Часовой пояс</b>\n<i>Напиши город или смещение UTC: <code>UTC+3</code>, <code>Алматы</code> или <code>Europe/Berlin</code></i>",
-        cancel_markup=edit_cancel_kb("nav:settings"),
+        "<b>Часовой пояс</b>\nНапиши город, например <code>Самара</code>, "
+        "или разницу с UTC: <code>UTC+4</code>.",
+        cancel_markup=edit_cancel_kb("set:tz"),
     )
     await call.answer()
 
@@ -518,14 +581,16 @@ async def msg_tz_custom(
 ) -> None:
     parsed = parse_timezone_input(message.text or "")
     if parsed is None:
-        await try_delete_user_message(message)
-        await input_prompt(
+        await ask_again(
             db,
             message,
             state,
-            "Не нашёл такой часовой пояс. Попробуй <code>UTC+3</code>, <code>Алматы</code> "
-            "или IANA-формат <code>Europe/Belgrade</code>.",
-            cancel_markup=edit_cancel_kb("nav:settings"),
+            format_misread(
+                message.text or "",
+                "Напиши ближайший крупный, например <code>Самара</code>, "
+                "или разницу с UTC: <code>UTC+4</code>.",
+                "Не нашёл такой город.",
+            ),
         )
         return
     data = await state.get_data()
@@ -534,19 +599,14 @@ async def msg_tz_custom(
     await try_delete_user_message(message)
     space = await ensure_chat_space(db, message)
     updated = await db.update_space(space.chat_id, timezone=parsed)
-    username = await get_bot_username(bot)
     if updated:
-        await render_panel(
-            db,
-            message,
-            panel_id,
-            "<i>✓ Часовой пояс обновлён</i>\n\n" + format_settings_text(updated),
-            reply_markup=settings_kb(updated, username, is_forum=bool(message.chat.is_forum)),
+        await _show_settings(
+            db, bot, message, updated, panel_id=panel_id, notice="<i>✓ Часовой пояс сохранён</i>\n\n"
         )
 
 
 @router.callback_query(F.data == "set:time")
-async def cb_time_menu(call: CallbackQuery, db: Database, bot: Bot) -> None:
+async def cb_time_menu(call: CallbackQuery, state: FSMContext, db: Database, bot: Bot) -> None:
     if not isinstance(call.message, Message):
         await call.answer()
         return
@@ -554,13 +614,20 @@ async def cb_time_menu(call: CallbackQuery, db: Database, bot: Bot) -> None:
     if not await can_manage_settings(bot, space, call.from_user.id):
         await call.answer("Нет прав менять настройки этого чата.", show_alert=True)
         return
-    await safe_edit_or_send(
+    await _ask_with_choices(
         db,
         call,
-        f"<b>Время напоминаний</b>\nСейчас напоминаю в "
-        f"<b>{space.reminder_hour:02d}:{space.reminder_minute:02d}</b> "
-        f"({esc(timezone_label(space.timezone))}). Когда удобнее?",
-        reply_markup=reminder_hour_kb(space.reminder_hour, space.reminder_minute),
+        state,
+        space,
+        SettingsStates.custom_time,
+        f"<b>Время напоминаний</b>\nСейчас "
+        f"<b>{space.reminder_hour:02d}:{space.reminder_minute:02d}</b>, часовой пояс — "
+        f"{esc(timezone_label(space.timezone))}. Когда удобнее?",
+        reminder_hour_kb(
+            space.reminder_hour,
+            space.reminder_minute,
+            back_cb="nav:settings" if space.is_group else "set:remind",
+        ),
     )
     await call.answer()
 
@@ -579,8 +646,8 @@ async def cb_time_custom(call: CallbackQuery, state: FSMContext, db: Database, b
         db,
         call,
         state,
-        "<b>Время напоминаний</b>\n<i>Введи время в формате <code>09:30</code> или просто час <code>7</code></i>",
-        cancel_markup=edit_cancel_kb("nav:settings"),
+        "<b>Время напоминаний</b>\nНапиши время, например <code>9:30</code> или <code>19</code>.",
+        cancel_markup=edit_cancel_kb("set:time"),
     )
     await call.answer()
 
@@ -592,33 +659,21 @@ async def msg_time_custom(
     db: Database,
     bot: Bot,
 ) -> None:
-    m = _TIME_RE.match((message.text or "").strip())
-    hour = int(m.group(1)) if m else -1
-    minute = int(m.group(2)) if (m and m.group(2) is not None) else 0
-    if not (0 <= hour <= 23 and 0 <= minute <= 59):
-        await try_delete_user_message(message)
-        await input_prompt(
-            db,
-            message,
-            state,
-            "Не получилось прочитать время. Напиши, например, <code>09:30</code> или <code>19</code>.",
-            cancel_markup=edit_cancel_kb("nav:settings"),
-        )
+    parsed = parse_time_input(message.text or "")
+    if parsed is None:
+        hint = "Напиши время, например <code>9:30</code> или <code>19</code>."
+        await ask_again(db, message, state, format_misread(message.text or "", hint))
         return
+    hour, minute = parsed
     data = await state.get_data()
     panel_id = data.get("panel_id") if message.chat.type == "private" else None
     await state.clear()
     await try_delete_user_message(message)
     space = await ensure_chat_space(db, message)
     updated = await db.update_space(space.chat_id, reminder_hour=hour, reminder_minute=minute)
-    username = await get_bot_username(bot)
     if updated:
-        await render_panel(
-            db,
-            message,
-            panel_id,
-            "<i>✓ Время напоминаний обновлено</i>\n\n" + format_settings_text(updated),
-            reply_markup=settings_kb(updated, username, is_forum=bool(message.chat.is_forum)),
+        await _show_reminder_settings(
+            db, bot, message, updated, panel_id=panel_id, notice="<i>✓ Время сохранено</i>\n\n"
         )
 
 
@@ -636,14 +691,8 @@ async def cb_time_pick(call: CallbackQuery, db: Database, bot: Bot) -> None:
         await call.answer("Настройки группы меняют администраторы.", show_alert=True)
         return
     updated = await db.update_space(space.chat_id, reminder_hour=int(h_str), reminder_minute=0)
-    username = await get_bot_username(bot)
     if updated:
-        await safe_edit_or_send(
-            db,
-            call,
-            format_settings_text(updated),
-            reply_markup=settings_kb(updated, username, is_forum=bool(call.message.chat.is_forum)),
-        )
+        await _show_reminder_settings(db, bot, call.message, updated)
     await call.answer("Время сохранено")
 
 
@@ -687,13 +736,7 @@ async def cb_currency_pick(
         await show_totals_page(call, db, fx_service, updated, int(origin[0]))
         return
     if updated:
-        username = await get_bot_username(bot)
-        await safe_edit_or_send(
-            db,
-            call,
-            format_settings_text(updated),
-            reply_markup=settings_kb(updated, username, is_forum=bool(call.message.chat.is_forum)),
-        )
+        await _show_settings(db, bot, call.message, updated)
     await call.answer(f"Основная валюта: {code}")
 
 
@@ -711,14 +754,8 @@ async def cb_toggle_policy(call: CallbackQuery, db: Database, bot: Bot) -> None:
         return
     new_policy = (call.data or "").split(":")[-1]
     updated = await db.update_space(space.chat_id, group_edit_policy=new_policy)
-    username = await get_bot_username(bot)
     if updated:
-        await safe_edit_or_send(
-            db,
-            call,
-            format_settings_text(updated),
-            reply_markup=settings_kb(updated, username, is_forum=bool(call.message.chat.is_forum)),
-        )
+        await _show_settings(db, bot, call.message, updated)
     await call.answer(
         "Теперь править могут только админы"
         if new_policy == "admins"
@@ -743,20 +780,14 @@ async def cb_toggle_topic(call: CallbackQuery, db: Database, bot: Bot) -> None:
         return
     if call.data == "set:topic:off":
         updated = await db.update_space(space.chat_id, thread_id=None)
-        toast = "Привязка к теме снята"
+        toast = "Напоминания будут приходить в общий чат"
     else:
         tid = call.message.message_thread_id
         if tid is None:
-            await call.answer("В этом чате нет активной темы (топика)", show_alert=True)
+            await call.answer("Открой настройки внутри нужной темы.", show_alert=True)
             return
         updated = await db.update_space(space.chat_id, thread_id=tid)
-        toast = f"Напоминания привязаны к теме #{tid}"
-    username = await get_bot_username(bot)
+        toast = "Напоминания будут приходить в эту тему"
     if updated:
-        await safe_edit_or_send(
-            db,
-            call,
-            format_settings_text(updated),
-            reply_markup=settings_kb(updated, username, is_forum=bool(call.message.chat.is_forum)),
-        )
+        await _show_settings(db, bot, call.message, updated)
     await call.answer(toast)

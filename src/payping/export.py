@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import csv
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from io import StringIO
 
 from payping.dates import (
@@ -80,6 +80,16 @@ def _ics_series(sub: Subscription) -> list[tuple[str, date, str | None]]:
     return series
 
 
+def _ics_trigger(days_before: int, at: time) -> str:
+    """When to ring for an all-day event, which starts at midnight: «-P1DT14H», «PT10H»."""
+    minutes = at.hour * 60 + at.minute - days_before * 24 * 60
+    sign = "-" if minutes < 0 else ""
+    days, rest = divmod(abs(minutes), 24 * 60)
+    clock = "".join(f"{value}{unit}" for value, unit in zip(divmod(rest, 60), "HM") if value)
+    duration = (f"{days}D" if days else "") + (f"T{clock}" if clock else "")
+    return f"{sign}P{duration or 'T0M'}"
+
+
 def _fold_ics_line(line: str) -> bytes:
     folded = bytearray()
     width = 0
@@ -91,6 +101,19 @@ def _fold_ics_line(line: str) -> bytes:
         folded.extend(encoded)
         width += len(encoded)
     return bytes(folded)
+
+
+def _csv_money(minor: int) -> str:
+    # Russian Excel reads «100.50» as text or even as a date.
+    return f"{minor / 100:.2f}".replace(".", ",")
+
+
+def _csv_status(sub: Subscription) -> str:
+    if sub.is_archived:
+        return "Архив"
+    if sub.is_settled:
+        return "Оплачен"
+    return "Пауза" if sub.is_paused else "Активен"
 
 
 def build_subscriptions_csv(subs: list[Subscription]) -> bytes:
@@ -114,8 +137,6 @@ def build_subscriptions_csv(subs: list[Subscription]) -> bytes:
         ]
     )
     for sub in subs:
-        amount = sub.amount_on(sub.next_billing_date)
-        status = "Архив" if sub.is_archived else "Пауза" if sub.is_paused else "Активен"
         mode = (
             "Разовый"
             if not sub.is_recurring
@@ -123,15 +144,11 @@ def build_subscriptions_csv(subs: list[Subscription]) -> bytes:
             if sub.manual_payment
             else "Автосписание"
         )
-        after = (
-            f"{sub.promo_after_amount_minor / 100:.2f}"
-            if sub.promo_after_amount_minor is not None
-            else ""
-        )
+        after = sub.promo_after_amount_minor
         writer.writerow(
             [
                 _csv_text(sub.name),
-                f"{amount / 100:.2f}",
+                _csv_money(sub.amount_on(sub.next_billing_date)),
                 sub.currency,
                 format_period_label(sub.billing_period),
                 sub.next_billing_date.isoformat(),
@@ -139,16 +156,21 @@ def build_subscriptions_csv(subs: list[Subscription]) -> bytes:
                 _csv_text(sub.payment_method),
                 format_remind_days_ru(sub.remind_days),
                 sub.promo_end_date.isoformat() if sub.promo_end_date else "",
-                after,
-                status,
+                _csv_money(after) if after is not None else "",
+                _csv_status(sub),
                 _csv_text(sub.note),
             ]
         )
     return buf.getvalue().encode("utf-8-sig")
 
 
-def build_subscriptions_ics(subs: list[Subscription], *, cal_name: str = "PayPing") -> bytes:
-    """Export active (non-paused, non-archived) subscriptions to an RFC 5545 .ics calendar."""
+def build_subscriptions_ics(
+    subs: list[Subscription], *, cal_name: str = "PayPing", remind_at: time = time(10)
+) -> bytes:
+    """Export active (non-paused, non-archived) subscriptions to an RFC 5545 .ics calendar.
+
+    The calendar reminds at the same time of day as the bot.
+    """
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     lines = [
         "BEGIN:VCALENDAR",
@@ -179,18 +201,19 @@ def build_subscriptions_ics(subs: list[Subscription], *, cal_name: str = "PayPin
                     f"DTSTART;VALUE=DATE:{start:%Y%m%d}",
                     f"SUMMARY:{summary}",
                     f"DESCRIPTION:{description}",
+                    # A payment does not make the whole day busy.
+                    "TRANSP:TRANSPARENT",
                 ]
             )
             if rule:
                 lines.append(rule)
             for days_before in sorted(set(sub.remind_days), reverse=True):
-                trigger = "-PT0M" if days_before == 0 else f"-P{days_before}D"
                 lines.extend(
                     [
                         "BEGIN:VALARM",
                         "ACTION:DISPLAY",
                         f"DESCRIPTION:{summary}",
-                        f"TRIGGER:{trigger}",
+                        f"TRIGGER:{_ics_trigger(days_before, remind_at)}",
                         "END:VALARM",
                     ]
                 )

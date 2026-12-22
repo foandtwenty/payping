@@ -28,6 +28,8 @@ logger = logging.getLogger(__name__)
 
 FX_API_URL = "https://open.er-api.com/v6/latest/USD"
 FX_CACHE_TTL = timedelta(hours=24)
+# New rates are loaded this long before the old ones expire, so that nobody waits for them.
+FX_REFRESH_AHEAD = timedelta(hours=1)
 
 # Approximate offline fallback rates relative to 1 USD (used only if live fetch fails and cache is empty).
 FALLBACK_USD_RATES: dict[str, float] = {
@@ -55,22 +57,29 @@ class FxRatesService:
         self._memory_cache: FxRatesSnapshot | None = None
 
     async def get_rates(self) -> FxRatesSnapshot:
+        # Without the lock, which is held while new rates are loading.
+        return self._usable(FX_CACHE_TTL) or await self._refresh(FX_CACHE_TTL)
+
+    async def refresh_ahead(self) -> None:
+        """Load new rates in the background if the current ones are in use and expire soon."""
+        if self._memory_cache is not None:
+            await self._refresh(FX_CACHE_TTL - FX_REFRESH_AHEAD)
+
+    def _usable(self, max_age: timedelta) -> FxRatesSnapshot | None:
+        now, rates = datetime.now(UTC), self._memory_cache
+        if rates is None:
+            return None
+        fresh = not rates.is_fallback and now - rates.fetched_at_utc < max_age
+        return rates if fresh or now < self._retry_after else None
+
+    async def _refresh(self, max_age: timedelta) -> FxRatesSnapshot:
         async with self._lock:
-            return await self._refresh()
+            return self._usable(max_age) or await self._load(max_age)
 
-    async def _refresh(self) -> FxRatesSnapshot:
+    async def _load(self, max_age: timedelta) -> FxRatesSnapshot:
         now = datetime.now(UTC)
-        if self._memory_cache and (
-            now < self._retry_after
-            or (
-                not self._memory_cache.is_fallback
-                and now - self._memory_cache.fetched_at_utc < FX_CACHE_TTL
-            )
-        ):
-            return self._memory_cache
-
         cached = await self._db.get_fx_rates("USD")
-        if cached and (now - cached.fetched_at_utc) < FX_CACHE_TTL:
+        if cached and now - cached.fetched_at_utc < max_age:
             self._memory_cache = cached
             return cached
 
@@ -90,7 +99,7 @@ class FxRatesService:
         return self._memory_cache
 
     async def _fetch_live_rates(self) -> FxRatesSnapshot | None:
-        timeout = aiohttp.ClientTimeout(total=8)
+        timeout = aiohttp.ClientTimeout(total=5)
         try:
             async with (
                 aiohttp.ClientSession(timeout=timeout) as session,
@@ -234,7 +243,7 @@ def compute_totals(
 
     for sub in subs:
         if sub.is_paused:
-            paused_count += 1
+            paused_count += not sub.is_settled
             continue
 
         if not (sub.requires_confirmation and sub.next_billing_date < today):

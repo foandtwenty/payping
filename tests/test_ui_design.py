@@ -14,9 +14,10 @@ from payping.formatting import (
     format_home_text,
     format_list_text,
     format_payment_method_card,
+    format_postpone_text,
     format_reminder_digest,
+    format_reminder_settings_text,
     format_settings_text,
-    format_snooze_reminder,
     format_subscription_card,
     format_subscription_menu,
     format_totals_overview,
@@ -26,7 +27,6 @@ from payping.keyboards import (
     add_card_kb,
     base_currency_kb,
     delete_confirm_kb,
-    edit_currency_kb,
     erase_confirm_kb,
     export_kb,
     group_add_launch_kb,
@@ -35,17 +35,21 @@ from payping.keyboards import (
     payment_methods_kb,
     payment_receipt_kb,
     period_kb,
+    postpone_kb,
     quick_hint_kb,
     remind_days_kb,
     reminder_actions_kb,
     reminder_hour_kb,
     reminder_payment_row,
+    reminder_settings_kb,
+    saved_payment_kb,
     settings_kb,
     subscription_card_kb,
     subscription_manage_kb,
     subscriptions_list_kb,
     timezone_kb,
     totals_kb,
+    way_out_kb,
 )
 from payping.models import BillingPeriod, FxRatesSnapshot, Space, Subscription
 from payping.rates import compute_totals
@@ -135,10 +139,25 @@ def test_all_keyboards_have_no_colored_emojis_and_safe_button_widths() -> None:
     )
     keyboards = [
         main_menu_kb(dm, "pay_ping_bot", active_count=0, has_any=False),
-        main_menu_kb(dm, "pay_ping_bot", active_count=6, overdue=[overdue_sub]),
-        main_menu_kb(dm, "pay_ping_bot", active_count=6, overdue=[overdue_sub, sub2]),
+        main_menu_kb(
+            dm, active_count=6, attention=[DueReminderItem(overdue_sub, -3, "overdue")]
+        ),
+        main_menu_kb(
+            dm,
+            active_count=6,
+            attention=[
+                DueReminderItem(overdue_sub, -3, "overdue"),
+                DueReminderItem(sub2, 2, "billing"),
+                DueReminderItem(sub1, 3, "promo"),
+            ],
+        ),
+        postpone_kb(sub1),
         main_menu_kb(grp, "pay_ping_bot", active_count=3),
         quick_hint_kb(),
+        quick_hint_kb("Домашний интернет"),
+        way_out_kb(),
+        saved_payment_kb(sub2),
+        help_kb(),
         help_kb(from_settings=True),
         group_add_launch_kb(grp, "pay_ping_bot"),
         period_kb("add:per", "add:show:review", "add:show:period_custom"),
@@ -149,6 +168,13 @@ def test_all_keyboards_have_no_colored_emojis_and_safe_button_widths() -> None:
         add_card_kb("review", "amount", BillingPeriod.MONTHLY, [2, 0]),
         add_card_kb("period", "period", BillingPeriod.MONTHLY, [2, 0], needs_period=True),
         add_card_kb("period_custom", "period_custom", BillingPeriod.MONTHLY, [2, 0]),
+        # Several payments sent at once: the next one waits behind «Пропустить».
+        add_card_kb("review", None, BillingPeriod.MONTHLY, [2, 0], queued=True),
+        add_card_kb("review", "date", BillingPeriod.MONTHLY, [2, 0], queued=True),
+        add_card_kb("review", "amount", BillingPeriod.MONTHLY, [2, 0], queued=True),
+        add_card_kb("period", "period", "monthly", [2, 0], needs_period=True, queued=True),
+        add_card_kb("method", "method", BillingPeriod.MONTHLY, [2, 0], clear="Убрать"),
+        add_card_kb("promo_amount", "promo_amount", "monthly", [2, 0], clear="Не знаю"),
         payment_methods_kb({"token": "Visa 4029"}, "add:method", "add:show:options"),
         payment_receipt_kb(sub1),
         add_card_kb("options", None, BillingPeriod.MONTHLY, [2, 0]),
@@ -183,6 +209,8 @@ def test_all_keyboards_have_no_colored_emojis_and_safe_button_widths() -> None:
         totals_kb(0, 1),
         totals_kb(1, 3),
         settings_kb(dm, "pay_ping_bot"),
+        reminder_settings_kb(dm),
+        reminder_settings_kb(replace(dm, reminder_mode="separate")),
         settings_kb(grp, "pay_ping_bot", is_forum=True),
         settings_kb(replace(grp, group_edit_policy="admins"), "pay_ping_bot", is_forum=False),
         export_kb(),
@@ -192,7 +220,6 @@ def test_all_keyboards_have_no_colored_emojis_and_safe_button_widths() -> None:
         reminder_hour_kb(10, 0),
         base_currency_kb("RUB"),
         base_currency_kb("USD", expense_page=1),
-        edit_currency_kb(1, 2000),
     ]
 
     for kb in keyboards:
@@ -236,6 +263,8 @@ def test_all_screens_are_monochrome_and_balanced_html() -> None:
             [overdue_sub, sub],
             today,
             "PayPing",
+            attention=[DueReminderItem(overdue_sub, -3, "overdue")],
+            postponed={sub.id: datetime(2026, 12, 5, 15, 5)},
             monthly_total=200000,
             month_end_total=200000,
             approximate=True,
@@ -270,13 +299,14 @@ def test_all_screens_are_monochrome_and_balanced_html() -> None:
             month_end_approximate=True,
         ),
         format_settings_text(dm),
+        format_reminder_settings_text(dm),
         format_settings_text(grp),
         format_help_text("PayPing", is_group=False),
         format_help_text("PayPing", is_group=True),
         format_reminder_digest(
             [DueReminderItem(sub, 0, "billing"), DueReminderItem(sub, 3, "promo")], today
         ),
-        format_snooze_reminder(sub, today),
+        format_postpone_text(sub, today),
         format_reminder_digest([DueReminderItem(overdue_sub, -3, "overdue")], today),
         format_reminder_digest(
             [

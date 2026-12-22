@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import calendar
 import re
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from payping.models import period_spec
+from payping.models import period_spec, plural_ru
 
 MONTHS_SHORT_RU = (
     "",
@@ -54,23 +54,6 @@ MONTHS_PREPOSITIONAL_RU = (
     "ноябре",
     "декабре",
 )
-
-MONTHS_NOMINATIVE_RU = (
-    "",
-    "Январь",
-    "Февраль",
-    "Март",
-    "Апрель",
-    "Май",
-    "Июнь",
-    "Июль",
-    "Август",
-    "Сентябрь",
-    "Октябрь",
-    "Ноябрь",
-    "Декабрь",
-)
-
 
 def clamp_day(year: int, month: int, day: int) -> date:
     last_day = calendar.monthrange(year, month)[1]
@@ -131,74 +114,167 @@ def days_until(target: date, today: date) -> int:
 
 
 def format_date_ru(d: date, today: date | None = None, *, full: bool = False) -> str:
-    if full:
-        return f"{d.day} {MONTHS_GENITIVE_RU[d.month]} {d.year}"
-    if today is not None and d.year == today.year:
-        return f"{d.day} {MONTHS_SHORT_RU[d.month]}"
-    return f"{d.day} {MONTHS_SHORT_RU[d.month]} {d.year}"
+    """«16 дек» or, when ``full``, «16 декабря».
+
+    The year is added unless ``today`` makes it obvious: in December «5 января» is the next one.
+    """
+    text = f"{d.day} {(MONTHS_GENITIVE_RU if full else MONTHS_SHORT_RU)[d.month]}"
+    if today is not None and (d.year == today.year or abs(days_until(d, today)) <= 180):
+        return text
+    return f"{text} {d.year}"
 
 
 def format_days_left_ru(days: int) -> str:
-    if days < 0:
-        return f"просрочено на {abs(days)} дн."
-    if days == 0:
-        return "сегодня"
-    if days == 1:
-        return "завтра"
-    if days == 2:
-        return "послезавтра"
-    return f"через {days} дн."
+    """«сегодня», «завтра», «через 5 дней», «вчера», «3 дня назад»."""
+    named = {-1: "вчера", 0: "сегодня", 1: "завтра", 2: "послезавтра"}
+    if days in named:
+        return named[days]
+    count = abs(days)
+    amount = f"{count} {plural_ru(count, 'день', 'дня', 'дней')}"
+    return f"через {amount}" if days > 0 else f"{amount} назад"
+
+
+def format_day_ru(d: date, today: date) -> str:
+    """A relative word never goes without the date: «завтра, 17 декабря»."""
+    return f"{format_days_left_ru(days_until(d, today))}, {format_date_ru(d, today, full=True)}"
+
+
+def format_moment_ru(moment: datetime, today: date) -> str:
+    """«сегодня в 15:05» / «завтра в 10:00» for a local time."""
+    left = days_until(moment.date(), today)
+    day = format_days_left_ru(left) if left in (0, 1) else format_date_ru(moment.date(), today)
+    return f"{day} в {moment:%H:%M}"
 
 
 def format_remind_days_ru(days_list: list[int]) -> str:
+    """«за 7 дней, за 2 дня и в день оплаты»."""
     if not days_list:
         return "выключены"
-    parts: list[str] = []
-    for d in sorted(set(days_list), reverse=True):
-        if d == 0:
-            parts.append("в день оплаты")
-        elif d % 10 == 1 and d % 100 != 11:
-            parts.append(f"за {d} день")
-        elif 2 <= d % 10 <= 4 and not (12 <= d % 100 <= 14):
-            parts.append(f"за {d} дня")
-        else:
-            parts.append(f"за {d} дней")
-    return ", ".join(parts)
+    *first, last = (
+        "в день оплаты" if d == 0 else f"за {d} {plural_ru(d, 'день', 'дня', 'дней')}"
+        for d in sorted(set(days_list), reverse=True)
+    )
+    return f"{', '.join(first)} и {last}" if first else last
 
 
-_UTC_OFFSET_RE = re.compile(r"^(?:(?:utc|gmt|утц|мск|msk)\s*)?([+-])\s*(\d{1,2})$", re.IGNORECASE)
-_CITY_ALIASES: dict[str, str] = {
-    "москва": "Europe/Moscow",
-    "мск": "Europe/Moscow",
-    "msk": "Europe/Moscow",
-    "спб": "Europe/Moscow",
-    "питер": "Europe/Moscow",
-    "минск": "Europe/Minsk",
-    "беларусь": "Europe/Minsk",
-    "алматы": "Asia/Almaty",
-    "астана": "Asia/Almaty",
-    "казахстан": "Asia/Almaty",
-    "белград": "Europe/Belgrade",
-    "сербия": "Europe/Belgrade",
-    "тбилиси": "Asia/Tbilisi",
-    "ереван": "Asia/Yerevan",
-    "дубай": "Asia/Dubai",
-    "екатеринбург": "Asia/Yekaterinburg",
-    "новосибирск": "Asia/Novosibirsk",
-    "владивосток": "Asia/Vladivostok",
-    "калининград": "Europe/Kaliningrad",
-    "самара": "Europe/Samara",
-    "омск": "Asia/Omsk",
-    "красноярск": "Asia/Krasnoyarsk",
-    "иркутск": "Asia/Irkutsk",
-    "лондон": "Europe/London",
-    "берлин": "Europe/Berlin",
-    "париж": "Europe/Paris",
-    "стамбул": "Europe/Istanbul",
-    "киев": "Europe/Kyiv",
-    "варшава": "Europe/Warsaw",
-    "нью-йорк": "America/New_York",
+_UTC_OFFSET_RE = re.compile(
+    r"^(?:(?:utc|gmt|утц|мск|msk)\s*)?([+-])\s*(\d{1,2})(?::(\d{2}))?$", re.IGNORECASE
+)
+
+# Zones by the name shown in settings. Every name can also be typed, along with the aliases.
+_ZONES: dict[str, tuple[str, ...]] = {
+    "Europe/Moscow": (
+        "Москва", "мск", "msk", "moscow", "Санкт-Петербург", "спб", "питер", "Казань",
+        "Нижний Новгород", "Ростов-на-Дону", "Ростов", "Краснодар", "Сочи", "Воронеж", "Россия",
+    ),
+    "Europe/Kaliningrad": ("Калининград",),
+    "Europe/Samara": ("Самара", "Ижевск", "Тольятти"),
+    "Europe/Saratov": ("Саратов",),
+    "Europe/Ulyanovsk": ("Ульяновск",),
+    "Europe/Astrakhan": ("Астрахань",),
+    "Europe/Volgograd": ("Волгоград",),
+    "Asia/Yekaterinburg": ("Екатеринбург", "екб", "Уфа", "Челябинск", "Пермь", "Тюмень", "Сургут"),
+    "Asia/Omsk": ("Омск",),
+    "Asia/Novosibirsk": ("Новосибирск", "нск"),
+    "Asia/Tomsk": ("Томск",),
+    "Asia/Barnaul": ("Барнаул",),
+    "Asia/Novokuznetsk": ("Новокузнецк", "Кемерово"),
+    "Asia/Krasnoyarsk": ("Красноярск",),
+    "Asia/Irkutsk": ("Иркутск", "Улан-Удэ"),
+    "Asia/Chita": ("Чита",),
+    "Asia/Yakutsk": ("Якутск", "Благовещенск"),
+    "Asia/Vladivostok": ("Владивосток", "Хабаровск"),
+    "Asia/Magadan": ("Магадан",),
+    "Asia/Sakhalin": ("Южно-Сахалинск", "Сахалин"),
+    "Asia/Kamchatka": ("Петропавловск-Камчатский", "Камчатка"),
+    "Europe/Minsk": ("Минск", "Беларусь"),
+    "Europe/Kyiv": ("Киев", "Київ", "Украина", "Одесса", "Львов", "Харьков"),
+    "Europe/Chisinau": ("Кишинёв", "Молдова"),
+    "Asia/Almaty": ("Алматы", "Астана", "Казахстан", "almaty"),
+    "Asia/Tashkent": ("Ташкент", "Узбекистан", "Самарканд"),
+    "Asia/Bishkek": ("Бишкек", "Киргизия", "Кыргызстан"),
+    "Asia/Dushanbe": ("Душанбе", "Таджикистан"),
+    "Asia/Ashgabat": ("Ашхабад", "Туркменистан"),
+    "Asia/Tbilisi": ("Тбилиси", "Грузия", "Батуми", "tbilisi"),
+    "Asia/Yerevan": ("Ереван", "Армения", "yerevan"),
+    "Asia/Baku": ("Баку", "Азербайджан"),
+    "Europe/Belgrade": ("Белград", "Сербия", "Нови-Сад", "belgrade"),
+    "Europe/Podgorica": ("Подгорица", "Черногория", "Будва"),
+    "Europe/Istanbul": ("Стамбул", "Турция", "Анталья", "istanbul"),
+    "Asia/Nicosia": ("Кипр", "Лимассол", "Никосия"),
+    "Europe/Athens": ("Афины", "Греция"),
+    "Europe/Sofia": ("София", "Болгария"),
+    "Europe/Bucharest": ("Бухарест", "Румыния"),
+    "Europe/Riga": ("Рига", "Латвия"),
+    "Europe/Vilnius": ("Вильнюс", "Литва"),
+    "Europe/Tallinn": ("Таллин", "Эстония"),
+    "Europe/Helsinki": ("Хельсинки", "Финляндия"),
+    "Europe/Warsaw": ("Варшава", "Польша"),
+    "Europe/Prague": ("Прага", "Чехия"),
+    "Europe/Budapest": ("Будапешт", "Венгрия"),
+    "Europe/Vienna": ("Вена", "Австрия"),
+    "Europe/Berlin": ("Берлин", "Германия", "berlin"),
+    "Europe/Zurich": ("Цюрих", "Женева", "Швейцария"),
+    "Europe/Amsterdam": ("Амстердам", "Нидерланды"),
+    "Europe/Brussels": ("Брюссель", "Бельгия"),
+    "Europe/Paris": ("Париж", "Франция", "paris"),
+    "Europe/Rome": ("Рим", "Милан", "Италия"),
+    "Europe/Madrid": ("Мадрид", "Барселона", "Валенсия", "Испания"),
+    "Europe/Lisbon": ("Лиссабон", "Португалия"),
+    "Europe/Stockholm": ("Стокгольм", "Швеция"),
+    "Europe/Oslo": ("Осло", "Норвегия"),
+    "Europe/Copenhagen": ("Копенгаген", "Дания"),
+    "Europe/Dublin": ("Дублин", "Ирландия"),
+    "Europe/London": ("Лондон", "Англия", "london"),
+    "Asia/Jerusalem": ("Тель-Авив", "Израиль", "Иерусалим"),
+    "Asia/Dubai": ("Дубай", "ОАЭ", "Абу-Даби", "dubai"),
+    "Asia/Kolkata": ("Дели", "Индия", "Гоа", "Мумбаи"),
+    "Asia/Colombo": ("Шри-Ланка", "Коломбо"),
+    "Asia/Bangkok": ("Бангкок", "Таиланд", "Пхукет", "Паттайя", "bangkok"),
+    "Asia/Ho_Chi_Minh": ("Хошимин", "Вьетнам", "Нячанг", "Дананг"),
+    "Asia/Jakarta": ("Джакарта",),
+    "Asia/Makassar": ("Бали",),
+    "Asia/Shanghai": ("Пекин", "Шанхай", "Китай"),
+    "Asia/Hong_Kong": ("Гонконг",),
+    "Asia/Singapore": ("Сингапур",),
+    "Asia/Seoul": ("Сеул",),
+    "Asia/Tokyo": ("Токио", "Япония"),
+    "Australia/Sydney": ("Сидней",),
+    "America/New_York": ("Нью-Йорк", "Майами", "Бостон", "new york"),
+    "America/Toronto": ("Торонто",),
+    "America/Chicago": ("Чикаго",),
+    "America/Los_Angeles": ("Лос-Анджелес", "Сан-Франциско", "Сиэтл"),
+    "America/Mexico_City": ("Мехико",),
+    "America/Argentina/Buenos_Aires": ("Буэнос-Айрес", "Аргентина"),
+    "America/Sao_Paulo": ("Сан-Паулу",),
 }
+
+# Offsets that are not whole hours have no Etc/GMT zone.
+_FRACTIONAL_OFFSETS: dict[int, str] = {
+    210: "Asia/Tehran",
+    270: "Asia/Kabul",
+    330: "Asia/Kolkata",
+    345: "Asia/Kathmandu",
+    390: "Asia/Yangon",
+    570: "Australia/Darwin",
+}
+
+
+def _city_key(name: str) -> str:
+    return " ".join(name.lower().replace("ё", "е").replace("-", " ").split())
+
+
+_CITY_ALIASES: dict[str, str] = {
+    _city_key(name): zone for zone, names in _ZONES.items() for name in names
+}
+
+
+def _known_zone(name: str) -> str | None:
+    try:
+        ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        return None
+    return name
 
 
 def parse_timezone_input(raw: str) -> str | None:
@@ -206,36 +282,30 @@ def parse_timezone_input(raw: str) -> str | None:
     if not text or len(text) > 128:
         return None
     low = text.lower()
-    if low in _CITY_ALIASES:
-        return _CITY_ALIASES[low]
+    city = _CITY_ALIASES.get(_city_key(text))
+    if city:
+        return city
     if low in {"utc", "gmt", "utc+0", "utc-0", "0"}:
         return "UTC"
     m = _UTC_OFFSET_RE.match(text)
     if m:
-        sign, hours_s = m.group(1), m.group(2)
-        offset = int(hours_s) * (1 if sign == "+" else -1)
+        minutes = int(m.group(2)) * 60 + int(m.group(3) or 0)
+        if m.group(1) == "-":
+            minutes = -minutes
         if low.startswith(("мск", "msk")):
-            offset += 3
-        hours, sign = abs(offset), "+" if offset >= 0 else "-"
-        if 0 <= hours <= 14:
-            if hours == 0:
-                return "UTC"
-            # POSIX Etc/GMT uses inverted sign: Etc/GMT-3 == UTC+3
-            inverted = "-" if sign == "+" else "+"
-            zone = f"Etc/GMT{inverted}{hours}"
-            try:
-                ZoneInfo(zone)
-                return zone
-            except (ZoneInfoNotFoundError, ValueError, OSError):
-                return None
-        return None
+            minutes += 180
+        if minutes % 60:
+            return _FRACTIONAL_OFFSETS.get(minutes)
+        hours = minutes // 60
+        if hours == 0:
+            return "UTC"
+        if not -12 <= hours <= 14:
+            return None
+        # POSIX Etc/GMT uses the inverted sign: Etc/GMT-3 == UTC+3
+        return _known_zone(f"Etc/GMT{-hours:+d}")
     if not re.fullmatch(r"[A-Za-z0-9_+/-]+", text):
         return None
-    try:
-        ZoneInfo(text)
-        return text
-    except (ZoneInfoNotFoundError, ValueError, OSError):
-        return None
+    return _known_zone(text)
 
 
 def space_zone(tz_name: str) -> ZoneInfo:
@@ -245,25 +315,20 @@ def space_zone(tz_name: str) -> ZoneInfo:
         return ZoneInfo("Europe/Moscow")
 
 
-def timezone_label(tz_name: str) -> str:
-    for label, preset in (
-        ("Москва (UTC+3)", "Europe/Moscow"),
-        ("Минск (UTC+3)", "Europe/Minsk"),
-        ("Алматы (UTC+5)", "Asia/Almaty"),
-        ("Белград", "Europe/Belgrade"),
-        ("Тбилиси (UTC+4)", "Asia/Tbilisi"),
-        ("Ереван (UTC+4)", "Asia/Yerevan"),
-        ("Дубай (UTC+4)", "Asia/Dubai"),
-        ("Екатеринбург (UTC+5)", "Asia/Yekaterinburg"),
-        ("Новосибирск (UTC+7)", "Asia/Novosibirsk"),
-        ("Владивосток (UTC+10)", "Asia/Vladivostok"),
-        ("Лондон", "Europe/London"),
-        ("Нью-Йорк", "America/New_York"),
-    ):
-        if tz_name == preset:
-            return label
-    if tz_name.startswith("Etc/GMT-"):
-        return f"UTC+{tz_name.removeprefix('Etc/GMT-')}"
-    if tz_name.startswith("Etc/GMT+"):
-        return f"UTC-{tz_name.removeprefix('Etc/GMT+')}"
-    return tz_name
+def utc_offset_label(tz_name: str, at: datetime | None = None) -> str:
+    """The current offset of a zone: «+3», «+5:30»; empty for UTC itself."""
+    moment = (at or datetime.now(UTC)).astimezone(space_zone(tz_name))
+    minutes = int((moment.utcoffset() or timedelta(0)).total_seconds() // 60)
+    if not minutes:
+        return ""
+    hours, rest = divmod(abs(minutes), 60)
+    return f"{'+' if minutes > 0 else '-'}{hours}" + (f":{rest:02d}" if rest else "")
+
+
+def timezone_label(tz_name: str, at: datetime | None = None) -> str:
+    """«Самара (UTC+4)» for known cities, otherwise the zone name with its offset."""
+    offset = f"UTC{utc_offset_label(tz_name, at)}"
+    if tz_name == "UTC" or tz_name.startswith("Etc/GMT"):
+        return offset
+    names = _ZONES.get(tz_name)
+    return f"{names[0] if names else tz_name} ({offset})"

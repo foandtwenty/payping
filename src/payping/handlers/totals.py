@@ -9,7 +9,13 @@ from aiogram.types import CallbackQuery, Message
 from payping.dates import add_months, space_zone
 from payping.db import Database
 from payping.formatting import format_totals_overview, format_totals_pages
-from payping.handlers.helpers import ensure_chat_space, render_panel, safe_edit_or_send, space_today
+from payping.handlers.helpers import (
+    Words,
+    ensure_chat_space,
+    render_panel,
+    safe_edit_or_send,
+    space_today,
+)
 from payping.keyboards import totals_kb
 from payping.models import Space
 from payping.rates import FxRatesService, compute_totals, month_end_summary
@@ -54,6 +60,7 @@ async def _build_totals_pages(
 
 
 @router.message(Command("total"))
+@router.message(Words("расходы", "мои расходы", "траты", "итоги", "итого"))
 async def cmd_total(
     message: Message,
     db: Database,

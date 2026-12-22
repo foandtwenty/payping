@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import asdict
+from collections.abc import Sequence
 from datetime import date
 from io import BytesIO
 from time import monotonic, time
@@ -17,28 +17,41 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 from aiogram.utils.chat_action import ChatActionSender
 
 from payping.config import Settings
-from payping.dates import format_date_ru, format_remind_days_ru
+from payping.dates import (
+    format_date_ru,
+    roll_forward_to_date,
+    timezone_label,
+)
 from payping.db import Database, SubscriptionLimitReached
-from payping.formatting import esc, format_draft_card, format_subscription_card
+from payping.formatting import (
+    esc,
+    format_draft_card,
+    format_misread,
+    format_subscription_card,
+)
+from payping.handlers.answers import parse_answer, period_changes
 from payping.handlers.helpers import (
+    ONLY_TEXT,
+    Words,
     display_user_name,
     ensure_chat_space,
     get_bot_username,
-    home_screen,
     render_panel,
     render_screen,
     safe_edit_or_send,
     saved_payment_methods,
+    show_home,
     space_today,
     try_delete_user_message,
 )
 from payping.keyboards import (
     add_card_kb,
     group_add_launch_kb,
-    main_menu_kb,
     payment_methods_kb,
     quick_hint_kb,
+    saved_payment_kb,
     subscription_card_kb,
+    way_out_kb,
 )
 from payping.models import (
     BillingPeriod,
@@ -46,18 +59,14 @@ from payping.models import (
     Subscription,
     default_remind_days,
     format_money,
-    format_period_short,
+    format_period_label,
 )
 from payping.parsing import (
-    PAYMENT_METHOD_HINT,
     PERIOD_INPUT_HINT,
+    REMIND_QUESTION,
     QuickAddDraft,
-    parse_amount_and_currency,
     parse_date_input,
-    parse_payment_method,
-    parse_period_input,
     parse_quick_add,
-    parse_remind_days,
 )
 from payping.permissions import can_edit_space
 from payping.rates import FxRatesService
@@ -76,6 +85,10 @@ router = Router(name="add_flow")
 _ocr_lock = asyncio.Lock()
 _ocr_recent: dict[int, float] = {}
 OCR_COOLDOWN = 15
+MAX_LINES = 20
+MAX_NAME_SUGGESTION = 24
+EXAMPLE = "<code>Netflix 799 16</code>"
+TOO_LARGE_PHOTO = "<b>Такую картинку не прочитаю.</b> Нужен PNG или JPEG до 4 МБ и 8 мегапикселей."
 
 
 class AddSubStates(StatesGroup):
@@ -91,99 +104,170 @@ def _input_field(draft: dict[str, Any]) -> str | None:
     return "period" if draft.get("needs_period") else None
 
 
-def _matches_draft(sub: Subscription, draft: dict[str, Any]) -> bool:
-    return (
-        " ".join(sub.name.split()).casefold() == " ".join(draft["name"].split()).casefold()
-        and sub.amount_minor == draft["amount_minor"]
-        and sub.currency == draft["currency"]
-        and sub.billing_period == draft["billing_period"]
-        and sub.next_billing_date.isoformat() == draft["next_billing_date"]
+def _due_date(draft: dict[str, Any], today: date) -> date:
+    """The next charge: an automatic payment entered with a past date is already on its way."""
+    return roll_forward_to_date(
+        date.fromisoformat(draft["next_billing_date"]),
+        draft["billing_period"],
+        draft["anchor_day"],
+        today,
     )
 
 
-def _saved_banner(sub) -> str:
-    if sub.is_paused or not sub.remind_days:
+def _name_key(name: str) -> str:
+    return " ".join(name.split()).casefold()
+
+
+def _matches_draft(sub: Subscription, draft: dict[str, Any], today: date) -> bool:
+    return (
+        _name_key(sub.name) == _name_key(draft["name"])
+        and sub.amount_minor == draft["amount_minor"]
+        and sub.currency == draft["currency"]
+        and sub.billing_period == draft["billing_period"]
+        and sub.next_billing_date == _due_date(draft, today)
+    )
+
+
+async def _similar_payment(
+    db: Database, chat_id: int, draft: dict[str, Any], today: date
+) -> tuple[Subscription | None, str]:
+    """A payment the new one may repeat, and a note about it."""
+    name = _name_key(draft["name"])
+    subs = [sub for sub in await db.list_subscriptions(chat_id) if _name_key(sub.name) == name]
+    for sub in subs:
+        if _matches_draft(sub, draft, today):
+            return sub, "Похоже, такой платёж уже есть."
+    for sub in subs:
+        if not sub.is_settled:
+            amount = esc(format_money(sub.amount_on(sub.next_billing_date), sub.currency))
+            due = format_date_ru(sub.next_billing_date, today, full=True)
+            return sub, f"«{esc(sub.name)}» уже есть: {amount}, {due}."
+    return None, ""
+
+
+def _saved_banner(space: Space, *, first: bool) -> str:
+    if not first or space.is_group:
         return "<i>✓ Сохранено</i>"
-    return f"<i>✓ Сохранено. Напомню {format_remind_days_ru(sub.remind_days)}.</i>"
+    return (
+        "<i>✓ Сохранено. Напоминания приходят в "
+        f"{space.reminder_hour:02d}:{space.reminder_minute:02d}, часовой пояс — "
+        f"{esc(timezone_label(space.timezone))}. Поменять можно в настройках.</i>"
+    )
 
 
-async def _render_card(
-    db: Database, message: Message, state: FSMContext, space: Space, *, error: str = ""
-) -> None:
-    draft = await state.get_data()
-    field = _input_field(draft)
+def _payment_lines(raw: str, space: Space) -> tuple[list[str], str]:
+    """(payments of a message, notice about the lines that are left out).
+
+    One payment may also take several lines: a name, then an amount, then a date.
+    """
+    today = space_today(space)
+    lines = [line.strip() for line in raw.splitlines() if line.strip()]
+    payments = [line for line in lines if parse_quick_add(line, today, space.base_currency)]
+    whole = " ".join(lines)
+    if len(payments) < 2 and parse_quick_add(whole, today, space.base_currency):
+        return [whole], ""
+    if len(payments) > MAX_LINES:
+        return payments[:MAX_LINES], (
+            f"<b>Беру первые {MAX_LINES} платежей.</b> Остальные пришли следующим сообщением."
+        )
+    left_out = " ".join(line for line in lines if line not in payments)
+    return payments, format_misread(left_out, "Пропускаю.") if payments and left_out else ""
+
+
+def _prompt(field: str | None, draft: dict[str, Any], has_methods: bool, *, private: bool) -> str:
     currency = esc(draft["currency"])
-    prompts = {
-        "name": (
+    if field == "name" and draft["mode"] == "review":
+        text = (
             "<b>Как называется платёж?</b>\nНапример, <code>Netflix</code> или <code>Аренда</code>."
             "\n\nИли напиши всё сразу: <code>Netflix 799 16</code>"
-            if draft["mode"] == "review"
-            else "<b>Новое название?</b>"
-        ),
+        )
+        if private and not draft.get("from_photo") and not draft.get("target_chat_title"):
+            text += "\nА ещё можно прислать скриншот подписки — я заполню карточку сам."
+        return text
+    if field in {"amount", "date"} and draft.get(f"photo_{field}s"):
+        return (
+            f"<b>На скриншоте несколько сумм.</b>\nВыбери нужную или напиши свою (без валюты — {currency})."
+            if field == "amount"
+            else "<b>На скриншоте несколько дат.</b>\nВыбери дату списания или напиши свою."
+        )
+    once = draft["billing_period"] == BillingPeriod.ONCE
+    prompts = {
+        "name": "<b>Новое название?</b>",
         "amount": (
             f"<b>Сколько стоит?</b>\nНапример, <code>799</code> или <code>20$</code>. "
             f"Без валюты посчитаю в {currency}."
         ),
         "date": (
-            "<b>Когда следующее списание?</b>\nВыбери ниже или напиши: "
-            "<code>16</code>, <code>16.12</code>, <code>16 декабря</code>."
+            f"<b>{'Когда оплатить' if once else 'Когда следующее списание'}?</b>\n"
+            "Выбери ниже или напиши: <code>16</code>, <code>16.12</code>, <code>16 декабря</code>."
         ),
         "period": "<b>Как часто списывается?</b>",
         "period_custom": PERIOD_INPUT_HINT,
-        "method": (
-            "<b>Чем платишь?</b>\nНапример, <code>Visa 4029</code> или <code>Т-Банк</code>. "
-            "Чтобы убрать, отправь <code>-</code>."
+        "method": "<b>Чем платишь?</b>\n"
+        + (
+            "Выбери из сохранённых или напиши новый."
+            if has_methods
+            else "Например, <code>Visa 4029</code> или <code>Т-Банк</code>."
         ),
-        "note": (
-            "<b>Заметка</b>\nНапример, ссылка на отмену подписки. "
-            "Чтобы убрать, отправь <code>-</code>."
-        ),
-        "promo": (
-            "<b>До какого числа действует промо-цена?</b>\nНапример, <code>16.02</code>. "
-            "Чтобы убрать промо, отправь <code>-</code>."
-        ),
-        "promo_amount": (
-            f"<b>Сколько будет стоить после промо?</b>\nСумма в {currency}, "
-            "или <code>-</code>, если не знаешь."
-        ),
-        "remind_text": (
-            "<b>За сколько дней напомнить?</b>\nДо 6 чисел через запятую, "
-            "например <code>7, 2, 0</code> (0 — в день оплаты)."
-        ),
+        "note": "<b>Заметка</b>\nНапример, ссылка на отмену подписки.",
+        "promo": "<b>До какого числа действует промо-цена?</b>\nНапример, <code>16.02</code>.",
+        "promo_amount": f"<b>Сколько будет стоить после промо?</b>\nНапиши сумму в {currency}.",
+        "remind_text": f"<b>Свой срок</b>\n{REMIND_QUESTION}",
     }
+    return prompts.get(field or "", "")
+
+
+async def _render_card(
+    db: Database,
+    message: Message,
+    state: FSMContext,
+    space: Space,
+    *,
+    banner: str = "",
+    notice: str = "",
+    error: str = "",
+) -> None:
+    """Show the draft with the current question.
+
+    ``banner`` goes above the card, ``notice`` before the question and ``error`` replaces it.
+    """
+    draft = await state.get_data()
+    today = space_today(space)
+    field = _input_field(draft)
+    private = message.chat.type == "private"
     methods = await saved_payment_methods(db, space.chat_id) if field == "method" else {}
-    hint = error or prompts.get(field or "", "")
-    if field == "name" and not draft.get("from_photo") and not error and not space.is_group:
-        hint += "\nА ещё можно прислать скриншот подписки — я заполню карточку сам."
-    if methods and not error:
-        hint = (
-            "<b>Чем платишь?</b>\nВыбери из сохранённых или напиши новый. "
-            "Чтобы убрать, отправь <code>-</code>."
-        )
-    if field in prompts and field != "period" and message.chat.type != "private":
-        hint += "\n<i>Ответь на это сообщение.</i>"
-    text = format_draft_card(draft, space_today(space))
+    question = error or _prompt(field, draft, bool(methods), private=private)
+    if question and not private and field not in {"period", "options", "reminders", None}:
+        question += "\n<i>Ответь на это сообщение.</i>"
+
+    shown = draft
+    if draft.get("next_billing_date"):
+        shown = {**draft, "next_billing_date": _due_date(draft, today).isoformat()}
+    text = (f"{banner}\n\n" if banner else "") + format_draft_card(shown, today)
     if draft.get("from_photo"):
         text += "\n\n<i>Заполнено по скриншоту — проверь перед сохранением.</i>"
-    choices = draft.get(f"photo_{field}s", []) if field in {"amount", "date"} else []
-    if choices and not error:
-        hint = (
-            f"<b>На скриншоте несколько сумм.</b>\nВыбери нужную или напиши свою (без валюты — {currency})."
-            if field == "amount"
-            else "<b>На скриншоте несколько дат.</b>\nВыбери дату списания или напиши свою."
-        )
-    if hint:
-        text += f"\n\n{hint}"
-    mode = "period" if field == "period" else draft["mode"]
-    filled = all(draft.get(k) for k in ("name", "amount_minor", "next_billing_date"))
+    if notice:
+        text += f"\n\n{notice}"
+    if question:
+        text += f"\n\n{question}"
+
+    filled = {
+        "method": draft.get("payment_method"),
+        "note": draft.get("note"),
+        "promo": draft.get("promo_end_date"),
+    }
+    clear = "Не знаю" if field == "promo_amount" else "Убрать" if filled.get(field or "") else ""
     markup = add_card_kb(
-        mode,
+        "period" if field == "period" else draft["mode"],
         field,
         draft["billing_period"],
         draft["remind_days"],
         needs_period=bool(draft.get("needs_period")),
-        filled=filled,
+        filled=all(draft.get(k) for k in ("name", "amount_minor", "next_billing_date")),
+        clear=clear,
+        queued=bool(draft.get("queue")),
     )
+    choices = draft.get(f"photo_{field}s", []) if field in {"amount", "date"} else []
     if choices:
         rows = []
         for index, option in enumerate(choices):
@@ -197,21 +281,20 @@ async def _render_card(
                 text=button_text, callback_data=f"add:photo:{field}:{index}",
             )])
         if field == "date":
-            # Keep back/cancel and the text prompt without unrelated date presets.
-            markup.inline_keyboard = markup.inline_keyboard[-1:]
+            # The dates of the screenshot replace the usual ones.
+            del markup.inline_keyboard[:2]
         markup.inline_keyboard[:0] = rows
     if draft["mode"] == "review" and field is None:
-        match = next(
-            (sub for sub in await db.list_subscriptions(space.chat_id) if _matches_draft(sub, draft)),
-            None,
-        )
-        if match:
-            text += "\n\n<i>Похоже, такой платёж уже есть.</i>"
+        similar, note = await _similar_payment(db, space.chat_id, draft, today)
+        if similar:
+            text += f"\n\n<i>{note}</i>"
             markup.inline_keyboard.insert(1, [
-                InlineKeyboardButton(text="Открыть похожий", callback_data=f"add:dupe:{match.id}")
+                InlineKeyboardButton(text="Открыть похожий", callback_data=f"add:dupe:{similar.id}")
             ])
     if field == "method":
-        markup = payment_methods_kb(methods, "add:method", "add:show:options")
+        markup = payment_methods_kb(
+            methods, "add:method", "add:show:options", clear_cb="add:clear" if clear else None
+        )
     panel_id = await render_panel(
         db, message, draft.get("panel_id"), text, markup, owner_id=state.key.user_id
     )
@@ -222,33 +305,47 @@ async def _render_card(
     )
 
 
+async def repeat_card(db: Database, message: Message, state: FSMContext, notice: str) -> None:
+    """Show the card again after a message that cannot be an answer."""
+    space = await db.get_space((await state.get_data()).get("target_chat_id", message.chat.id))
+    if space is not None:
+        await _render_card(db, message, state, space, notice=notice)
+    await try_delete_user_message(message)
+
+
 async def _start_card(
     db: Database,
     message: Message,
     state: FSMContext,
     space: Space,
     *,
+    lines: Sequence[str] = (),
+    name: str = "",
+    prefilled: dict[str, Any] | None = None,
     source_topic: int | None = None,
-    quick: QuickAddDraft | None = None,
-    screenshot: dict[str, Any] | None = None,
+    banner: str = "",
+    notice: str = "",
 ) -> None:
+    """Open a new card. ``lines`` are payments typed at once: they are added one after another."""
     await state.clear()
     await state.update_data(
         target_chat_id=space.chat_id,
-        target_chat_title=(space.title or "Группа") if space.is_group else "",
+        # Named only when the card is filled in a private chat for a group.
+        target_chat_title=(space.title or "Группа") if message.chat.id != space.chat_id else "",
         source_topic=source_topic,
         mode="review",
         currency=space.base_currency,
         billing_period=BillingPeriod.MONTHLY,
         remind_days=default_remind_days(BillingPeriod.MONTHLY),
+        name=name,
+        queue=list(lines[1:]),
     )
-    if quick is not None:
-        await _apply_quick(state, quick)
-    if screenshot:
-        if "billing_period" in screenshot:
-            screenshot["remind_days"] = default_remind_days(screenshot["billing_period"])
-        await state.update_data(screenshot, needs_period="billing_period" not in screenshot, from_photo=True)
-    await _render_card(db, message, state, space)
+    if lines:
+        quick = parse_quick_add(lines[0], space_today(space), space.base_currency)
+        if quick is not None:
+            notice = "\n".join(filter(None, (notice, await _apply_quick(state, quick))))
+    await state.update_data(prefilled or {})
+    await _render_card(db, message, state, space, banner=banner, notice=notice)
     await state.set_state(AddSubStates.card)
 
 
@@ -258,34 +355,65 @@ async def start_add_card(
     state: FSMContext,
     target_space: Space,
     source_topic: int | None = None,
+    name: str = "",
 ) -> None:
     message = target.message if isinstance(target, CallbackQuery) else target
     if isinstance(message, Message):
         await _start_card(
-            db,
-            message,
-            state,
-            target_space,
-            source_topic=source_topic,
+            db, message, state, target_space, source_topic=source_topic, name=name
         )
 
 
-async def _apply_quick(state: FSMContext, quick: QuickAddDraft) -> None:
-    values = asdict(quick)
-    values["next_billing_date"] = quick.next_billing_date.isoformat()
+async def _apply_quick(state: FSMContext, quick: QuickAddDraft) -> str:
+    """Fill the card from one line. Returns a notice about words that could not be used."""
     data = await state.get_data()
+    changes: dict[str, Any] = {
+        "name": quick.name,
+        "amount_minor": quick.amount_minor,
+        "currency": quick.currency,
+        "billing_period": quick.billing_period,
+        "remind_days": quick.remind_days,
+    }
+    if quick.next_billing_date is not None:
+        changes["next_billing_date"] = quick.next_billing_date.isoformat()
+        changes["anchor_day"] = quick.anchor_day
+    if quick.payment_method:
+        changes["payment_method"] = quick.payment_method
     if quick.currency != data.get("currency"):
-        values["promo_after_amount_minor"] = None
-    await state.update_data(values)
+        changes["promo_after_amount_minor"] = None
+    await state.update_data(changes)
+    if not quick.unclear:
+        return ""
+    return format_misread(
+        quick.unclear, "Проверь карточку перед сохранением." if quick.next_billing_date else ""
+    )
+
+
+async def _show_group_launcher(db: Database, message: Message, space: Space, username: str) -> None:
+    await render_panel(
+        db,
+        message,
+        None,
+        "<b>Новый платёж для этого чата</b>\n"
+        "Заполни карточку в личке, чтобы не спамить в группе, "
+        "или отправь одной строкой прямо здесь:\n"
+        "<code>/add Spotify 7.49$ 18</code>",
+        reply_markup=group_add_launch_kb(
+            space, username, message.message_thread_id if message.is_topic_message else None
+        ),
+    )
 
 
 @router.message(Command("add"))
+@router.message(
+    Words("добавить", "добавить платеж", "добавить подписку", "новый платеж", "новая подписка")
+)
 async def cmd_add(
     message: Message,
-    command: CommandObject,
     state: FSMContext,
     db: Database,
     bot: Bot,
+    command: CommandObject | None = None,
 ) -> None:
     space = await ensure_chat_space(db, message)
     if (
@@ -294,46 +422,25 @@ async def cmd_add(
         or not await can_edit_space(bot, space, message.from_user.id)
     ):
         await render_panel(
-            db, message, None, "Не удалось подтвердить право на добавление. Проверь права в группе."
-        )
-        return
-
-    raw_args = (command.args or "").strip()
-    if raw_args:
-        today = space_today(space)
-        quick = parse_quick_add(raw_args, today, space.base_currency)
-        if quick is None:
-            await render_panel(
-                db,
-                message,
-                None,
-                "<b>Не понял строку</b>\nНапиши название, сумму и дату, например:\n"
-                "<blockquote><code>/add ChatGPT 20$ 16</code>\n"
-                "<code>/add Spotify 7.49$ 18.12 | Visa</code>\n"
-                "<code>/add Домен 12$ 19.11.2027 год</code></blockquote>\n"
-                "Или отправь просто /add — заполним по шагам.",
-            )
-            return
-        await _start_card(db, message, state, space, quick=quick)
-        return
-
-    if space.is_group:
-        username = await get_bot_username(bot)
-        await render_panel(
             db,
             message,
             None,
-            "<b>Новый платёж для этого чата</b>\n"
-            "Заполни карточку в личке, чтобы не спамить в группе, "
-            "или отправь одной строкой прямо здесь:\n"
-            "<code>/add Spotify 7.49$ 18</code>",
-            reply_markup=group_add_launch_kb(
-                space, username, message.message_thread_id if message.is_topic_message else None
-            ),
+            "Не удалось подтвердить право на добавление. Проверь права в группе.",
+            reply_markup=way_out_kb(),
         )
         return
 
-    await start_add_card(db, message, state, space)
+    raw = (command.args or "").strip() if command else ""
+    if raw:
+        lines, notice = _payment_lines(raw, space)
+        name = "" if lines else _name_only(raw)
+        if not lines and not name:
+            notice = format_misread(raw, "")
+        await _start_card(db, message, state, space, lines=lines, name=name, notice=notice)
+    elif space.is_group:
+        await _show_group_launcher(db, message, space, await get_bot_username(bot))
+    else:
+        await start_add_card(db, message, state, space)
 
 
 @router.callback_query(StateFilter("*"), F.data == "add:start")
@@ -342,29 +449,16 @@ async def cb_add_start(
     state: FSMContext,
     db: Database,
     bot: Bot,
+    suggested_name: str = "",
 ) -> None:
     if not isinstance(call.message, Message):
         await call.answer()
         return
     space = await ensure_chat_space(db, call.message)
     if space.is_group:
-        username = await get_bot_username(bot)
-        await safe_edit_or_send(
-            db,
-            call,
-            "<b>Новый платёж для этого чата</b>\n"
-            "Заполни карточку в личке, чтобы не спамить в группе, "
-            "или отправь одной строкой прямо здесь:\n"
-            "<code>/add Spotify 7.49$ 18</code>",
-            reply_markup=group_add_launch_kb(
-                space,
-                username,
-                call.message.message_thread_id if call.message.is_topic_message else None,
-            ),
-        )
-        await call.answer()
-        return
-    await start_add_card(db, call, state, space)
+        await _show_group_launcher(db, call.message, space, await get_bot_username(bot))
+    else:
+        await start_add_card(db, call, state, space, name=suggested_name)
     await call.answer()
 
 
@@ -373,20 +467,41 @@ async def cb_add_cancel(
     call: CallbackQuery,
     state: FSMContext,
     db: Database,
-    bot: Bot,
     settings: Settings,
     fx_service: FxRatesService,
 ) -> None:
     await state.clear()
-    if not isinstance(call.message, Message):
-        await call.answer("Отменено")
-        return
     await call.answer("Отменено")
-    space = await ensure_chat_space(db, call.message)
-    username = await get_bot_username(bot)
-    topic = call.message.message_thread_id if call.message.is_topic_message else None
-    text, kb = await home_screen(db, space, settings.bot_display_name, fx_service, username, topic)
-    await safe_edit_or_send(db, call, text, reply_markup=kb)
+    await show_home(db, call, settings.bot_display_name, fx_service)
+
+
+async def _next_card(
+    db: Database,
+    call: CallbackQuery,
+    state: FSMContext,
+    space: Space,
+    data: dict[str, Any],
+    banner: str = "",
+) -> None:
+    """Go on with the next of the payments that were typed at once."""
+    assert isinstance(call.message, Message)
+    await _start_card(
+        db,
+        call.message,
+        state,
+        space,
+        lines=data["queue"],
+        source_topic=data.get("source_topic"),
+        banner=banner,
+    )
+
+
+@router.callback_query(AddSubStates.card, F.data == "add:skip")
+async def cb_add_skip(
+    call: CallbackQuery, state: FSMContext, db: Database, add_space: Space
+) -> None:
+    await call.answer("Пропущено")
+    await _next_card(db, call, state, add_space, await state.get_data())
 
 
 @router.callback_query(
@@ -400,22 +515,46 @@ async def cb_card_action(
     data = await state.get_data()
     if action == "dupe":
         sub = await db.get_subscription(int(args[0]))
-        if sub is None or sub.chat_id != add_space.chat_id or sub.is_archived or not _matches_draft(sub, data):
+        today = space_today(add_space)
+        if (
+            sub is None
+            or sub.chat_id != add_space.chat_id
+            or sub.is_archived
+            or _name_key(sub.name) != _name_key(data["name"])
+        ):
             await call.answer("Похожий платёж уже изменился.", show_alert=True)
             await _render_card(db, call.message, state, add_space)
             return
-        back = InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="‹ К новому платежу", callback_data="add:show:review")
-        ]])
+        rows = [[InlineKeyboardButton(text="‹ К новому платежу", callback_data="add:show:review")]]
+        if call.message.chat.id == add_space.chat_id:
+            # The draft is not needed when the payment it repeats is changed instead.
+            rows.insert(0, [
+                InlineKeyboardButton(text="Изменить этот", callback_data=f"sub:manage:{sub.id}")
+            ])
         panel = await render_panel(
-            db, call.message, data["panel_id"],
-            format_subscription_card(sub, space_today(add_space)), back, owner_id=state.key.user_id,
+            db,
+            call.message,
+            data["panel_id"],
+            format_subscription_card(sub, today),
+            InlineKeyboardMarkup(inline_keyboard=rows),
+            owner_id=state.key.user_id,
         )
         await state.update_data(panel_id=panel, panel_buttons=["add:show:review"], last_input=time())
         await call.answer()
         return
     if action == "show":
         await state.update_data(mode=args[0])
+    elif action == "clear":
+        cleared = {
+            "method": {"payment_method": ""},
+            "note": {"note": ""},
+            "promo": {"promo_end_date": None, "promo_after_amount_minor": None},
+            "promo_amount": {
+                "promo_end_date": data.get("pending_promo_date"),
+                "promo_after_amount_minor": None,
+            },
+        }
+        await state.update_data(cleared[data["mode"]], mode="review")
     elif action == "photo":
         field, index = args
         choices = data.get(f"photo_{field}s", [])
@@ -434,9 +573,7 @@ async def cb_card_action(
             return
         await state.update_data(payment_method=methods[args[0]], mode="review")
     elif action == "per":
-        period = ":".join(args)
-        days = data["remind_days"] if data.get("custom_reminders") else default_remind_days(period)
-        await state.update_data(billing_period=period, remind_days=days, mode="review", needs_period=False)
+        await state.update_data(period_changes(":".join(args), data), mode="review")
     elif action == "date":
         date_token = {"today": "сегодня", "tomorrow": "завтра", "d1": "1", "d15": "15"}[args[0]]
         picked = parse_date_input(date_token, space_today(add_space))
@@ -455,15 +592,46 @@ async def cb_card_action(
     await _render_card(db, call.message, state, add_space)
 
 
+async def _screenshot_problem(
+    db: Database, message: Message, state: FSMContext, space: Space, text: str
+) -> None:
+    if await state.get_state() == AddSubStates.card.state:
+        await _render_card(db, message, state, space, notice=text)
+    else:
+        await render_panel(db, message, None, text, reply_markup=quick_hint_kb())
+    await try_delete_user_message(message)
+
+
 @router.message(
     StateFilter(None, AddSubStates.card), F.chat.type == "private",
     F.photo | F.document.mime_type.in_({"image/png", "image/jpeg"}),
 )
-async def msg_screenshot(message: Message, state: FSMContext, db: Database, bot: Bot) -> None:
-    space = await ensure_chat_space(db, message)
-    data = await state.get_data()
-    if data.get("target_chat_id", space.chat_id) != space.chat_id:
-        await message.answer("Сначала закончи добавление в группу. Скриншот можно отправить для личного платежа.")
+async def msg_screenshot(
+    message: Message,
+    state: FSMContext,
+    db: Database,
+    bot: Bot,
+    add_space: Space | None = None,
+) -> None:
+    space = add_space or await ensure_chat_space(db, message)
+    draft = await state.get_data() if await state.get_state() else {}
+    if space.is_group:
+        await _screenshot_problem(
+            db,
+            message,
+            state,
+            space,
+            "<b>Для группы скриншот не подойдёт.</b> Заполни карточку текстом.",
+        )
+        return
+    if draft and (draft["mode"] != "review" or _input_field(draft) in {None, "period"}):
+        await _screenshot_problem(
+            db,
+            message,
+            state,
+            space,
+            "<b>Сначала закончи с этим платежом,</b> потом пришли следующий скриншот.",
+        )
         return
     photo = message.photo[-1] if message.photo else None
     document = message.document if not photo else None
@@ -474,20 +642,38 @@ async def msg_screenshot(message: Message, state: FSMContext, db: Database, bot:
         or (document and document.file_size is None)
         or (photo and photo.height * photo.width > MAX_PHOTO_PIXELS)
     ):
-        await message.answer("Пришли изображение до 4 МБ и 8 мегапикселей.")
+        await _screenshot_problem(db, message, state, space, TOO_LARGE_PHOTO)
         return
     if _ocr_lock.locked():
-        await message.answer("Сейчас распознаю другой скриншот. Попробуй через несколько секунд.")
+        await _screenshot_problem(
+            db,
+            message,
+            state,
+            space,
+            "<b>Сейчас читаю другой скриншот.</b> Пришли этот ещё раз через несколько секунд.",
+        )
         return
     now = monotonic()
     for chat_id, deadline in list(_ocr_recent.items()):
         if deadline <= now:
             del _ocr_recent[chat_id]
     if message.chat.id in _ocr_recent:
-        await message.answer("Подожди несколько секунд перед следующим скриншотом.")
+        await _screenshot_problem(
+            db,
+            message,
+            state,
+            space,
+            "<b>Слишком быстро.</b> Пришли скриншот ещё раз через несколько секунд.",
+        )
         return
     _ocr_recent[message.chat.id] = now + OCR_COOLDOWN
+    if not draft:
+        await render_panel(db, message, None, "<i>Читаю скриншот…</i>")
     fields: dict[str, Any] = {}
+    problem = (
+        "<b>Не получилось прочитать скриншот.</b> Пришли его файлом, без сжатия, "
+        f"или напиши платёж текстом: {EXAMPLE}."
+    )
     async with _ocr_lock, ChatActionSender.typing(chat_id=message.chat.id, bot=bot):
         try:
             image = BytesIO()
@@ -496,7 +682,7 @@ async def msg_screenshot(message: Message, state: FSMContext, db: Database, bot:
             if len(payload) > MAX_PHOTO_BYTES or (
                 document and not await asyncio.to_thread(supported_document_image, payload)
             ):
-                await message.answer("Пришли скриншот в PNG или JPEG до 4 МБ и 8 мегапикселей.")
+                await _screenshot_problem(db, message, state, space, TOO_LARGE_PHOTO)
                 return
             today = space_today(space)
             caption = message.caption or ""
@@ -511,16 +697,29 @@ async def msg_screenshot(message: Message, state: FSMContext, db: Database, bot:
                 except TimeoutError:
                     pass
         except RecognitionUnavailable:
-            if not fields:
-                await message.answer("Распознавание временно недоступно. Платёж можно добавить через /add.")
-                return
+            problem = (
+                "<b>Сейчас не могу читать скриншоты.</b> "
+                f"Напиши платёж текстом, например {EXAMPLE}."
+            )
         except (OSError, TimeoutError, TelegramAPIError) as exc:
             logger.warning("Could not read screenshot (%s)", type(exc).__name__)
     if not fields:
-        await message.answer("Не удалось прочитать данные. Пришли скриншот файлом, без сжатия, или добавь платёж через /add.")
+        await _screenshot_problem(db, message, state, space, problem)
         return
-    await _start_card(db, message, state, space, screenshot=fields)
+    await _start_card(db, message, state, space, prefilled=_with_typed(fields, draft))
     await try_delete_user_message(message)
+
+
+def _with_typed(fields: dict[str, Any], draft: dict[str, Any]) -> dict[str, Any]:
+    """The card for a screenshot. What was typed before it stays."""
+    fields = {**fields, "from_photo": True, "needs_period": "billing_period" not in fields}
+    if "billing_period" in fields:
+        fields["remind_days"] = default_remind_days(fields["billing_period"])
+    if draft.get("name"):
+        fields["name"] = draft["name"]
+    if draft.get("amount_minor"):
+        fields |= {"amount_minor": draft["amount_minor"], "currency": draft["currency"]}
+    return {**fields, "queue": draft.get("queue", [])}
 
 
 @router.message(AddSubStates.card, ~F.text | ~F.text.startswith("/"))
@@ -529,111 +728,97 @@ async def msg_card_input(
 ) -> None:
     data = await state.get_data()
     field = _input_field(data)
-    if not message.text:
-        await _render_card(
-            db, message, state, add_space, error="Отправь текст или нажми кнопку под карточкой."
-        )
-        return
-    raw = message.text.strip()
-    today = space_today(add_space)
-    if field == "name" and data["mode"] == "review":
-        quick = parse_quick_add(raw, today, add_space.base_currency)
-        if quick is not None:
-            await _apply_quick(state, quick)
-            await _render_card(db, message, state, add_space)
-            await try_delete_user_message(message)
-            return
-    changes, error = _parse_field(field, raw, data, today)
-    if changes:
-        await state.update_data({"mode": "review", **changes})
-    await _render_card(db, message, state, add_space, error=error)
-    if changes:
+    raw = (message.text or "").strip()
+    if not raw:
+        await _render_card(db, message, state, add_space, notice=ONLY_TEXT)
         await try_delete_user_message(message)
+        return
+    notice = error = ""
+    today = space_today(add_space)
+    lines: list[str] = []
+    if data["mode"] == "review" and field in {"name", None}:
+        lines, notice = _payment_lines(raw, add_space)
+    if lines and field == "name":
+        first, *others = lines
+        quick = parse_quick_add(first, today, add_space.base_currency)
+        assert quick is not None
+        notice = "\n".join(filter(None, (await _apply_quick(state, quick), notice)))
+        await state.update_data(queue=[*others, *data.get("queue", [])])
+    elif lines:
+        await state.update_data(queue=[*data.get("queue", []), *lines][:MAX_LINES])
+        notice = "<b>Записал.</b> Сохрани этот платёж, и перейдём к следующему."
+    elif field is None:
+        error = "<b>Карточка готова.</b> Нажми «Сохранить» или «Изменить»."
+    elif field == "options":
+        error = "<b>Выбери кнопкой, что изменить.</b>"
+    else:
+        # The same questions, only without buttons.
+        field = {"period_custom": "period", "remind_text": "reminders"}.get(field, field)
+        changes, error = parse_answer(field, raw, data, today)
+        if changes:
+            mode = "reminders" if field == "reminders" else "review"
+            if "pending_promo_date" in changes:
+                mode = "promo_amount"
+            await state.update_data(changes, mode=mode)
+    await _render_card(db, message, state, add_space, notice=notice, error=error)
+    await try_delete_user_message(message)
+
+
+def _name_only(raw: str) -> str:
+    """A short message without numbers can be the name of a payment."""
+    name = " ".join(raw.split())
+    has_digits = any(char.isdigit() for char in name)
+    return "" if has_digits or "?" in name or len(name) > MAX_NAME_SUGGESTION else name
+
+
+def _find_payment(subs: list[Subscription], text: str) -> Subscription | None:
+    """The payment somebody means by typing its name, whole or in part."""
+    text = _name_key(text)
+    names = [(_name_key(sub.name), sub) for sub in subs]
+    found = [sub for name, sub in names if name == text]
+    if not found and len(text) >= 3:
+        found = [sub for name, sub in names if text in name]
+    return found[0] if len(found) == 1 else None
 
 
 @router.message(StateFilter(None), F.chat.type == "private", F.text, ~F.text.startswith("/"))
 async def msg_private_quick_or_hint(message: Message, state: FSMContext, db: Database) -> None:
     space = await ensure_chat_space(db, message)
     raw = (message.text or "").strip()
-    quick = parse_quick_add(raw, space_today(space), space.base_currency)
-    if quick is not None:
-        await _start_card(db, message, state, space, quick=quick)
+    lines, notice = _payment_lines(raw, space)
+    sub = _find_payment(await db.list_subscriptions(space.chat_id), raw)
+    if sub is not None:
+        today = space_today(space)
+        await render_panel(
+            db,
+            message,
+            None,
+            format_subscription_card(sub, today),
+            reply_markup=subscription_card_kb(sub, today=today),
+        )
         await try_delete_user_message(message)
         return
-    await render_panel(
-        db,
-        message,
-        None,
-        "<b>Не понял, что добавить</b>\n"
-        "Напиши название, сумму и дату одной строкой:\n"
-        "<code>Netflix 799 16</code> или <code>ChatGPT 20$ 16</code>",
-        reply_markup=quick_hint_kb(),
-    )
-
-
-def _parse_field(
-    field: str | None,
-    raw: str,
-    data: dict[str, Any],
-    today: date,
-) -> tuple[dict[str, Any], str]:
-    if field == "period_custom":
-        period = parse_period_input(raw)
-        if period is None:
-            return {}, PERIOD_INPUT_HINT
-        days = data["remind_days"] if data.get("custom_reminders") else default_remind_days(period)
-        return {"billing_period": period, "remind_days": days, "needs_period": False}, ""
-    if field == "method":
-        method = parse_payment_method(raw)
-        if method is None:
-            return {}, PAYMENT_METHOD_HINT
-        return {"payment_method": method}, ""
-    if field in {"name", "note"}:
-        limit = 200 if field == "note" else 80
-        if not raw or len(raw) > limit:
-            return {}, f"Введи текст до {limit} символов."
-        return {field: "" if field != "name" and raw == "-" else raw}, ""
-    if field in {"amount", "promo_amount"}:
-        if field == "promo_amount" and raw == "-":
-            return {
-                "promo_end_date": data["pending_promo_date"],
-                "promo_after_amount_minor": None,
-            }, ""
-        amount = parse_amount_and_currency(raw)
-        if amount is None:
-            return (
-                {},
-                "<b>Не понял сумму.</b> Напиши, например, <code>650</code> или <code>20$</code>.",
-            )
-        minor, currency = amount
-        if field == "amount":
-            changes = {"amount_minor": minor, "currency": currency or data["currency"]}
-            if currency and currency != data["currency"]:
-                changes["promo_after_amount_minor"] = None
-            return changes, ""
-        if currency and currency != data["currency"]:
-            return {}, f"Укажи цену в {esc(data['currency'])} или отправь <code>-</code>."
-        return {"promo_end_date": data["pending_promo_date"], "promo_after_amount_minor": minor}, ""
-    if field in {"date", "promo"}:
-        if field == "promo" and raw == "-":
-            return {"promo_end_date": None, "promo_after_amount_minor": None}, ""
-        picked = parse_date_input(raw, today)
-        if picked is None:
-            return (
-                {},
-                "<b>Не понял дату.</b> Напиши, например, <code>16</code> или <code>16.12</code>.",
-            )
-        if field == "date":
-            return {"next_billing_date": picked[0].isoformat(), "anchor_day": picked[1]}, ""
-        if picked[0] < today:
-            return {}, "<b>Нужна будущая дата.</b> Например, <code>16.02</code>."
-        return {"pending_promo_date": picked[0].isoformat(), "mode": "promo_amount"}, ""
-    if field == "remind_text":
-        days = [] if raw == "-" else parse_remind_days(raw)
-        if days is None:
-            return {}, "Введи до 6 чисел от 0 до 365, например <code>7, 2, 0</code>."
-        return {"remind_days": days, "custom_reminders": True, "mode": "reminders"}, ""
-    return {}, "Выбери действие под карточкой."
+    if lines:
+        await _start_card(db, message, state, space, lines=lines, notice=notice)
+        await try_delete_user_message(message)
+        return
+    name = _name_only(raw)
+    await state.update_data(suggested_name=name)
+    if name:
+        text = (
+            f"<b>Добавить платёж «{esc(name)}»?</b>\n"
+            "Нажми кнопку — спрошу сумму и дату. Или напиши всё сразу: "
+            f"<code>{esc(name)} 799 16</code>"
+        )
+    else:
+        shown = raw if len(raw) <= 200 else raw[:199] + "…"
+        text = (
+            f"<b>Не понял, что добавить</b>\n<blockquote><code>{esc(shown)}</code></blockquote>\n"
+            "Напиши название, сумму и дату одной строкой:\n"
+            f"{EXAMPLE} или <code>ChatGPT 20$ 16</code>"
+        )
+    await render_panel(db, message, None, text, reply_markup=quick_hint_kb(name))
+    await try_delete_user_message(message)
 
 
 @router.callback_query(AddSubStates.card, F.data.startswith("add:save:"))
@@ -643,6 +828,8 @@ async def cb_add_save(
     db: Database,
     bot: Bot,
     add_space: Space,
+    settings: Settings,
+    fx_service: FxRatesService,
 ) -> None:
     data = await state.get_data()
     if _input_field(data) is not None or data["mode"] != "review":
@@ -659,7 +846,7 @@ async def cb_add_save(
             amount_minor=int(data["amount_minor"]),
             currency=str(data["currency"]),
             billing_period=str(data["billing_period"]),
-            next_billing_date=date.fromisoformat(data["next_billing_date"]),
+            next_billing_date=_due_date(data, space_today(add_space)),
             anchor_day=int(data["anchor_day"]),
             remind_days=list(data.get("remind_days", [2, 0])),
             payment_method=str(data.get("payment_method", "")),
@@ -673,65 +860,62 @@ async def cb_add_save(
     except SubscriptionLimitReached:
         await call.answer("В чате уже 100 платежей, включая архив.", show_alert=True)
         return
+    first = len(await db.list_subscriptions(add_space.chat_id)) == 1
     await state.clear()
     await call.answer("Платёж сохранён")
+    if not isinstance(call.message, Message):
+        return
 
     today = space_today(add_space)
-    if isinstance(call.message, Message) and call.message.chat.id != add_space.chat_id:
-        # Saved from DM for a group chat -> confirm in DM and send one tidy announcement to the group.
-        dm_space = await db.get_space(call.message.chat.id)
-        username = await get_bot_username(bot)
-        receipt = (
-            f"✓ <b>{esc(sub.name)}</b> добавлен в чат "
+    banner = f"<i>✓ {esc(sub.name)} — сохранено</i>"
+    in_other_chat = call.message.chat.id != add_space.chat_id
+    if in_other_chat:
+        # Saved from DM for a group chat: confirm in DM and send one announcement to the group.
+        banner = (
+            f"✓ Платёж «<b>{esc(sub.name)}</b>» добавлен в чат "
             f"«<b>{esc(add_space.title or 'Группа')}</b>». Участники увидят его в общем списке."
         )
-        period_s = format_period_short(sub.billing_period)
-        group_rows = [
-            f"<b>{esc(sub.name)}</b> — <b>{esc(format_money(sub.amount_on(sub.next_billing_date), sub.currency))}</b>/{esc(period_s)}",
-            f"Списание · {format_date_ru(sub.next_billing_date, today, full=True)}",
-        ]
-        if sub.payment_method:
-            group_rows.append(f"Способ оплаты · {esc(sub.payment_method)}")
-        group_msg = (
-            f"<b>Новый платёж</b> · <i>{esc(user_name)}</i>\n\n"
-            "<blockquote>" + "\n".join(group_rows) + "</blockquote>"
-        )
-        try:
-            await render_screen(
-                db,
-                bot,
-                add_space.chat_id,
-                add_space.thread_id or data.get("source_topic") or 0,
-                group_msg,
-                reply_markup=subscription_card_kb(sub, today=today),
-                force_new=True,
-            )
-        except TelegramAPIError as exc:
-            receipt += "\n<i>Не смог написать в группу, но платёж сохранён — он есть в /list.</i>"
-            logger.warning("Failed to announce new sub in group %s: %s", add_space.chat_id, exc)
-        dm_subs = await db.list_subscriptions(dm_space.chat_id) if dm_space else []
-        dm_has_any = bool(dm_subs) or (
-            dm_space is not None and await db.count_archived_subscriptions(dm_space.chat_id) > 0
-        )
-        await safe_edit_or_send(
-            db,
-            call,
-            receipt,
-            reply_markup=(
-                main_menu_kb(
-                    dm_space,
-                    username,
-                    active_count=sum(1 for s in dm_subs if not s.is_paused),
-                    has_any=dm_has_any,
-                )
-                if dm_space
-                else None
-            ),
-        )
+        if not await _announce(db, bot, add_space, sub, user_name, data.get("source_topic")):
+            banner += "\n<i>Написать в группу не получилось, но платёж сохранён в общем списке.</i>"
+    if data.get("queue"):
+        await _next_card(db, call, state, add_space, data, banner)
+    elif in_other_chat:
+        await show_home(db, call, settings.bot_display_name, fx_service, notice=banner + "\n\n")
     else:
         await safe_edit_or_send(
             db,
             call,
-            _saved_banner(sub) + "\n\n" + format_subscription_card(sub, today),
-            reply_markup=subscription_card_kb(sub, today=today),
+            f"{_saved_banner(add_space, first=first)}\n\n{format_subscription_card(sub, today)}",
+            reply_markup=saved_payment_kb(sub),
         )
+
+
+async def _announce(
+    db: Database, bot: Bot, space: Space, sub: Subscription, author: str, topic: int | None
+) -> bool:
+    """Tell the group about a payment added from a private chat."""
+    today = space_today(space)
+    amount = esc(format_money(sub.amount_on(sub.next_billing_date), sub.currency))
+    period = esc(format_period_label(sub.billing_period).lower())
+    label = "Списание" if sub.is_recurring else "Оплатить"
+    due = format_date_ru(sub.next_billing_date, today, full=True)
+    rows = [f"<b>{esc(sub.name)}</b> — <b>{amount}</b> · {period}", f"{label} · {due}"]
+    if sub.payment_method:
+        rows.append(f"Способ оплаты · {esc(sub.payment_method)}")
+    quote = "\n".join(rows)
+    text = f"<b>Новый платёж</b> · <i>{esc(author)}</i>\n\n<blockquote>{quote}</blockquote>"
+    try:
+        await render_screen(
+            db,
+            bot,
+            space.chat_id,
+            space.thread_id or topic or 0,
+            text,
+            reply_markup=subscription_card_kb(sub, today=today),
+            below=True,
+            static=True,
+        )
+    except TelegramAPIError as exc:
+        logger.warning("Failed to announce new sub in group %s: %s", space.chat_id, exc)
+        return False
+    return True

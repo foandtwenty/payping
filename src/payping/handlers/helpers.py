@@ -1,25 +1,68 @@
 from __future__ import annotations
 
-from datetime import UTC, date, datetime
 from hashlib import blake2s
 from time import time
 
-from aiogram import Bot
-from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
+from aiogram.exceptions import TelegramAPIError
+from aiogram.filters import BaseFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message, User
 
-from payping.dates import space_zone
 from payping.db import Database
-from payping.formatting import format_home_text
-from payping.keyboards import main_menu_kb
+from payping.keyboards import home_payment_row
 from payping.models import Space, Subscription
 from payping.parsing import parse_payment_method
-from payping.rates import FxRatesService, compute_totals, month_end_summary
+from payping.rates import FxRatesService
+from payping.screens import (
+    get_bot_username,
+    home_screen,
+    render_screen,
+    retire_reminder,
+    space_today,
+)
 
-_BOT_USERNAME_CACHE: dict[int, str] = {}
-# A group screen more than this many messages above the user's command is re-sent below.
-GROUP_SCREEN_MAX_GAP = 5
+__all__ = [
+    "ONLY_TEXT",
+    "Words",
+    "ask_again",
+    "display_user_name",
+    "ensure_chat_space",
+    "get_bot_username",
+    "input_prompt",
+    "is_digest",
+    "on_screen",
+    "payment_method_token",
+    "render_panel",
+    "render_screen",
+    "safe_edit_or_send",
+    "saved_payment_methods",
+    "show_home",
+    "space_today",
+    "topic_id",
+    "try_delete_user_message",
+]
+
+
+ONLY_TEXT = "<b>Понимаю только текст и кнопки.</b>"
+
+
+class Words(BaseFilter):
+    """A button or a command written as plain words in a private chat: «настройки», «отмена».
+
+    While the bot waits for an answer the words are that answer, unless ``any_state`` is set.
+    """
+
+    def __init__(self, *words: str, any_state: bool = False) -> None:
+        self.words = frozenset(words)
+        self.any_state = any_state
+
+    async def __call__(
+        self, message: Message, raw_state: str | None = None
+    ) -> bool | dict[str, bool]:
+        if message.chat.type != "private" or (raw_state and not self.any_state):
+            return False
+        text = " ".join((message.text or "").lower().replace("ё", "е").split()).strip(" !.,")
+        return {"typed_words": True} if text in self.words else False
 
 
 def payment_method_token(label: str) -> str:
@@ -38,79 +81,6 @@ async def saved_payment_methods(db: Database, chat_id: int) -> dict[str, str]:
     return methods
 
 
-async def get_bot_username(bot: Bot) -> str:
-    if bot.id in _BOT_USERNAME_CACHE:
-        return _BOT_USERNAME_CACHE[bot.id]
-    me = await bot.get_me()
-    username = me.username or ""
-    _BOT_USERNAME_CACHE[bot.id] = username
-    return username
-
-
-def space_today(space: Space) -> date:
-    return datetime.now(UTC).astimezone(space_zone(space.timezone)).date()
-
-
-async def home_text(
-    space: Space, subs: list[Subscription], bot_name: str, fx_service: FxRatesService
-) -> str:
-    today = space_today(space)
-    needs_rates = any(
-        not sub.is_paused and sub.currency != space.base_currency for sub in subs
-    )
-    rates = await fx_service.get_rates() if needs_rates else None
-    report = compute_totals(subs, space.base_currency, today, rates)
-    scheduled, month_end_total, month_end_approx = month_end_summary(
-        subs, space.base_currency, today, rates
-    )
-    monthly_approx = any(
-        cur != space.base_currency for cur in report.monthly_by_currency
-    )
-    return format_home_text(
-        space,
-        subs,
-        today,
-        bot_name,
-        monthly_total=report.total_base_monthly,
-        month_end_total=month_end_total,
-        base_currency=space.base_currency,
-        approximate=monthly_approx,
-        month_end_approximate=month_end_approx,
-        has_month_end_items=bool(scheduled),
-    )
-
-
-async def home_screen(
-    db: Database,
-    space: Space,
-    bot_name: str,
-    fx_service: FxRatesService,
-    bot_username: str | None,
-    topic: int | None = None,
-) -> tuple[str, InlineKeyboardMarkup]:
-    subs = await db.list_subscriptions(space.chat_id)
-    today = space_today(space)
-    text = await home_text(space, subs, bot_name, fx_service)
-    overdue = [
-        sub
-        for sub in subs
-        if not sub.is_paused
-        and not sub.is_archived
-        and sub.requires_confirmation
-        and sub.next_billing_date < today
-    ]
-    has_any = bool(subs) or (await db.count_archived_subscriptions(space.chat_id) > 0)
-    kb = main_menu_kb(
-        space,
-        bot_username,
-        topic,
-        active_count=sum(1 for s in subs if not s.is_paused),
-        has_any=has_any,
-        overdue=overdue,
-    )
-    return text, kb
-
-
 def display_user_name(user: User | None) -> str:
     if user is None:
         return "Пользователь"
@@ -123,12 +93,7 @@ def display_user_name(user: User | None) -> str:
 
 async def ensure_chat_space(db: Database, message: Message) -> Space:
     chat = message.chat
-    title = chat.title or (chat.full_name if chat.type == "private" else "")
-    return await db.ensure_space(
-        chat_id=chat.id,
-        chat_type=chat.type,
-        title=title or "",
-    )
+    return await db.ensure_space(chat_id=chat.id, chat_type=chat.type, title=chat.title or "")
 
 
 async def try_delete_user_message(message: Message) -> None:
@@ -145,64 +110,44 @@ def topic_id(message: Message) -> int:
     return (message.message_thread_id or 0) if message.is_topic_message else 0
 
 
-async def render_screen(
-    db: Database,
-    bot: Bot,
-    chat_id: int,
-    topic: int,
-    text: str,
-    reply_markup: InlineKeyboardMarkup | None = None,
-    *,
-    fallback_id: int | None = None,
-    owner_id: int | None = None,
-    latest_message_id: int | None = None,
-    force_new: bool = False,
-) -> int:
-    async with db.screen_lock(chat_id, topic):
-        screen = await db.get_screen(chat_id, topic)
-        panel_id = screen[0] if screen else fallback_id
-        replaced: int | None = None
-        if panel_id is not None and (
-            force_new
-            or (
-                latest_message_id is not None
-                and latest_message_id - panel_id > GROUP_SCREEN_MAX_GAP
-            )
-        ):
-            # In a busy group an edit far above is invisible: answer with a fresh message.
-            screen_owner = screen[1] if screen else None
-            if not force_new and (screen_owner is None or screen_owner == owner_id):
-                replaced = panel_id
-            panel_id = None
-        if panel_id is not None:
-            try:
-                await bot.edit_message_text(
-                    chat_id=chat_id, message_id=panel_id, text=text, reply_markup=reply_markup
-                )
-            except TelegramBadRequest as exc:
-                reason = str(exc).lower()
-                if "message is not modified" not in reason:
-                    if (
-                        "message to edit not found" not in reason
-                        and "message can't be edited" not in reason
-                    ):
-                        raise
-                    panel_id = None
-        if panel_id is None:
-            panel = await bot.send_message(
-                chat_id=chat_id,
-                text=text,
-                reply_markup=reply_markup,
-                message_thread_id=topic or None,
-            )
-            panel_id = panel.message_id
-            if replaced is not None:
-                try:
-                    await bot.delete_message(chat_id=chat_id, message_id=replaced)
-                except TelegramAPIError:
-                    pass
-        await db.save_screen(chat_id, topic, panel_id, owner_id)
-        return panel_id
+async def on_screen(db: Database, message: Message) -> bool:
+    """Whether the message is the chat's current screen rather than a separate reminder."""
+    screen = await db.get_screen(message.chat.id, topic_id(message))
+    return screen is not None and screen.message_id == message.message_id
+
+
+def is_digest(message: Message) -> bool:
+    """A separate reminder about several payments. The main screen has the same button."""
+    return bool(message.reply_markup) and any(
+        button.callback_data == "nav:list:0"
+        for row in message.reply_markup.inline_keyboard
+        for button in row
+    )
+
+
+def _from_bot(message: Message) -> bool:
+    return bool(message.from_user and message.from_user.is_bot)
+
+
+def _starts_over(message: Message) -> bool:
+    return message.chat.type == "private" and (message.text or "").startswith("/start")
+
+
+async def _is_out_of_sight(db: Database, message: Message) -> bool:
+    """Whether a change to the private screen would go unnoticed where the screen is now."""
+    if message.chat.type != "private":
+        return False
+    if _starts_over(message):
+        # The history may have been cleared: the bot still finds its screen, the owner does not.
+        return True
+    screen = await db.get_screen(message.chat.id, 0)
+    if screen is None:
+        return False
+    if _from_bot(message):
+        # Buttons of a long reminder, which stays in the chat under the screen.
+        return is_digest(message) and screen.message_id < message.message_id
+    reminder = await db.get_reminder_message(message.chat.id)
+    return reminder is not None and screen.message_id < reminder.message_id
 
 
 async def render_panel(
@@ -213,8 +158,10 @@ async def render_panel(
     reply_markup: InlineKeyboardMarkup | None = None,
     *,
     owner_id: int | None = None,
+    below: bool = False,
 ) -> int:
     assert message.bot is not None
+    private = message.chat.type == "private"
     return await render_screen(
         db,
         message.bot,
@@ -225,12 +172,10 @@ async def render_panel(
         fallback_id=panel_id,
         owner_id=owner_id,
         latest_message_id=(
-            message.message_id
-            if message.chat.type != "private"
-            and message.reply_to_message is None
-            and not (message.from_user and message.from_user.is_bot)
-            else None
+            None if private or message.reply_to_message is not None else message.message_id
         ),
+        below=below or await _is_out_of_sight(db, message),
+        keep_place=private and not _starts_over(message),
     )
 
 
@@ -244,6 +189,36 @@ async def safe_edit_or_send(
         await render_panel(db, call.message, None, text, reply_markup)
 
 
+async def show_home(
+    db: Database,
+    target: Message | CallbackQuery,
+    bot_name: str,
+    fx_service: FxRatesService,
+    *,
+    panel_id: int | None = None,
+    notice: str = "",
+    paid: Subscription | None = None,
+) -> None:
+    """Open the main screen. ``paid`` is a payment just marked: its row offers to undo that."""
+    message = target.message if isinstance(target, CallbackQuery) else target
+    if not isinstance(message, Message):
+        return
+    assert message.bot is not None
+    space = await ensure_chat_space(db, message)
+    username = await get_bot_username(message.bot) if space.is_group else None
+    text, markup = await home_screen(
+        db, space, bot_name, fx_service, username, topic_id(message) or None
+    )
+    if paid is not None:
+        markup.inline_keyboard.append(home_payment_row(paid))
+    await render_panel(db, message, panel_id, notice + text, markup)
+    if space.reminders_on_home:
+        reminder = await db.get_reminder_message(space.chat_id)
+        # A reminder that came during an unfinished form: the main screen now says the same.
+        if reminder is not None and reminder.message_id != message.message_id:
+            await retire_reminder(db, message.bot, space, reminder)
+
+
 async def input_prompt(
     db: Database,
     target: Message | CallbackQuery,
@@ -251,6 +226,42 @@ async def input_prompt(
     text: str,
     *,
     cancel_markup: InlineKeyboardMarkup | None = None,
+    optional: bool = False,
+) -> None:
+    """Ask a question on the screen and remember it for ``ask_again``.
+
+    ``optional``: the buttons are enough, so the screen may be replaced without an answer.
+    """
+    await state.update_data(
+        question=text,
+        question_kb=cancel_markup and cancel_markup.model_dump_json(exclude_none=True),
+        optional=optional,
+    )
+    await _show_question(db, target, state, text, cancel_markup)
+
+
+async def ask_again(
+    db: Database, message: Message, state: FSMContext, error: str = "", *, notice: str = ""
+) -> None:
+    """Repeat the question after an answer that does not fit; ``error`` is shown instead of it."""
+    data = await state.get_data()
+    keyboard = data.get("question_kb")
+    await _show_question(
+        db,
+        message,
+        state,
+        error or "\n\n".join(filter(None, (notice, data.get("question")))),
+        InlineKeyboardMarkup.model_validate_json(keyboard) if keyboard else None,
+    )
+    await try_delete_user_message(message)
+
+
+async def _show_question(
+    db: Database,
+    target: Message | CallbackQuery,
+    state: FSMContext,
+    text: str,
+    cancel_markup: InlineKeyboardMarkup | None,
 ) -> None:
     message = target.message if isinstance(target, CallbackQuery) else target
     if not isinstance(message, Message):
