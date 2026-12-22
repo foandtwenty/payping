@@ -15,7 +15,13 @@ from payping.handlers.helpers import (
 )
 from payping.keyboards import way_out_kb
 from payping.models import CURRENCIES, TIMEZONE_PRESETS, is_valid_period
-from payping.permissions import can_edit_space, can_manage_settings
+from payping.permissions import (
+    BOT_IS_OUT,
+    SETTINGS_REFUSAL,
+    can_edit_space,
+    can_manage_settings,
+    edit_refusal,
+)
 
 STALE = "Эта кнопка устарела. Отправь /start — открою свежий экран."
 FORM_CLOSED = "Этот черновик уже закрыт. Открываю главный экран."
@@ -267,13 +273,13 @@ async def guard_callback(handler: Handler, call: CallbackQuery, data: dict[str, 
             return None
         if value.startswith("add:") and value != "add:cancel":
             target = await data["db"].get_space(draft.get("target_chat_id"))
+            if not target or not target.is_active:
+                await _close_form(call, data, BOT_IS_OUT)
+                return None
             if (
-                not target
-                or not target.is_active
-                or (message.chat.type != "private" and target.chat_id != message.chat.id)
-                or not await can_edit_space(data["bot"], target, call.from_user.id)
-            ):
-                await _close_form(call, data, "Нет доступа к этому чату.")
+                message.chat.type != "private" and target.chat_id != message.chat.id
+            ) or not await can_edit_space(data["bot"], target, call.from_user.id):
+                await _close_form(call, data, edit_refusal(target))
                 return None
             data["add_space"] = target
     elif value.startswith(("rem:", "sub:snz:", "sub:paid_rem:", "sub:undo_rem:")):
@@ -321,21 +327,24 @@ async def guard_message(handler: Handler, message: Message, data: dict[str, Any]
         await try_delete_user_message(message)
 
     if expired(draft):
-        await close("<b>Прошли сутки без ответа.</b> Начни, пожалуйста, заново.")
+        await close("<b>Прошли сутки без ответа.</b> Начни заново.")
         return None
-    check_access = can_manage_settings if raw_state.startswith("SettingsStates:") else can_edit_space
+    in_settings = raw_state.startswith("SettingsStates:")
+    check_access = can_manage_settings if in_settings else can_edit_space
     chat_id = draft.get("target_chat_id", message.chat.id)
     space = await data["db"].get_space(chat_id)
+    if not space or not space.is_active:
+        await close(f"<b>Не получилось сохранить.</b> {BOT_IS_OUT}")
+        return None
     if (
-        not space
-        or not space.is_active
-        or not message.from_user
+        not message.from_user
         or message.sender_chat
         or (message.chat.type != "private" and chat_id != message.chat.id)
         or draft.get("edit_chat_id", message.chat.id) != message.chat.id
         or not await check_access(data["bot"], space, message.from_user.id)
     ):
-        await close("<b>Доступ изменился.</b> Менять платежи этого чата сейчас нельзя.")
+        refusal = SETTINGS_REFUSAL if in_settings else edit_refusal(space)
+        await close(f"<b>Не получилось сохранить.</b> {refusal}")
         return None
     if raw_state == "AddSubStates:card":
         data["add_space"] = space

@@ -12,6 +12,14 @@ logger = logging.getLogger(__name__)
 _MEMBER_STATUSES = {"creator", "administrator", "member"}
 _ADMIN_STATUSES = {"creator", "administrator"}
 
+# What to tell those who may not do what they have asked for.
+SETTINGS_REFUSAL = "Настройки группы меняют только администраторы."
+MEMBER_REFUSAL = (
+    "Не получилось проверить, что ты участник этой группы. "
+    "Попробуй ещё раз или сделай меня администратором."
+)
+BOT_IS_OUT = "Меня больше нет в этой группе. Верни меня и попробуй снова."
+
 
 async def is_group_member(bot: Bot, chat_id: int, user_id: int) -> bool:
     try:
@@ -37,6 +45,13 @@ async def can_edit_space(bot: Bot, space: Space, user_id: int) -> bool:
     if space.group_edit_policy == "admins":
         return await is_group_admin(bot, space.chat_id, user_id)
     return space.group_edit_policy == "all" and await is_group_member(bot, space.chat_id, user_id)
+
+
+def edit_refusal(space: Space) -> str:
+    """Why ``can_edit_space`` has said no."""
+    if space.group_edit_policy == "admins":
+        return "Платежи этой группы меняют только администраторы."
+    return MEMBER_REFUSAL
 
 
 async def can_manage_settings(bot: Bot, space: Space, user_id: int) -> bool:

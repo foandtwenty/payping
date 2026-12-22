@@ -161,7 +161,7 @@ def test_compute_totals_multi_currency_portfolio() -> None:
     rendered = format_totals_text(report, space)
     assert "Card A" in rendered
     assert "Card B" in rendered
-    assert format_money(749, "USD") == "7.49\u00a0$"
+    assert format_money(749, "USD") == "7,49\u00a0$"
     assert format_money(2000, "USD") == "20\u00a0$"
 
 

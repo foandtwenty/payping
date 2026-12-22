@@ -5,11 +5,11 @@ from __future__ import annotations
 from datetime import date
 from typing import Any
 
+from payping.dates import date_examples_ru
 from payping.formatting import esc, format_misread
-from payping.models import default_remind_days
+from payping.models import currency_symbol, default_remind_days
 from payping.parsing import (
     AMOUNT_HINT,
-    DATE_HINT,
     FUTURE_DATE_HINT,
     PAYMENT_METHOD_HINT,
     PERIOD_AS_METHOD_HINT,
@@ -53,7 +53,7 @@ def parse_answer(
     ``data`` has the currency, the period and the reminders of the payment. A promo date is
     returned as ``pending_promo_date``: the price after it is the next question.
     """
-    currency = esc(data["currency"])
+    date_hint = f"Напиши дату, например {date_examples_ru(today)}."
     nothing = " ".join(raw.lower().split()).rstrip(".!") in _NOTHING
     if field == "period":
         period = parse_period_input(raw)
@@ -89,9 +89,9 @@ def parse_answer(
                 return {}, format_misread(raw, AMOUNT_HINT)
             after, sign = amount
             if sign and sign != data["currency"]:
-                return {}, format_misread(
-                    raw, "Напиши сумму в этой валюте.", f"Нужна цена в {currency}."
-                )
+                currency = esc(currency_symbol(data["currency"]))
+                hint = "Напиши только число, например <code>999</code>."
+                return {}, format_misread(raw, hint, f"Нужна цена в {currency}.")
         return {
             "promo_end_date": data["pending_promo_date"],
             "promo_after_amount_minor": after,
@@ -99,14 +99,14 @@ def parse_answer(
     if field == "date":
         when = parse_when(raw, today, data["billing_period"])
         if when is None:
-            return {}, format_misread(raw, DATE_HINT)
+            return {}, format_misread(raw, date_hint)
         return _terms_changes(when, data), ""
     if field == "promo":
         if nothing:
             return {"promo_end_date": None, "promo_after_amount_minor": None}, ""
         picked = parse_date_input(raw, today, nearest=True)
         if picked is None:
-            return {}, format_misread(raw, DATE_HINT)
+            return {}, format_misread(raw, date_hint)
         if picked[0] < today:
             return {}, format_misread(raw, FUTURE_DATE_HINT, "Эта дата уже прошла.")
         return {"pending_promo_date": picked[0].isoformat()}, ""

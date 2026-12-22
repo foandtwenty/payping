@@ -31,6 +31,7 @@ from payping.formatting import (
     format_settings_text,
 )
 from payping.handlers.helpers import (
+    METHOD_GONE,
     Words,
     ask_again,
     ensure_chat_space,
@@ -49,22 +50,55 @@ from payping.keyboards import (
     erase_confirm_kb,
     export_kb,
     reminder_hour_kb,
+    row_label,
     settings_kb,
     timezone_kb,
 )
-from payping.models import Space, Subscription, plural_ru
+from payping.models import Space, Subscription, currency_symbol, plural_ru
 from payping.parsing import PAYMENT_METHOD_HINT, parse_payment_method, parse_time_input
-from payping.permissions import can_edit_space, can_manage_settings, is_group_admin, is_group_member
+from payping.permissions import (
+    MEMBER_REFUSAL,
+    SETTINGS_REFUSAL,
+    can_edit_space,
+    can_manage_settings,
+    is_group_member,
+)
 from payping.rates import FxRatesService, compute_totals, month_end_summary
 from payping.screens import retire_reminder
 
 router = Router(name="settings")
+METHODS_CHANGED = "Платежи успели измениться. Открой способ оплаты заново."
 
 
 class SettingsStates(StatesGroup):
     custom_timezone = State()
     custom_time = State()
     method_name = State()
+
+
+async def _managed_space(call: CallbackQuery, db: Database, bot: Bot) -> Space | None:
+    """The chat's space if the user may change its settings; otherwise answer the button."""
+    assert isinstance(call.message, Message)
+    space = await ensure_chat_space(db, call.message)
+    if not await can_manage_settings(bot, space, call.from_user.id):
+        await call.answer(SETTINGS_REFUSAL, show_alert=True)
+        return None
+    return space
+
+
+async def _visible_space(call: CallbackQuery, db: Database, bot: Bot) -> Space | None:
+    """The same for what every member of a group may see."""
+    assert isinstance(call.message, Message)
+    space = await ensure_chat_space(db, call.message)
+    allowed = (
+        await is_group_member(bot, space.chat_id, call.from_user.id)
+        if space.is_group
+        else await can_edit_space(bot, space, call.from_user.id)
+    )
+    if not allowed:
+        await call.answer(MEMBER_REFUSAL, show_alert=True)
+        return None
+    return space
 
 
 async def _show_settings(
@@ -105,9 +139,8 @@ async def cb_reminders_off(call: CallbackQuery, db: Database, bot: Bot) -> None:
     if not isinstance(call.message, Message):
         await call.answer()
         return
-    space = await ensure_chat_space(db, call.message)
-    if not await can_manage_settings(bot, space, call.from_user.id):
-        await call.answer("Нет прав менять настройки этого чата.", show_alert=True)
+    space = await _managed_space(call, db, bot)
+    if space is None:
         return
     space = await db.turn_reminders_off(space.chat_id) or space
     await _show_settings(db, bot, call.message, space)
@@ -134,14 +167,22 @@ async def _ask_with_choices(
     await input_prompt(db, call, state, text, cancel_markup=markup, optional=True)
 
 
-async def _methods_panel(
-    methods: dict[str, tuple[str, list[tuple[int, str]]]],
-    page: int,
-    space: Space,
-    active_subs: list[Subscription],
-    fx_service: FxRatesService,
-    *,
-    from_total: bool = False,
+# Token → the name of a payment method and the payments that have it, as they are written there.
+PaymentMethods = dict[str, tuple[str, list[tuple[int, str]]]]
+
+
+async def _payment_methods(db: Database, chat_id: int) -> PaymentMethods:
+    methods: PaymentMethods = {}
+    for sub_id, raw in await db.payment_method_rows(chat_id):
+        label = parse_payment_method(raw)
+        if label:
+            _, rows = methods.setdefault(payment_method_token(label), (label, []))
+            rows.append((sub_id, raw))
+    return methods
+
+
+def _methods_panel(
+    methods: PaymentMethods, page: int, space: Space, *, from_total: bool = False
 ) -> tuple[str, InlineKeyboardMarkup]:
     ordered = sorted(methods.items(), key=lambda item: item[1][0].casefold())
     page_size = 6
@@ -153,11 +194,10 @@ async def _methods_panel(
     for token, (label, rows) in ordered[page * page_size : (page + 1) * page_size]:
         count = len(rows)
         suffix = f" · {count} {plural_ru(count, 'платёж', 'платежа', 'платежей')}"
-        name_limit = max(8, min(22, 34 - len(suffix)))
-        short = label if len(label) <= name_limit else label[: name_limit - 1].rstrip() + "…"
         kb.row(
             InlineKeyboardButton(
-                text=short + suffix, callback_data=f"set:method:{token}{origin_suffix}"
+                text=row_label(label, suffix, group=space.is_group),
+                callback_data=f"set:method:{token}{origin_suffix}",
             )
         )
     nav = []
@@ -205,39 +245,25 @@ async def cb_payment_methods(
     origin_suffix = ":total" if from_total else ""
 
     can_manage = await can_manage_settings(bot, space, call.from_user.id)
+    # Opened from the expenses they are for every member of the group to see.
     read_only = from_total and action in {"methods", "method"}
-    if not space.is_active:
-        await call.answer("Нет прав менять настройки этого чата.", show_alert=True)
-        return
-    if read_only:
-        if space.is_group and not await is_group_member(bot, space.chat_id, call.from_user.id):
-            await call.answer("Нет доступа к этому чату.", show_alert=True)
-            return
-        if not space.is_group and not can_manage:
-            await call.answer("Нет доступа к этому чату.", show_alert=True)
-            return
-    elif not can_manage:
-        await call.answer("Нет прав менять настройки этого чата.", show_alert=True)
+    allowed = can_manage or (
+        read_only
+        and space.is_group
+        and await is_group_member(bot, space.chat_id, call.from_user.id)
+    )
+    if not space.is_active or not allowed:
+        await call.answer(MEMBER_REFUSAL if read_only else SETTINGS_REFUSAL, show_alert=True)
         return
 
-    methods: dict[str, tuple[str, list[tuple[int, str]]]] = {}
-    for sub_id, raw in await db.payment_method_rows(space.chat_id):
-        label = parse_payment_method(raw)
-        if label:
-            key = payment_method_token(label)
-            _, rows = methods.setdefault(key, (label, []))
-            rows.append((sub_id, raw))
-    active_subs = await db.list_subscriptions(space.chat_id)
-
+    methods = await _payment_methods(db, space.chat_id)
     if action == "methods":
-        text, markup = await _methods_panel(
-            methods, int(token), space, active_subs, fx_service, from_total=from_total
-        )
+        text, markup = _methods_panel(methods, int(token), space, from_total=from_total)
         await safe_edit_or_send(db, call, text, reply_markup=markup)
         await call.answer()
         return
     if token not in methods:
-        await call.answer("Этот способ уже убран.", show_alert=True)
+        await call.answer(METHOD_GONE, show_alert=True)
         return
     label, rows = methods[token]
     snapshot = json.dumps([space.chat_id, rows]).encode()
@@ -246,7 +272,7 @@ async def cb_payment_methods(
     if action == "method":
         today = space_today(space)
         ids = {sub_id for sub_id, _ in rows}
-        subs = [sub for sub in active_subs if sub.id in ids]
+        subs = [sub for sub in await db.list_subscriptions(space.chat_id) if sub.id in ids]
         needs_conversion = any(not s.is_paused and s.currency != space.base_currency for s in subs)
         fx = await fx_service.get_rates() if needs_conversion else None
         report = compute_totals(subs, space.base_currency, today, fx)
@@ -334,17 +360,12 @@ async def cb_payment_methods(
         return
 
     if args != [stamp] or not await db.replace_payment_method(space.chat_id, label, rows):
-        await call.answer("Список платежей изменился. Открой способ оплаты заново.", show_alert=True)
-        text, markup = await _methods_panel(
-            methods, 0, space, active_subs, fx_service, from_total=from_total
-        )
+        await call.answer(METHODS_CHANGED, show_alert=True)
+        text, markup = _methods_panel(methods, 0, space, from_total=from_total)
         await safe_edit_or_send(db, call, text, reply_markup=markup)
         return
     del methods[token]
-    refreshed_subs = await db.list_subscriptions(space.chat_id)
-    text, markup = await _methods_panel(
-        methods, 0, space, refreshed_subs, fx_service, from_total=from_total
-    )
+    text, markup = _methods_panel(methods, 0, space, from_total=from_total)
     await safe_edit_or_send(db, call, text, reply_markup=markup)
     await call.answer("Способ оплаты убран")
 
@@ -360,28 +381,17 @@ async def msg_method_name(message: Message, state: FSMContext, db: Database) -> 
         return
     rows = [tuple(row) for row in data["method_rows"]]
     updated = await db.replace_payment_method(data["method_chat_id"], old_label, rows, label)
-    toast = (
-        f"<i>✓ Сохранено. Теперь это «{esc(label)}».</i>"
-        if updated
-        else "<b>Платежи успели измениться.</b> Открой способ оплаты заново."
-    )
+    notice = f"<i>✓ Теперь это «{esc(label)}»</i>" if updated else f"<b>{METHODS_CHANGED}</b>"
     await state.clear()
-    await render_panel(
-        db,
-        message,
-        data.get("panel_id"),
-        toast,
-        reply_markup=InlineKeyboardMarkup(
-            inline_keyboard=[
-                [
-                    InlineKeyboardButton(
-                        text="‹ Способы оплаты", callback_data=f"set:methods:0{origin_suffix}"
-                    )
-                ]
-            ]
-        ),
-    )
+    space = await ensure_chat_space(db, message)
+    methods = await _payment_methods(db, space.chat_id)
+    text, markup = _methods_panel(methods, 0, space, from_total=bool(origin_suffix))
+    await render_panel(db, message, data.get("panel_id"), f"{notice}\n\n{text}", markup)
     await try_delete_user_message(message)
+
+
+def _count(subs: list[Subscription]) -> str:
+    return f"{len(subs)} {plural_ru(len(subs), 'платёж', 'платежа', 'платежей')}"
 
 
 @router.callback_query(F.data == "set:export")
@@ -389,22 +399,16 @@ async def cb_export_menu(call: CallbackQuery, db: Database, bot: Bot) -> None:
     if not isinstance(call.message, Message):
         await call.answer()
         return
-    space = await ensure_chat_space(db, call.message)
-    allowed = (
-        await is_group_member(bot, space.chat_id, call.from_user.id)
-        if space.is_group
-        else await can_edit_space(bot, space, call.from_user.id)
-    )
-    if not allowed:
-        await call.answer("Нет доступа к этому чату.", show_alert=True)
+    space = await _visible_space(call, db, bot)
+    if space is None:
         return
     await safe_edit_or_send(
         db,
         call,
         "<b>Экспорт</b>\n"
-        "Пришлю файл прямо сюда, в чат.\n\n"
-        "<blockquote><b>Таблица CSV</b> — открывается в Excel, Numbers и Google Таблицах\n"
-        "<b>Календарь ICS</b> — все списания в Apple или Google Календаре</blockquote>",
+        "Пришлю файл сюда, в чат.\n\n"
+        "<blockquote><b>Таблица</b> — для Excel, Numbers и Google Таблиц\n"
+        "<b>Календарь</b> — для Apple и Google Календаря</blockquote>",
         reply_markup=export_kb(),
     )
     await call.answer()
@@ -415,14 +419,8 @@ async def cb_export_download(call: CallbackQuery, db: Database, bot: Bot) -> Non
     if not isinstance(call.message, Message):
         await call.answer()
         return
-    space = await ensure_chat_space(db, call.message)
-    allowed = (
-        await is_group_member(bot, space.chat_id, call.from_user.id)
-        if space.is_group
-        else await can_edit_space(bot, space, call.from_user.id)
-    )
-    if not allowed:
-        await call.answer("Нет доступа к этому чату.", show_alert=True)
+    space = await _visible_space(call, db, bot)
+    if space is None:
         return
     kind = (call.data or "").split(":")[-1]
     subs = await db.list_subscriptions(space.chat_id)
@@ -431,10 +429,10 @@ async def cb_export_download(call: CallbackQuery, db: Database, bot: Bot) -> Non
         archived = await db.list_subscriptions(space.chat_id, archived=True)
         all_subs = [*subs, *archived]
         if not all_subs:
-            await call.answer("Пока нечего выгружать — добавь первый платёж.", show_alert=True)
+            await call.answer("Пока нечего выгружать. Сначала добавь платёж.", show_alert=True)
             return
         payload = build_subscriptions_csv(all_subs)
-        caption = f"Таблица платежей ({len(all_subs)} шт.)"
+        caption = _count(all_subs) + (", включая архив" if archived else "")
     else:
         active = [sub for sub in subs if not sub.is_paused]
         if not active:
@@ -446,19 +444,19 @@ async def cb_export_download(call: CallbackQuery, db: Database, bot: Bot) -> Non
             cal_name=cal_name,
             remind_at=time(space.reminder_hour, space.reminder_minute),
         )
-        caption = f"Календарь платежей ({len(active)} шт.)"
+        caption = f"{_count(active)}. Открой файл, чтобы добавить их в календарь."
 
     await call.message.answer_document(
         BufferedInputFile(payload, filename=export_filename(kind, today)),
         caption=caption,
     )
-    await call.answer("Файл отправлен")
+    await call.answer()
 
 
 @router.callback_query(F.data == "set:erase")
 async def cb_erase_confirm(call: CallbackQuery, db: Database) -> None:
     if not isinstance(call.message, Message) or call.message.chat.id != call.from_user.id:
-        await call.answer("Удалить свои данные можно в личном чате с ботом.", show_alert=True)
+        await call.answer("Удалить свои данные можно в личном чате со мной.", show_alert=True)
         return
     own, in_groups = await db.personal_data_summary(call.from_user.id)
     await safe_edit_or_send(
@@ -470,7 +468,7 @@ async def cb_erase_confirm(call: CallbackQuery, db: Database) -> None:
 @router.callback_query(F.data == "set:erase:ok")
 async def cb_erase(call: CallbackQuery, state: FSMContext, db: Database) -> None:
     if not isinstance(call.message, Message) or call.message.chat.id != call.from_user.id:
-        await call.answer("Удалить свои данные можно в личном чате с ботом.", show_alert=True)
+        await call.answer("Удалить свои данные можно в личном чате со мной.", show_alert=True)
         return
     await state.clear()
     await db.erase_user_data(call.from_user.id)
@@ -478,7 +476,7 @@ async def cb_erase(call: CallbackQuery, state: FSMContext, db: Database) -> None
         await call.message.edit_text(ERASED_TEXT, reply_markup=None)
     except TelegramBadRequest:
         await call.message.answer(ERASED_TEXT)
-    await call.answer("Данные удалены")
+    await call.answer()
 
 
 @router.callback_query(F.data == "set:tz")
@@ -486,9 +484,8 @@ async def cb_tz_menu(call: CallbackQuery, state: FSMContext, db: Database, bot: 
     if not isinstance(call.message, Message):
         await call.answer()
         return
-    space = await ensure_chat_space(db, call.message)
-    if not await can_manage_settings(bot, space, call.from_user.id):
-        await call.answer("Нет прав менять настройки этого чата.", show_alert=True)
+    space = await _managed_space(call, db, bot)
+    if space is None:
         return
     await _ask_with_choices(
         db,
@@ -497,7 +494,7 @@ async def cb_tz_menu(call: CallbackQuery, state: FSMContext, db: Database, bot: 
         space,
         SettingsStates.custom_timezone,
         f"<b>Часовой пояс</b>\nСейчас <b>{esc(timezone_label(space.timezone))}</b>. "
-        "По нему я считаю даты и время напоминаний.",
+        "По нему считаю даты и время напоминаний.",
         timezone_kb(space.timezone),
     )
     await call.answer()
@@ -509,9 +506,8 @@ async def cb_tz_pick(call: CallbackQuery, db: Database, bot: Bot) -> None:
         await call.answer()
         return
     tz = (call.data or "").removeprefix("set:tzp:")
-    space = await ensure_chat_space(db, call.message)
-    if not await can_manage_settings(bot, space, call.from_user.id):
-        await call.answer("Настройки группы меняют администраторы.", show_alert=True)
+    space = await _managed_space(call, db, bot)
+    if space is None:
         return
     updated = await db.update_space(space.chat_id, timezone=tz)
     if updated:
@@ -524,9 +520,8 @@ async def cb_tz_custom(call: CallbackQuery, state: FSMContext, db: Database, bot
     if not isinstance(call.message, Message):
         await call.answer()
         return
-    space = await ensure_chat_space(db, call.message)
-    if not await can_manage_settings(bot, space, call.from_user.id):
-        await call.answer("Нет прав менять настройки чата.", show_alert=True)
+    space = await _managed_space(call, db, bot)
+    if space is None:
         return
     await state.set_state(SettingsStates.custom_timezone)
     await input_prompt(
@@ -534,7 +529,7 @@ async def cb_tz_custom(call: CallbackQuery, state: FSMContext, db: Database, bot
         call,
         state,
         "<b>Часовой пояс</b>\nНапиши город, например <code>Самара</code>, "
-        "или разницу с UTC: <code>UTC+4</code>.",
+        "или сам пояс: <code>UTC+4</code>.",
         cancel_markup=edit_cancel_kb("set:tz"),
     )
     await call.answer()
@@ -556,7 +551,7 @@ async def msg_tz_custom(
             format_misread(
                 message.text or "",
                 "Напиши ближайший крупный, например <code>Самара</code>, "
-                "или разницу с UTC: <code>UTC+4</code>.",
+                "или сам пояс: <code>UTC+4</code>.",
                 "Не нашёл такой город.",
             ),
         )
@@ -578,9 +573,8 @@ async def cb_time_menu(call: CallbackQuery, state: FSMContext, db: Database, bot
     if not isinstance(call.message, Message):
         await call.answer()
         return
-    space = await ensure_chat_space(db, call.message)
-    if not await can_manage_settings(bot, space, call.from_user.id):
-        await call.answer("Нет прав менять настройки этого чата.", show_alert=True)
+    space = await _managed_space(call, db, bot)
+    if space is None:
         return
     await _ask_with_choices(
         db,
@@ -599,9 +593,8 @@ async def cb_time_custom(call: CallbackQuery, state: FSMContext, db: Database, b
     if not isinstance(call.message, Message):
         await call.answer()
         return
-    space = await ensure_chat_space(db, call.message)
-    if not await can_manage_settings(bot, space, call.from_user.id):
-        await call.answer("Нет прав менять настройки чата.", show_alert=True)
+    space = await _managed_space(call, db, bot)
+    if space is None:
         return
     await state.set_state(SettingsStates.custom_time)
     await input_prompt(
@@ -650,9 +643,8 @@ async def cb_time_pick(call: CallbackQuery, db: Database, bot: Bot) -> None:
     if not h_str.isdigit() or not (0 <= int(h_str) <= 23):
         await call.answer()
         return
-    space = await ensure_chat_space(db, call.message)
-    if not await can_manage_settings(bot, space, call.from_user.id):
-        await call.answer("Настройки группы меняют администраторы.", show_alert=True)
+    space = await _managed_space(call, db, bot)
+    if space is None:
         return
     updated = await db.update_space(
         space.chat_id, reminder_hour=int(h_str), reminder_minute=0, reminder_mode=None
@@ -668,17 +660,17 @@ async def cb_currency_menu(call: CallbackQuery, db: Database, bot: Bot) -> None:
     if not isinstance(call.message, Message):
         await call.answer()
         return
-    space = await ensure_chat_space(db, call.message)
-    if not await can_manage_settings(bot, space, call.from_user.id):
-        await call.answer("Нет прав менять настройки этого чата.", show_alert=True)
+    space = await _managed_space(call, db, bot)
+    if space is None:
         return
     origin = (call.data or "").split(":")[-1]
     expense_page = int(origin) if origin.isdecimal() else None
     await safe_edit_or_send(
         db,
         call,
-        f"<b>Валюта итогов</b>\nСейчас <b>{esc(space.base_currency)}</b>. "
-        "В неё я пересчитываю суммы за месяц по курсу. Сами платежи остаются в своих валютах.",
+        f"<b>Основная валюта</b>\nСейчас <b>{esc(currency_symbol(space.base_currency))}</b>. "
+        "В ней считаю итоги и суммы, которые ты пишешь без валюты. "
+        "Добавленные платежи не изменятся.",
         reply_markup=base_currency_kb(space.base_currency, expense_page=expense_page),
     )
     await call.answer()
@@ -692,18 +684,15 @@ async def cb_currency_pick(
         await call.answer()
         return
     _, _, code, *origin = (call.data or "").split(":")
-    space = await ensure_chat_space(db, call.message)
-    if not await can_manage_settings(bot, space, call.from_user.id):
-        await call.answer("Настройки группы меняют администраторы.", show_alert=True)
+    space = await _managed_space(call, db, bot)
+    if space is None:
         return
     updated = await db.update_space(space.chat_id, base_currency=code)
+    await call.answer(f"Основная валюта: {currency_symbol(code)}")
     if updated and origin:
-        await call.answer(f"Основная валюта · {code}")
         await show_totals_page(call, db, fx_service, updated, int(origin[0]))
-        return
-    if updated:
+    elif updated:
         await _show_settings(db, bot, call.message, updated)
-    await call.answer(f"Основная валюта: {code}")
 
 
 @router.callback_query(F.data.in_({"set:policy:all", "set:policy:admins"}))
@@ -715,17 +704,17 @@ async def cb_toggle_policy(call: CallbackQuery, db: Database, bot: Bot) -> None:
     if not space.is_group:
         await call.answer()
         return
-    if not await is_group_admin(bot, space.chat_id, call.from_user.id):
-        await call.answer("Менять права доступа могут только администраторы чата", show_alert=True)
+    if not await can_manage_settings(bot, space, call.from_user.id):
+        await call.answer(SETTINGS_REFUSAL, show_alert=True)
         return
     new_policy = (call.data or "").split(":")[-1]
     updated = await db.update_space(space.chat_id, group_edit_policy=new_policy)
     if updated:
         await _show_settings(db, bot, call.message, updated)
     await call.answer(
-        "Теперь править могут только админы"
+        "Теперь платежи меняют только администраторы"
         if new_policy == "admins"
-        else "Теперь править могут все участники"
+        else "Теперь платежи меняют все участники"
     )
 
 
@@ -739,21 +728,21 @@ async def cb_toggle_topic(call: CallbackQuery, db: Database, bot: Bot) -> None:
         await call.answer()
         return
     if not await can_manage_settings(bot, space, call.from_user.id):
-        await call.answer("Настройки группы меняют администраторы.", show_alert=True)
+        await call.answer(SETTINGS_REFUSAL, show_alert=True)
         return
     if not call.message.chat.is_forum:
         await call.answer("Сначала включи темы в группе.", show_alert=True)
         return
     if call.data == "set:topic:off":
         updated = await db.update_space(space.chat_id, thread_id=None)
-        toast = "Напоминания будут приходить в общий чат"
+        toast = "Напоминания теперь приходят в общий чат"
     else:
         tid = call.message.message_thread_id
         if tid is None:
             await call.answer("Открой настройки внутри нужной темы.", show_alert=True)
             return
         updated = await db.update_space(space.chat_id, thread_id=tid)
-        toast = "Напоминания будут приходить в эту тему"
+        toast = "Напоминания теперь приходят в эту тему"
     if updated:
         await _show_settings(db, bot, call.message, updated)
     await call.answer(toast)

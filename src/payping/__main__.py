@@ -22,7 +22,7 @@ from payping.db import Database
 from payping.fsm_storage import SQLiteStorage
 from payping.handlers import register_routers
 from payping.layout import level_buttons
-from payping.monitoring import OwnerAlerts, RunMarker
+from payping.monitoring import SEE_LOG, OwnerAlerts, RunMarker
 from payping.rates import FxRatesService
 from payping.scheduler import ReminderScheduler
 
@@ -34,18 +34,18 @@ async def setup_commands(bot: Bot) -> None:
         # /start always sends a new screen, /menu updates the one that is already in the chat.
         BotCommand(command="menu", description="Главный экран"),
         BotCommand(command="add", description="Добавить платёж"),
-        BotCommand(command="list", description="Все платежи"),
+        BotCommand(command="list", description="Платежи"),
         BotCommand(command="total", description="Расходы"),
-        BotCommand(command="settings", description="Напоминания, часовой пояс, валюта"),
-        BotCommand(command="help", description="Как пользоваться"),
+        BotCommand(command="settings", description="Настройки"),
+        BotCommand(command="help", description="Помощь"),
         BotCommand(command="cancel", description="Отменить ввод"),
     ]
     group_cmds = [
         BotCommand(command="add", description="Добавить общий платёж"),
-        BotCommand(command="list", description="Все общие платежи"),
+        BotCommand(command="list", description="Общие платежи"),
         BotCommand(command="total", description="Общие расходы"),
-        BotCommand(command="settings", description="Напоминания, права, валюта"),
-        BotCommand(command="help", description="Как пользоваться"),
+        BotCommand(command="settings", description="Настройки группы"),
+        BotCommand(command="help", description="Помощь"),
         BotCommand(command="cancel", description="Отменить ввод"),
     ]
     await bot.set_my_commands(private_cmds, scope=BotCommandScopeAllPrivateChats())
@@ -114,12 +114,7 @@ async def main() -> None:
         await setup_commands(bot)
         if run_marker.start() is not None:
             logger.warning("The previous run did not stop cleanly")
-            await alerts.send(
-                "restart",
-                "перезапуск после сбоя",
-                "Предыдущий запуск бота завершился аварийно. Подробности: "
-                "journalctl -u payping.service",
-            )
+            await alerts.send("restart", "Бот перезапустился после сбоя", SEE_LOG)
         scheduler.start()
         allowed = dp.resolve_used_update_types()
         logger.info("Allowed updates: %s", allowed)

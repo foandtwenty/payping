@@ -9,6 +9,7 @@ from io import StringIO
 from payping.dates import (
     advance_billing_date,
     clamp_day,
+    format_date_ru,
     format_remind_days_ru,
     roll_forward_to_date,
 )
@@ -130,8 +131,8 @@ def build_subscriptions_csv(subs: list[Subscription]) -> bytes:
             "Режим",
             "Способ оплаты",
             "Напоминания",
-            "Промо до",
-            "Цена после промо",
+            "Промо-цена до",
+            "Цена потом",
             "Статус",
             "Заметка",
         ]
@@ -140,7 +141,7 @@ def build_subscriptions_csv(subs: list[Subscription]) -> bytes:
         mode = (
             "Разовый"
             if not sub.is_recurring
-            else "Ручная оплата"
+            else "Оплата вручную"
             if sub.manual_payment
             else "Автосписание"
         )
@@ -182,11 +183,11 @@ def build_subscriptions_ics(
     for sub in subs:
         if sub.is_paused or sub.is_archived:
             continue
-        desc_parts = [f"Период: {format_period_label(sub.billing_period)}"]
+        desc_parts = [f"Период: {format_period_label(sub.billing_period).lower()}"]
         if sub.payment_method:
             desc_parts.append(f"Способ оплаты: {sub.payment_method}")
         if sub.promo_end_date:
-            desc_parts.append(f"Промо до: {sub.promo_end_date.isoformat()}")
+            desc_parts.append(f"Промо-цена до {format_date_ru(sub.promo_end_date, full=True)}")
         if sub.note:
             desc_parts.append(f"Заметка: {sub.note}")
         description = _ics_escape("\n".join(desc_parts))

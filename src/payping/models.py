@@ -108,7 +108,7 @@ def format_period_label(period: str) -> str:
     if unit == "days":
         if count == 1:
             return "Каждый день"
-        return f"Каждые {count} {plural_ru(count, 'день', 'дня', 'дней')}"
+        return f"Раз в {count} {plural_ru(count, 'день', 'дня', 'дней')}"
     if unit == "weeks":
         if count == 1:
             return "Раз в неделю"
@@ -116,10 +116,10 @@ def format_period_label(period: str) -> str:
     if unit == "months":
         if count == 1:
             return "Каждый месяц"
-        return f"Каждые {count} {plural_ru(count, 'месяц', 'месяца', 'месяцев')}"
+        return f"Раз в {count} {plural_ru(count, 'месяц', 'месяца', 'месяцев')}"
     if count == 1:
         return "Раз в год"
-    return f"Каждые {count} {plural_ru(count, 'год', 'года', 'лет')}"
+    return f"Раз в {count} {plural_ru(count, 'год', 'года', 'лет')}"
 
 
 def format_period_button(period: str) -> str:
@@ -159,8 +159,6 @@ CURRENCIES: dict[str, str] = {
     "CNY": "¥",
 }
 
-ALL_CURRENCIES: tuple[str, ...] = tuple(CURRENCIES.keys())
-
 TIMEZONE_PRESETS: tuple[tuple[str, str], ...] = (
     ("Москва", "Europe/Moscow"),
     ("Минск", "Europe/Minsk"),
@@ -188,7 +186,7 @@ def format_money(amount_minor: int, currency: str, *, whole: bool = False) -> st
         return f"{sign}{whole_str}\u00a0{currency_symbol(currency)}"
     major, frac = divmod(abs_minor, 100)
     whole_str = f"{major:,}".replace(",", "\u00a0")
-    num = whole_str if frac == 0 else f"{whole_str}.{frac:02d}"
+    num = whole_str if frac == 0 else f"{whole_str},{frac:02d}"
     sign = "-" if negative else ""
     return f"{sign}{num}\u00a0{currency_symbol(currency)}"
 

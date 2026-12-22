@@ -18,7 +18,9 @@ from payping.rates import FxRatesService
 from payping.screens import get_bot_username, home_screen, render_screen, space_today
 
 __all__ = [
+    "METHOD_GONE",
     "ONLY_TEXT",
+    "TOO_MANY_REMINDERS",
     "Words",
     "ask_again",
     "display_user_name",
@@ -40,6 +42,8 @@ __all__ = [
 
 
 ONLY_TEXT = "<b>Понимаю только текст и кнопки.</b>"
+TOO_MANY_REMINDERS = "Можно выбрать не больше 6 сроков."
+METHOD_GONE = "Этого способа оплаты уже нет. Выбери другой."
 
 
 class Words(BaseFilter):
@@ -224,14 +228,20 @@ async def input_prompt(
 async def ask_again(
     db: Database, message: Message, state: FSMContext, error: str = "", *, notice: str = ""
 ) -> None:
-    """Repeat the question after an answer that does not fit; ``error`` is shown instead of it."""
+    """Repeat the question after an answer that does not fit.
+
+    ``error`` is shown instead of the question, under its first line: that one says which payment
+    or setting the question is about.
+    """
     data = await state.get_data()
-    keyboard = data.get("question_kb")
+    question, keyboard = data.get("question") or "", data.get("question_kb")
     await _show_question(
         db,
         message,
         state,
-        error or "\n\n".join(filter(None, (notice, data.get("question")))),
+        "\n".join(filter(None, (question.split("\n")[0], error)))
+        if error
+        else "\n\n".join(filter(None, (notice, question))),
         InlineKeyboardMarkup.model_validate_json(keyboard) if keyboard else None,
     )
     await try_delete_user_message(message)

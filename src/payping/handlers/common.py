@@ -10,7 +10,7 @@ from aiogram.types import CallbackQuery, ChatMemberUpdated, Message
 
 from payping.config import Settings
 from payping.db import Database
-from payping.formatting import esc, format_help_text
+from payping.formatting import format_help_text
 from payping.handlers.add_flow import start_add_card
 from payping.handlers.helpers import (
     Words,
@@ -21,9 +21,10 @@ from payping.handlers.helpers import (
     safe_edit_or_send,
     show_home,
 )
-from payping.keyboards import help_kb, main_menu_kb, way_out_kb
-from payping.permissions import can_edit_space
+from payping.keyboards import help_kb, way_out_kb
+from payping.permissions import can_edit_space, edit_refusal
 from payping.rates import FxRatesService
+from payping.screens import home_screen
 
 logger = logging.getLogger(__name__)
 router = Router(name="common")
@@ -61,12 +62,7 @@ async def cmd_start(
             )
             return
         if not await can_edit_space(bot, target_space, message.from_user.id):
-            await _refuse_link(
-                db,
-                message,
-                "Не могу добавить платёж в эту группу: проверь, что ты в ней состоишь "
-                "и что тебе разрешено менять платежи.",
-            )
+            await _refuse_link(db, message, edit_refusal(target_space))
             return
         await start_add_card(
             db, message, state, target_space, source_topic=int(topic) if topic else None
@@ -105,18 +101,10 @@ async def msg_home(
 
 @router.message(Command("help"))
 @router.message(Words("помощь", "помоги", "справка", "help", "?", "как это работает", "что ты умеешь"))
-async def cmd_help(
-    message: Message,
-    db: Database,
-    settings: Settings,
-) -> None:
+async def cmd_help(message: Message, db: Database) -> None:
     space = await ensure_chat_space(db, message)
     await render_panel(
-        db,
-        message,
-        None,
-        format_help_text(settings.bot_display_name, is_group=space.is_group),
-        reply_markup=help_kb(),
+        db, message, None, format_help_text(is_group=space.is_group), reply_markup=help_kb()
     )
 
 
@@ -147,11 +135,7 @@ async def cb_home(
 
 
 @router.callback_query(StateFilter("*"), F.data.in_({"nav:help", "nav:help:settings"}))
-async def cb_help(
-    call: CallbackQuery,
-    db: Database,
-    settings: Settings,
-) -> None:
+async def cb_help(call: CallbackQuery, db: Database) -> None:
     if not isinstance(call.message, Message):
         await call.answer()
         return
@@ -159,7 +143,7 @@ async def cb_help(
     await safe_edit_or_send(
         db,
         call,
-        format_help_text(settings.bot_display_name, is_group=space.is_group),
+        format_help_text(is_group=space.is_group),
         reply_markup=help_kb(from_settings=call.data == "nav:help:settings"),
     )
     await call.answer()
@@ -188,6 +172,7 @@ async def on_my_chat_member(
     db: Database,
     bot: Bot,
     settings: Settings,
+    fx_service: FxRatesService,
 ) -> None:
     chat = event.chat
     old_status = event.old_chat_member.status
@@ -218,23 +203,11 @@ async def on_my_chat_member(
             chat_type=chat.type,
             title=chat.title or "",
         )
-        username = await get_bot_username(bot)
-        text = (
-            f"<b>Привет! Я {esc(settings.bot_display_name)}</b>\n"
-            "Помогу следить за общими подписками и счетами этого чата "
-            "и напомню о каждом списании заранее.\n\n"
-            "<blockquote>· Добавлять удобно в личке — в группу придёт одна карточка\n"
-            "· Или одной строкой: <code>/add Spotify 7.49$ 18</code>\n"
-            "· Часовой пояс и время напоминаний — в настройках</blockquote>"
-        )
         try:
-            await render_screen(
-                db,
-                bot,
-                chat.id,
-                0,
-                text,
-                reply_markup=main_menu_kb(space, username),
+            username = await get_bot_username(bot)
+            text, markup = await home_screen(
+                db, space, settings.bot_display_name, fx_service, username
             )
+            await render_screen(db, bot, chat.id, 0, text, markup)
         except TelegramAPIError as exc:
             logger.warning("Failed to send welcome to group %s: %s", chat.id, exc)

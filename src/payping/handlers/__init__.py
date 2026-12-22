@@ -18,7 +18,7 @@ from payping.monitoring import OwnerAlerts
 from payping.rates import FxRatesService
 
 logger = logging.getLogger(__name__)
-ERROR_TEXT = "Что-то пошло не так. Попробуй ещё раз или открой /start."
+ERROR_TEXT = "Что-то пошло не так. Попробуй ещё раз или отправь /start."
 UNKNOWN_COMMAND = "<b>Не знаю такой команды.</b>"
 
 # What people send themselves; service messages like a pinned one need no answer.
@@ -43,7 +43,7 @@ async def on_error(event: ErrorEvent, alerts: OwnerAlerts | None = None) -> bool
     """Log unexpected failures and never leave a button spinning without an answer."""
     logger.exception("Unhandled error in update %s", event.update.update_id, exc_info=event.exception)
     if alerts is not None:
-        await alerts.error("обработка сообщения", event.exception)
+        await alerts.error("при обработке сообщения", event.exception)
     call = event.update.callback_query
     message = event.update.message
     try:

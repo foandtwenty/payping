@@ -14,7 +14,13 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from payping.config import Settings
-from payping.dates import format_date_ru, roll_forward_to_date, space_zone
+from payping.dates import (
+    date_examples_ru,
+    format_date_ru,
+    format_moment_ru,
+    roll_forward_to_date,
+    space_zone,
+)
 from payping.db import Database
 from payping.formatting import (
     esc,
@@ -24,6 +30,8 @@ from payping.formatting import (
 )
 from payping.handlers.answers import parse_answer
 from payping.handlers.helpers import (
+    METHOD_GONE,
+    TOO_MANY_REMINDERS,
     Words,
     ask_again,
     ensure_chat_space,
@@ -50,9 +58,15 @@ from payping.keyboards import (
     subscriptions_list_kb,
     way_out_kb,
 )
-from payping.models import ReminderMessage, Space, Subscription, format_money
+from payping.models import (
+    ReminderMessage,
+    Space,
+    Subscription,
+    currency_symbol,
+    format_money,
+)
 from payping.parsing import PERIOD_INPUT_HINT, REMIND_QUESTION, parse_period_input
-from payping.permissions import can_edit_space
+from payping.permissions import can_edit_space, edit_refusal
 from payping.rates import FxRatesService, compute_totals, convert_minor, yearly_equivalent_minor
 from payping.screens import (
     OUTDATED_REMINDER,
@@ -67,6 +81,7 @@ from payping.screens import (
 router = Router(name="subscriptions")
 PAGE_SIZE = 6
 CHANGED = "Платёж уже изменился. Открой его заново."
+GONE = "Этого платежа больше нет. Открой список заново."
 
 
 class EditSubStates(StatesGroup):
@@ -92,17 +107,12 @@ async def _load_owned_sub(
     return sub
 
 
-NO_EDIT_RIGHTS = "Нет прав менять платежи этого чата."
-
-
-async def _editable_space(
-    call: CallbackQuery, db: Database, bot: Bot, denied: str = NO_EDIT_RIGHTS,
-) -> Space | None:
+async def _editable_space(call: CallbackQuery, db: Database, bot: Bot) -> Space | None:
     """Return the chat's space if the user may change it; otherwise answer the button."""
     assert isinstance(call.message, Message)
     space = await ensure_chat_space(db, call.message)
     if not await can_edit_space(bot, space, call.from_user.id):
-        await call.answer(denied, show_alert=True)
+        await call.answer(edit_refusal(space), show_alert=True)
         return None
     return space
 
@@ -116,7 +126,7 @@ async def _editable_sub(
         return None
     sub = await _load_owned_sub(db, space.chat_id, sub_id)
     if sub is None or sub.is_archived:
-        await call.answer("Платёж не найден", show_alert=True)
+        await call.answer(CHANGED if sub else GONE, show_alert=True)
         return None
     return space, sub
 
@@ -231,7 +241,7 @@ async def cb_list(
 
 @router.callback_query(F.data.startswith("sub:view:"))
 @router.callback_query(F.data.startswith(("sub:manage:", "sub:details:", "sub:actions:")))
-async def cb_view_sub(call: CallbackQuery, state: FSMContext, db: Database) -> None:
+async def cb_view_sub(call: CallbackQuery, state: FSMContext, db: Database, bot: Bot) -> None:
     await state.clear()
     if not isinstance(call.message, Message):
         await call.answer()
@@ -242,13 +252,19 @@ async def cb_view_sub(call: CallbackQuery, state: FSMContext, db: Database) -> N
     if not sub_id_s.isdigit():
         await call.answer()
         return
-    space = await ensure_chat_space(db, call.message)
+    changing = action in {"manage", "details", "actions"}
+    if changing:  # Better to refuse here than under every button of the menu.
+        space = await _editable_space(call, db, bot)
+        if space is None:
+            return
+    else:
+        space = await ensure_chat_space(db, call.message)
     sub = await _load_owned_sub(db, space.chat_id, int(sub_id_s))
     if sub is None:
-        await call.answer("Платёж не найден или уже удалён", show_alert=True)
+        await call.answer(GONE, show_alert=True)
         return
     today = space_today(space)
-    if action in {"manage", "details", "actions"} and not sub.is_archived:
+    if changing and not sub.is_archived:
         text = format_subscription_menu(sub, today, action, reminders_off=space.reminders_off)
         markup = subscription_manage_kb(sub, action, back_cb=f"sub:view:{':'.join([sub_id_s, *args])}")
     else:
@@ -257,7 +273,7 @@ async def cb_view_sub(call: CallbackQuery, state: FSMContext, db: Database) -> N
     await safe_edit_or_send(db, call, text, reply_markup=markup)
     await call.answer()
     if action == "view":
-        await _dismiss_opened_reminder(db, call.message, "Платёж открыт")
+        await _dismiss_opened_reminder(db, call.message)
 
 
 @router.callback_query(F.data.startswith("sub:history:"))
@@ -267,7 +283,7 @@ async def cb_payment_history(call: CallbackQuery, db: Database) -> None:
     space = await ensure_chat_space(db, call.message)
     sub = await _load_owned_sub(db, space.chat_id, int(sub_id_s))
     if sub is None:
-        await call.answer("Платёж недоступен.", show_alert=True)
+        await call.answer(GONE, show_alert=True)
         return
     payments = await db.recent_payments(sub.id, space.chat_id)
     total_count, totals_by_cur = await db.payment_history_summary(sub.id, space.chat_id)
@@ -307,18 +323,20 @@ async def cb_payment_history(call: CallbackQuery, db: Database) -> None:
 # ── Mark Paid / Snooze / Pause / Delete ─────────────────────────────────
 
 
-async def _dismiss_reminder(db: Database, message: Message, fallback: str) -> None:
-    """Take a handled reminder out of a private chat."""
+async def _dismiss_reminder(
+    db: Database, message: Message, fallback: str = OUTDATED_REMINDER
+) -> None:
+    """Take a handled reminder out of a private chat or leave ``fallback`` in its place."""
     try:
         await message.delete()
     except TelegramAPIError:
         # Older messages may still be editable. Retire their action buttons.
         with suppress(TelegramAPIError):
-            await message.edit_text(esc(fallback), reply_markup=None)
+            await message.edit_text(fallback, reply_markup=None)
     await db.forget_reminder_message(message.chat.id, message.message_id)
 
 
-async def _dismiss_opened_reminder(db: Database, message: Message, fallback: str) -> None:
+async def _dismiss_opened_reminder(db: Database, message: Message) -> None:
     """The same after the only payment of a reminder was opened or archived."""
     if message.chat.type != "private" or not message.reply_markup or await on_screen(db, message):
         return
@@ -329,7 +347,7 @@ async def _dismiss_opened_reminder(db: Database, message: Message, fallback: str
     if len(payments) == 1 and (
         promo or any(data.startswith(("sub:paid_rem:", "sub:undo_rem:")) for data in buttons)
     ):
-        await _dismiss_reminder(db, message, fallback)
+        await _dismiss_reminder(db, message)
 
 
 async def _rows_from_buttons(db: Database, message: Message) -> list[ReminderRow]:
@@ -397,7 +415,7 @@ async def _renew_reminder(
             fresh=fresh,
         )
         if view is None and not space.is_group:
-            await _dismiss_reminder(db, message, fallback)
+            await _dismiss_reminder(db, message, esc(fallback))
             return False
         text, markup = view or (OUTDATED_REMINDER, None)
         if not await edit_message(message.bot, message.chat.id, message.message_id, text, markup):
@@ -433,7 +451,7 @@ async def _after_reminder(
     await show_home(db, call, settings.bot_display_name, fx_service, paid=paid)
 
 
-async def _answer_after_commit(call: CallbackQuery, text: str) -> None:
+async def _answer_after_commit(call: CallbackQuery, text: str | None = None) -> None:
     # A callback may expire while the payment is being saved.
     with suppress(TelegramAPIError):
         await call.answer(text)
@@ -450,7 +468,7 @@ async def cb_mark_paid(
     space = await ensure_chat_space(db, call.message)
     sub = await _load_owned_sub(db, space.chat_id, int(sub_id))
     if not await can_edit_space(bot, space, call.from_user.id):
-        await call.answer("Нет прав отмечать оплату в этом чате.", show_alert=True)
+        await call.answer(edit_refusal(space), show_alert=True)
         return
     if sub is None or sub.is_archived or sub.is_paused or sub.next_billing_date.isoformat() != due:
         await call.answer(CHANGED, show_alert=True)
@@ -473,7 +491,7 @@ async def cb_mark_paid(
         banner += f". Следующая — {format_date_ru(updated.next_billing_date, today, full=True)}"
     text = payment_card(space, updated, today, banner)
     await safe_edit_or_send(db, call, text, reply_markup=payment_receipt_kb(updated))
-    await call.answer("Оплата отмечена")
+    await _answer_after_commit(call)
 
 
 @router.callback_query(F.data.startswith(("sub:undo:", "sub:undo_rem:")))
@@ -490,9 +508,9 @@ async def cb_undo_payment(
     try:
         paid_at = datetime.strptime(stamp, "%Y%m%d%H%M%S%f").replace(tzinfo=UTC)
     except ValueError:
-        await call.answer("Эта кнопка устарела.", show_alert=True)
+        await call.answer(CHANGED, show_alert=True)
         return
-    space = await _editable_space(call, db, bot, "Нет прав менять оплату.")
+    space = await _editable_space(call, db, bot)
     if space is None:
         return
     updated = await db.undo_payment(
@@ -500,11 +518,12 @@ async def cb_undo_payment(
     )
     if updated is None:
         await call.answer(
-            "Отменить может автор отметки, пока платёж не изменился.", show_alert=True
+            "Отменить может только тот, кто отметил оплату, и пока платёж не изменился.",
+            show_alert=True,
         )
         return
+    done = "Отметка об оплате снята"
     if action == "undo_rem":
-        done = "Отметка снята"
         await _answer_after_commit(call, done)
         await _after_reminder(call, db, state, settings, fx_service, space, done)
         return
@@ -512,15 +531,15 @@ async def cb_undo_payment(
     await safe_edit_or_send(
         db,
         call,
-        payment_card(space, updated, today, "Отметка об оплате снята"),
+        payment_card(space, updated, today, done),
         reply_markup=subscription_card_kb(updated, today=today),
     )
-    await call.answer("Отметка снята")
+    await _answer_after_commit(call)
 
 
 async def _space_to_postpone(call: CallbackQuery, db: Database, bot: Bot) -> Space | None:
     """The chat whose reminder may be put off, or None after telling why it can't be."""
-    space = await _editable_space(call, db, bot, "Нет прав менять напоминания этого чата.")
+    space = await _editable_space(call, db, bot)
     if space is not None and space.reminders_off:
         await call.answer("Напоминания выключены. Включить их можно в настройках.", show_alert=True)
         return None
@@ -558,12 +577,12 @@ async def cb_snooze(
     else:
         delay = call.data.removeprefix("rem:")
         rows, _, _ = await _reminder_rows(db, call.message)
-    now_utc = datetime.now(UTC)
+    # A day later means the same time by the clock of the chat.
+    now = datetime.now(UTC).astimezone(space_zone(space.timezone))
     if delay == "3h":
-        fire_at, label = now_utc + timedelta(hours=3), "через 3 часа"
+        fire_at = (now.astimezone(UTC) + timedelta(hours=3)).astimezone(now.tzinfo)
     else:
-        fire_at = now_utc.astimezone(space_zone(space.timezone)) + timedelta(days=1)
-        label = "завтра в это же время"
+        fire_at = now + timedelta(days=1)
     put_off = [
         await db.add_snooze(item.sub.id, space.chat_id, fire_at, item.due)
         for item in await reminder_items(db, space, rows, space_today(space), with_snoozed=True)
@@ -572,7 +591,8 @@ async def cb_snooze(
     if not any(put_off):
         await call.answer(CHANGED, show_alert=True)
         return
-    done = f"Напомню {label}"
+    # The day is named even when it is today: this may stay in the chat instead of the reminder.
+    done = f"Напомню {format_moment_ru(fire_at)}"
     await _answer_after_commit(call, done)
     await _after_reminder(call, db, state, settings, fx_service, space, done)
 
@@ -600,7 +620,7 @@ async def cb_pause(call: CallbackQuery, db: Database, bot: Bot, state: FSMContex
             call,
             state,
             f"<b>{esc(sub.name)} · когда оплатить?</b>\n"
-            "Напиши дату: <code>16</code>, <code>16.12</code> или <code>16 декабря</code>.",
+            f"Напиши дату: {date_examples_ru(space_today(space))}.",
             cancel_markup=edit_cancel_kb(f"sub:view:{sub.id}"),
         )
         await call.answer()
@@ -619,18 +639,15 @@ async def cb_pause(call: CallbackQuery, db: Database, bot: Bot, state: FSMContex
         await call.answer(CHANGED, show_alert=True)
         return
     today = space_today(space)
-    banner = (
-        "Платёж на паузе — напоминаний не будет, в расходах он не считается."
-        if updated.is_paused
-        else "✓ Платёж снова активен"
-    )
+    # The page of a paused payment says so itself.
+    banner = "" if updated.is_paused else "✓ Платёж снова активен"
     await safe_edit_or_send(
         db,
         call,
         payment_card(space, updated, today, banner),
         reply_markup=subscription_card_kb(updated, today=today),
     )
-    await call.answer("На паузе" if updated.is_paused else "Возобновлено")
+    await call.answer()
 
 
 @router.callback_query(F.data.startswith("sub:archive:"))
@@ -638,18 +655,19 @@ async def cb_pause(call: CallbackQuery, db: Database, bot: Bot, state: FSMContex
 async def cb_subscription_preference(call: CallbackQuery, db: Database, bot: Bot) -> None:
     assert isinstance(call.message, Message) and call.data
     _, action, sub_id, value = call.data.split(":")
-    space = await ensure_chat_space(db, call.message)
-    sub = await _load_owned_sub(db, space.chat_id, int(sub_id))
-    if sub is None or not await can_edit_space(bot, space, call.from_user.id):
-        await call.answer("Платёж недоступен.", show_alert=True)
+    space = await _editable_space(call, db, bot)
+    if space is None:
         return
-    if action == "manual" and (sub.is_archived or not sub.is_recurring):
-        await call.answer("Этот режим доступен для активных регулярных платежей.", show_alert=True)
+    sub = await _load_owned_sub(db, space.chat_id, int(sub_id))
+    if sub is None:
+        await call.answer(GONE, show_alert=True)
         return
     field = "is_archived" if action == "archive" else "manual_payment"
     enabled = value == "1"
-    if getattr(sub, field) == enabled:
-        await call.answer("Уже обновлено")
+    if getattr(sub, field) == enabled or (
+        action == "manual" and (sub.is_archived or not sub.is_recurring)
+    ):
+        await call.answer(CHANGED, show_alert=True)
         return
     changes = {field: enabled}
     if action == "archive":
@@ -667,24 +685,22 @@ async def cb_subscription_preference(call: CallbackQuery, db: Database, bot: Bot
     today = space_today(space)
     if action == "manual":
         banner = (
-            "✓ Буду ждать, пока ты отметишь оплату кнопкой «Оплачено»"
+            "✓ Когда оплатишь, нажми «Оплачено»"
             if updated.manual_payment
-            else "✓ Дата будет сама переходить на следующую после списания"
+            else "✓ После списания дата сама перейдёт на следующую"
         )
-        toast = "Сохранено"
-    elif updated.is_archived:
-        banner, toast = "✓ Перенесено в архив. История оплат сохранена.", "В архиве"
     else:
-        banner, toast = "✓ Платёж снова активен", "Возвращено из архива"
+        # The page of an archived payment says so itself. A restored one may still be paused.
+        banner = "" if updated.is_archived else "✓ Платёж вернулся из архива"
     await safe_edit_or_send(
         db,
         call,
         payment_card(space, updated, today, banner),
         reply_markup=subscription_card_kb(updated, today=today),
     )
-    await call.answer(toast)
+    await call.answer()
     if action == "archive" and enabled:
-        await _dismiss_opened_reminder(db, call.message, toast)
+        await _dismiss_opened_reminder(db, call.message)
 
 
 @router.callback_query(F.data.startswith("sub:del:"))
@@ -696,17 +712,17 @@ async def cb_delete_prompt(call: CallbackQuery, db: Database, bot: Bot) -> None:
     if not sub_id_s.isdigit():
         await call.answer()
         return
-    space = await _editable_space(call, db, bot, "Нет прав удалять платежи этого чата.")
+    space = await _editable_space(call, db, bot)
     if space is None:
         return
     sub = await _load_owned_sub(db, space.chat_id, int(sub_id_s))
     if sub is None or not sub.is_archived:
-        await call.answer("Удаление доступно из архива.", show_alert=True)
+        await call.answer("Сначала убери платёж в архив." if sub else GONE, show_alert=True)
         return
     await safe_edit_or_send(
         db,
         call,
-        f"<b>Удалить «{esc(sub.name)}» насовсем?</b>\n"
+        f"<b>Удалить «{esc(sub.name)}» навсегда?</b>\n"
         "Платёж и вся история оплат исчезнут. Это нельзя отменить.",
         reply_markup=delete_confirm_kb(sub.id),
     )
@@ -722,7 +738,7 @@ async def cb_delete_confirm(call: CallbackQuery, db: Database, bot: Bot) -> None
     if not sub_id_s.isdigit():
         await call.answer()
         return
-    space = await _editable_space(call, db, bot, "Нет прав удалять в этом чате")
+    space = await _editable_space(call, db, bot)
     if space is None:
         return
     deleted = await db.delete_subscription(int(sub_id_s), space.chat_id, archived_only=True)
@@ -866,16 +882,13 @@ async def cb_clear_field(
     """Remove an optional detail, or answer that the price after a promo is not known."""
     assert isinstance(call.message, Message) and call.data
     _, _, sub_id, field = call.data.split(":")
-    space = await ensure_chat_space(db, call.message)
+    space = await _editable_space(call, db, bot)
+    if space is None:
+        return
     sub = await _load_owned_sub(db, space.chat_id, int(sub_id))
     draft = await state.get_data()
-    if (
-        sub is None
-        or sub.is_archived
-        or sub.id != draft.get("edit_sub_id")
-        or not await can_edit_space(bot, space, call.from_user.id)
-    ):
-        await call.answer("Платёж недоступен.", show_alert=True)
+    if sub is None or sub.is_archived or sub.id != draft.get("edit_sub_id"):
+        await call.answer(CHANGED if sub else GONE, show_alert=True)
         return
     updated = await db.update_subscription(
         sub.id,
@@ -883,8 +896,9 @@ async def cb_clear_field(
         **{
             "method": {"payment_method": ""},
             "note": {"note": ""},
-            "promo": {"promo_end_date": None, "promo_after_amount_minor": None},
+            "promo": _without_promo(sub),
             "promo_amount": {
+                "amount_minor": sub.amount_on(space_today(space)),
                 "promo_end_date": draft.get("promo_end_date"),
                 "promo_after_amount_minor": None,
             },
@@ -895,7 +909,7 @@ async def cb_clear_field(
         return
     await state.clear()
     await _show_saved(db, call, space, updated)
-    await call.answer("Сохранено" if field == "promo_amount" else "Убрано")
+    await call.answer()
 
 
 @router.callback_query(EditSubStates.method, F.data.startswith("sub:method:"))
@@ -917,7 +931,7 @@ async def cb_select_payment_method(
         return
     methods = await saved_payment_methods(db, space.chat_id)
     if token not in methods:
-        await call.answer("Этот способ оплаты больше недоступен.", show_alert=True)
+        await call.answer(METHOD_GONE, show_alert=True)
         return
     updated = await db.update_subscription(sub.id, expected=sub, payment_method=methods[token])
     if updated is None:
@@ -925,7 +939,7 @@ async def cb_select_payment_method(
         return
     await state.clear()
     await _show_saved(db, call, space, updated)
-    await call.answer("Способ оплаты сохранён")
+    await call.answer()
 
 
 @router.callback_query(F.data.startswith("sub:eper:"))
@@ -967,7 +981,7 @@ async def cb_edit_period_apply(
         await call.answer(CHANGED, show_alert=True)
         return
     await _show_saved(db, call, space, updated)
-    await call.answer("Период сохранён")
+    await call.answer()
 
 
 @router.callback_query(F.data.startswith("sub:erem:"))
@@ -990,7 +1004,7 @@ async def cb_edit_remind_toggle(
     if day in current:
         current.remove(day)
     elif len(current) >= 6:
-        await call.answer("Можно выбрать до 6 интервалов.", show_alert=True)
+        await call.answer(TOO_MANY_REMINDERS, show_alert=True)
         return
     else:
         current.add(day)
@@ -1018,11 +1032,10 @@ async def cb_edit_remind_custom(
     if not sub_id_s.isdigit():
         await call.answer()
         return
-    space = await ensure_chat_space(db, call.message)
-    sub = await _load_owned_sub(db, space.chat_id, int(sub_id_s))
-    if sub is None or sub.is_archived or not await can_edit_space(bot, space, call.from_user.id):
-        await call.answer("Платёж недоступен.", show_alert=True)
+    found = await _editable_sub(call, db, bot, int(sub_id_s))
+    if found is None:
         return
+    space, sub = found
     await _start_edit(state, space, sub, EditSubStates.remind_custom)
     await input_prompt(
         db,
@@ -1074,9 +1087,10 @@ async def msg_edit_answer(
             db,
             message,
             state,
-            f"<b>Сколько будет стоить после "
-            f"{format_date_ru(date.fromisoformat(promo_end), today, full=True)}?</b>\n"
-            f"Напиши сумму в {esc(edit_sub.currency)}.",
+            f"<b>{esc(edit_sub.name)} · промо-цена</b>\n"
+            f"Сколько будет стоить после "
+            f"{format_date_ru(date.fromisoformat(promo_end), today, full=True)}? "
+            f"Напиши сумму в {esc(currency_symbol(edit_sub.currency))}.",
             cancel_markup=edit_cancel_kb(
                 f"sub:manage:{edit_sub.id}",
                 clear_cb=f"sub:clear:{edit_sub.id}:promo_amount",
@@ -1087,7 +1101,14 @@ async def msg_edit_answer(
         return
     if "amount_minor" in changes:
         changes |= _amount_changes(
-            edit_sub, changes.pop("amount_minor"), changes.pop("currency")
+            edit_sub, changes.pop("amount_minor"), changes.pop("currency"), today
+        )
+    elif "promo_end_date" in changes:
+        # A new promo is about the price of today: an earlier one may be over by now.
+        changes |= (
+            {"amount_minor": edit_sub.amount_on(today)}
+            if changes["promo_end_date"]
+            else _without_promo(edit_sub)
         )
     if "next_billing_date" in changes:
         picked = date.fromisoformat(changes["next_billing_date"])
@@ -1105,7 +1126,20 @@ async def msg_edit_answer(
     await _finish_edit(message, state, db, edit_sub, **changes)
 
 
-def _amount_changes(sub: Subscription, minor: int, currency: str) -> dict[str, Any]:
+def _without_promo(sub: Subscription) -> dict[str, Any]:
+    """Without the promo the price shown on the page stays, not the promo price behind it."""
+    return {
+        "amount_minor": sub.amount_on(sub.next_billing_date),
+        "promo_end_date": None,
+        "promo_after_amount_minor": None,
+    }
+
+
+def _amount_changes(
+    sub: Subscription, minor: int, currency: str, today: date
+) -> dict[str, Any]:
+    if sub.promo_end_date is not None and sub.promo_end_date < today:
+        return _without_promo(sub) | {"currency": currency, "amount_minor": minor}
     if currency != sub.currency:
         return {"currency": currency, "amount_minor": minor, "promo_after_amount_minor": None}
     if (

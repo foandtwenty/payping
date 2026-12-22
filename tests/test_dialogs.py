@@ -1,3 +1,4 @@
+import re
 from datetime import UTC, datetime
 from itertools import count
 from types import SimpleNamespace
@@ -186,7 +187,7 @@ async def test_deep_link_wizard_group_destination_and_private_return(dialog):
     assert announcement.chat.id == space.chat_id
     assert receipt.chat.id == d.dm.id and "Дом &lt;3" in receipt.text
     listing = await d.say("/list")
-    assert "Здесь появятся твои платежи" in listing.text
+    assert "Пока пусто" in listing.text
     (saved,) = await d.db.list_subscriptions(space.chat_id)
     assert saved.billing_period == "every_28d" and saved.note == "<дом>"
     send = next(
@@ -214,7 +215,9 @@ async def test_group_settings_force_reply_and_revoked_permission(dialog):
     d.bot.get_chat_member.return_value = SimpleNamespace(status="member")
     await d.say("UTC+1", chat=d.group, reply=d.prompt)
     assert (await d.db.get_space(d.group.id)).timezone == "Etc/GMT-5"
-    assert "Доступ" in d.messages[-1].text
+    assert d.messages[-1].text == (
+        "<b>Не получилось сохранить.</b> Настройки группы меняют только администраторы."
+    )
 
 
 @pytest.mark.parametrize(
@@ -376,7 +379,7 @@ async def test_restricted_former_member_cannot_open_deep_link(dialog):
     space = await d.db.ensure_space(d.group.id, "supergroup", "Дом")
     d.bot.get_chat_member.return_value = SimpleNamespace(status="restricted", is_member=False)
     denied = await d.say(f"/start add_{space.invite_token}")
-    assert "Не могу добавить платёж" in denied.text
+    assert "Не получилось проверить, что ты участник этой группы" in denied.text
     d.bot.get_chat_member.return_value = SimpleNamespace(status="restricted", is_member=True)
     wizard = await d.say(f"/start add_{space.invite_token}")
     assert "Новый платёж" in wizard.text
@@ -393,8 +396,9 @@ async def test_resume_one_time_requires_unpaid_date_and_supports_rename(dialog):
     assert "Дом &amp; сад" in card.text
     paid = await d.tap(card, f"sub:paid:{sub.id}:{sub.next_billing_date}")
     assert (await d.db.get_subscription(sub.id)).is_paused
-    paid = await d.tap(paid, f"sub:view:{sub.id}")
-    await d.tap(paid, f"sub:pause:{sub.id}:1")
+    manage = await d.tap(paid, f"sub:manage:{sub.id}")
+    card = await d.tap(manage, f"sub:view:{sub.id}")
+    await d.tap(card, f"sub:pause:{sub.id}:1")
     await d.say("сегодня")
     assert (await d.db.get_subscription(sub.id)).is_paused
     await d.say("завтра")
@@ -544,7 +548,7 @@ async def test_guided_input_and_errors_keep_the_same_panel(dialog):
         await d.say(value) for value in ("Интернет", "бесплатно", "20", "31.04", "16 декабря")
     ]
     assert all(screen.message_id == panel.message_id for screen in screens)
-    assert "Без валюты посчитаю в EUR" in screens[0].text
+    assert "Без валюты считаю в €" in screens[0].text
     assert "Не понял «бесплатно»." in screens[1].text
     assert "20\u00a0€" in screens[2].text
     assert "Не понял «31.04»." in screens[3].text
@@ -628,7 +632,7 @@ async def test_group_announcement_failure_is_shown_on_private_card(dialog):
     d.bot.session.side_effect = transport
     receipt = await d.tap(draft, "add:save")
     assert receipt.message_id == panel.message_id and receipt.chat.id == d.dm.id
-    assert "платёж сохранён в общем списке" in receipt.text
+    assert "Написать туда не получилось, но в общем списке платёж есть" in receipt.text
     assert len(await d.db.list_subscriptions(d.group.id)) == 1
 
 
@@ -674,11 +678,11 @@ async def test_custom_period_add_edit_and_mark_paid(dialog, monkeypatch):
     _set_today(monkeypatch, date(2026, 12, 14))
     d = dialog
     draft = await d.say("/add StealthSurf VPN 990₽ 21.12 180д")
-    assert "каждые 180 дней" in draft.text
+    assert "раз в 180 дней" in draft.text
     periods = await d.tap(draft, "add:show:period")
     draft = await d.tap(periods, "add:per:every:6:months")
     assert draft.message_id == periods.message_id
-    assert "каждые 6 месяцев" in draft.text
+    assert "раз в 6 месяцев" in draft.text
     card = await d.tap(draft, "add:save")
     (sub,) = await d.db.list_subscriptions(d.dm.id)
     assert sub.billing_period == "every:6:months"
@@ -691,7 +695,7 @@ async def test_custom_period_add_edit_and_mark_paid(dialog, monkeypatch):
     assert (await d.db.get_subscription(sub.id)).billing_period == "every:6:months"
     card = await d.say("180 дней")
     assert card.message_id == edit.message_id
-    assert "каждые 180 дней" in card.text
+    assert "раз в 180 дней" in card.text
     await d.tap(card, f"sub:paid:{sub.id}:{sub.next_billing_date.isoformat()}")
     updated = await d.db.get_subscription(sub.id)
     assert updated.next_billing_date == date(2026, 12, 21) + timedelta(days=180)
@@ -837,7 +841,7 @@ async def test_edit_menu_and_reminders_reuse_payment_panel(dialog):
     (sub,) = await d.db.list_subscriptions(d.dm.id)
     manage = await d.tap(card, f"sub:manage:{sub.id}")
     assert [len(row) for row in manage.reply_markup.inline_keyboard] == [2, 2, 2, 2, 2, 2]
-    assert "Выбери, что поменять" in manage.text
+    assert "Выбери, что изменить" in manage.text
     reminders = await d.tap(manage, f"sub:edit:{sub.id}:remind")
     rows = reminders.reply_markup.inline_keyboard
     assert all(len(row) <= 2 for row in rows)
@@ -928,7 +932,7 @@ async def test_month_end_expenses_and_details(dialog, monkeypatch):
     assert "До конца " in overview.text and " · 700" in overview.text
     assert "Подписка" in overview.text and "Разовый" not in overview.text
     details = await d.tap(overview, "nav:total:1")
-    assert "<b>В среднем</b>" in details.text
+    assert "<b>Скоро спишется</b>" in details.text
     assert details.message_id == overview.message_id
 
 
@@ -941,8 +945,8 @@ async def test_settings_remove_payment_method_from_active_and_archived_only_in_o
     await d.db.update_subscription(archived.id, is_archived=True)
     (group_sub,) = await d.db.list_subscriptions(d.group.id)
 
-    settings = await d.say("/settings")
-    methods = await d.tap(settings, "set:methods:0")
+    expenses = await d.say("/total")
+    methods = await d.tap(expenses, "set:methods:0:total")
     (key,) = [value for value in _buttons(methods) if value.startswith("set:method:")]
     card = await d.tap(methods, key)
     confirm = await d.tap(card, key.replace("set:method:", "set:method_remove:"))
@@ -953,20 +957,19 @@ async def test_settings_remove_payment_method_from_active_and_archived_only_in_o
     assert (await d.db.get_subscription(active.id)).payment_method == "Visa 4029"
     assert d.answers[-1].show_alert
 
-    methods = await d.tap(await d.say("/settings"), "set:methods:0")
+    methods = await d.tap(await d.say("/total"), "set:methods:0:total")
     card = await d.tap(methods, key)
     confirm = await d.tap(card, key.replace("set:method:", "set:method_remove:"))
     delete = next(value for value in _buttons(confirm) if value.startswith("set:method_del:"))
     result = await d.tap(confirm, delete)
     assert "Пока пусто. Способ оплаты" in result.text
-    assert result.message_id == settings.message_id
+    assert result.message_id == expenses.message_id
     assert (await d.db.get_subscription(active.id)).payment_method == ""
     saved_archive = await d.db.get_subscription(archived.id)
     assert saved_archive.payment_method == "" and saved_archive.is_archived
     assert await d.db.get_subscription(group_sub.id) == group_sub
 
-    group_settings = await d.say("/settings", chat=d.group)
-    group_methods = await d.tap(group_settings, "set:methods:0")
+    group_methods = await d.tap(await d.say("/total", chat=d.group), "set:methods:0:total")
     card = await d.tap(group_methods, key)
     confirm = await d.tap(card, key.replace("set:method:", "set:method_remove:"))
     delete = next(value for value in _buttons(confirm) if value.startswith("set:method_del:"))
@@ -989,12 +992,14 @@ async def test_promo_forecast_card_rename_and_duplicate_preview(dialog, monkeypa
     )
     forecast = await d.say("/total")
     assert " · 300\u00a0₽</b>" in forecast.text
-    methods = await d.tap(await d.say("/settings"), "set:methods:0")
+    methods = await d.tap(await d.say("/total"), "set:methods:0:total")
     key = next(value for value in _buttons(methods) if value.startswith("set:method:"))
     card = await d.tap(methods, key)
     assert " · 300\u00a0₽</b>" in card.text
     await d.tap(card, key.replace("set:method:", "set:method_rename:"))
-    await d.say("Основная")
+    renamed = await d.say("Основная")
+    assert "✓ Теперь это «Основная»" in renamed.text
+    assert renamed.reply_markup.inline_keyboard[0][0].text == "Основная · 1 платёж"
     updated = await d.db.get_subscription(sub.id)
     assert updated.payment_method == "Основная"
     assert updated.amount_on(date(2026, 12, 15)) == 10000
@@ -1132,7 +1137,7 @@ async def test_expense_currency_returns_to_original_page(dialog):
     assert back.text == details.text
     currency = await d.tap(back, "set:cur:total:1")
     updated = await d.tap(currency, "set:curp:USD:1")
-    assert "<b>В среднем</b>" in updated.text
+    assert "<b>По валютам, в месяц</b>" in updated.text
     assert updated.message_id == overview.message_id
     assert (await d.db.get_space(d.dm.id)).base_currency == "USD"
 
@@ -1197,12 +1202,12 @@ async def test_screenshot_as_png_document(dialog, monkeypatch):
         mime_type="image/png",
     ))
     await d.feed(message=message)
-    assert "19.90\u00a0$" in d.messages[-1].text
+    assert "19,90\u00a0$" in d.messages[-1].text
     assert "add:save" in _buttons(d.messages[-1])
     d.bot.send_chat_action.assert_awaited()
     await d.feed(message=message)
     assert "Сначала закончи с этим платежом" in d.messages[-1].text
-    assert "19.90\u00a0$" in d.messages[-1].text
+    assert "19,90\u00a0$" in d.messages[-1].text
     d.bot.download.assert_awaited_once()
 
 
@@ -1323,9 +1328,11 @@ async def test_later_offers_the_times_in_the_same_message(dialog):
     assert _buttons(choice) == [*pay, "rem:3h", "rem:1d"]
 
     home = await d.tap(choice, "rem:1d")
-    assert d.answers[-1].text == "Напомню завтра в это же время"
+    moment = d.answers[-1].text.removeprefix("Напомню ")
+    assert re.fullmatch(r"\d+ [а-я]+ в \d\d:\d\d", moment)
     assert d.deleted[-1] == reminder.message_id
-    assert home.text.startswith("<b>Мои платежи</b>") and home.text.count("напомню завтра") == 3
+    assert home.text.startswith("<b>Мои платежи</b>")
+    assert home.text.count(f"напомню {moment}") == 3
     assert set((await d.db.reminder_state(d.dm.id)).snoozed) == {sub.id for sub in subs}
     # A reminder that has nothing left to put off says so and goes away.
     leftover = await _reminder(d, subs[0], tracked=False)
@@ -1751,7 +1758,7 @@ async def test_buttons_and_commands_can_be_typed_as_words(dialog):
         "Настройки": "<b>Настройки</b>",
         "расходы": "<b>Расходы</b>",
         "мои платежи": "<b>Платежи</b>",
-        "помощь!": "<b>Как пользоваться",
+        "помощь!": "<b>Помощь</b>",
         "Добавить платёж": "<b>Новый платёж</b>",
     }.items():
         assert (await d.say(text)).text.startswith(start)
@@ -1785,7 +1792,7 @@ async def test_sticker_or_unknown_command_does_not_lose_the_question(dialog):
         again = await send()
         assert again.message_id == question.message_id
         assert _buttons(again) == _buttons(question)
-    assert again.text.startswith("<b>Не понял «хз».</b>")
+    assert again.text.startswith("<b>Интернет · сумма</b>\n<b>Не понял «хз».</b>")
     await d.say("650")
     assert (await d.db.get_subscription(sub.id)).amount_minor == 65000
 
@@ -1845,7 +1852,7 @@ async def test_optional_details_can_be_removed_on_a_new_card(dialog):
     promo = await d.tap(await d.tap(card, "add:show:options"), "add:show:promo")
     assert "add:clear" not in _buttons(promo)
     price = await d.say("16.02")
-    assert "Сколько будет стоить после промо?" in price.text
+    assert "Сколько будет стоить после 16 февраля" in price.text
     card = await d.tap(price, "add:clear")
     assert "Промо-цена до 16 февраля" in card.text
 
@@ -1905,7 +1912,7 @@ async def test_passed_date_of_an_automatic_payment_moves_forward(dialog, monkeyp
     _set_today(monkeypatch, date(2026, 12, 14))
     d = dialog
     card = await d.say("Интернет 600 5.12")
-    assert "через 22 дня, 5 января" in card.text
+    assert "Списание · <b>5 января</b>" in card.text
     saved = await d.tap(card, "add:save")
     (sub,) = await d.db.list_subscriptions(d.dm.id)
     assert (sub.next_billing_date, sub.anchor_day) == (date(2027, 1, 5), 5)
@@ -1991,7 +1998,8 @@ async def test_reminder_shows_what_is_paid_and_what_is_put_off(dialog):
 
     assert _buttons(paid)[:2] == [f"sub:paid_rem:{power.id}:{due}", "rem:later"]
     later = await d.tap(await d.tap(paid, "rem:later"), "rem:1d")
-    assert later.text.startswith("<b>Отложено</b>") and "напомню завтра" in later.text
+    assert later.text.startswith("<b>Отложено</b>")
+    assert re.search(r"<i>напомню \d+ [а-я]+ в \d\d:\d\d</i>", later.text)
     undone = await d.tap(later, next(b for b in _buttons(later) if b.startswith("sub:undo_rem:")))
     assert "Оплачено" not in undone.text and "<b>Отложено</b>" in undone.text
 
@@ -2071,3 +2079,102 @@ async def test_receipt_of_one_payment_in_a_group(dialog, changes, following):
     assert ("Следующ" in receipt.text) == bool(following) and following in receipt.text
     undone = await d.tap(receipt, next(b for b in _buttons(receipt) if "undo_rem" in b))
     assert "Завтра" in undone.text and f"sub:paid_rem:{sub.id}:{due}" in _buttons(undone)
+
+
+@pytest.mark.parametrize("ended", [True, False])
+@pytest.mark.parametrize("answer", ["Убрать", "нет", "Не знаю", "500"])
+async def test_without_a_promo_the_price_on_the_page_stays(dialog, monkeypatch, ended, answer):
+    from datetime import date
+
+    _set_today(monkeypatch, date(2026, 12, 14))
+    d = dialog
+    saved = await d.tap(await d.say("Кинопоиск 1₽ 28 декабря"), "add:save")
+    (sub,) = await d.db.list_subscriptions(d.dm.id)
+    # The next charge is already after the promo, so the page shows the usual price.
+    end = date(2026, 12, 10) if ended else date(2026, 12, 20)
+    await d.db.update_subscription(sub.id, promo_end_date=end, promo_after_amount_minor=44900)
+    manage = await d.tap(saved, f"sub:manage:{sub.id}")
+    assert "449\u00a0₽" in manage.text
+    if answer == "500":
+        await d.tap(manage, f"sub:edit:{sub.id}:amount")
+        card = await d.say(answer)
+    else:
+        question = await d.tap(manage, f"sub:edit:{sub.id}:promo")
+        assert ("Прошлая закончилась 10 декабря." in question.text) == ended
+        if answer == "Убрать":
+            card = await d.tap(question, f"sub:clear:{sub.id}:promo")
+        else:
+            card = await d.say("нет" if answer == "нет" else "16.02")
+        if answer == "Не знаю":  # A new promo, and what comes after it is not known.
+            card = await d.tap(card, f"sub:clear:{sub.id}:promo_amount")
+    updated = await d.db.get_subscription(sub.id)
+    price = updated.amount_on(updated.next_billing_date)
+    if answer == "500":
+        assert price == 50000 and (updated.promo_end_date is None) == ended
+    elif answer == "Не знаю":
+        assert updated.promo_end_date == date(2027, 2, 16)
+        assert price == (44900 if ended else 100)
+    else:
+        assert price == updated.amount_minor == 44900 and updated.promo_end_date is None
+        assert "449\u00a0₽" in card.text and "Промо" not in card.text
+
+
+async def test_buttons_of_messages_sent_before_the_update_still_work(dialog):
+    from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+    d = dialog
+    await d.tap(await d.say("Интернет 600 завтра Visa"), "add:save")
+    (sub,) = await d.db.list_subscriptions(d.dm.id)
+    old = {
+        "set:methods:0": "<b>Способы оплаты</b>",
+        f"sub:details:{sub.id}": "<b>Изменить · Интернет</b>",
+        f"sub:actions:{sub.id}": "<b>Изменить · Интернет</b>",
+        f"sub:view:{sub.id}:0": "<b>Интернет</b>",
+        "nav:help": "<b>Помощь</b>",
+    }
+    for data, start in old.items():
+        button = InlineKeyboardButton(text="Старая кнопка", callback_data=data)
+        markup = InlineKeyboardMarkup(inline_keyboard=[[button]])
+        message = d.message(d.dm, d.me, "Старый экран", reply_markup=markup)
+        shown = await d.tap(message, data)
+        assert shown.text.startswith(start), data
+        assert not d.answers[-1].show_alert
+
+
+async def test_refusal_says_who_may_change_the_payments_of_a_group(dialog):
+    d = dialog
+    await d.tap(await d.say("/add Дом 100₽ завтра", chat=d.group), "add:save")
+    (sub,) = await d.db.list_subscriptions(d.group.id)
+    page = await d.tap(await d.say("/list", chat=d.group), f"sub:view:{sub.id}")
+    d.bot.get_chat_member.return_value = SimpleNamespace(status="left")
+    assert await d.tap(page, f"sub:manage:{sub.id}") is page
+    assert d.answers[-1].show_alert and "что ты участник этой группы" in d.answers[-1].text
+    d.bot.get_chat_member.return_value = SimpleNamespace(status="member")
+    await d.db.update_space(d.group.id, group_edit_policy="admins")
+    assert await d.tap(page, f"sub:paid:{sub.id}:{sub.next_billing_date}") is page
+    assert d.answers[-1].text == "Платежи этой группы меняют только администраторы."
+
+
+async def test_payment_saved_for_a_group_is_confirmed_in_the_private_chat(dialog):
+    d = dialog
+    group = await d.db.ensure_space(d.group.id, "supergroup", "Дом")
+    await d.say(f"/start add_{group.invite_token}")
+    receipt = await d.tap(await d.say("Вода 100₽ завтра"), "add:save")
+    assert receipt.chat.id == d.dm.id
+    assert receipt.text.startswith("<i>✓ Вода — сохранено в чат «Дом»</i>\n\n")
+
+
+async def test_automatic_payment_put_off_to_the_next_day_is_not_an_upcoming_one(dialog):
+    from datetime import date
+
+    from payping.screens import due_soon
+
+    d = dialog
+    await d.tap(await d.say("Интернет 600 завтра"), "add:save")
+    (sub,) = await d.db.list_subscriptions(d.dm.id)
+    today = sub.next_billing_date
+    (item,) = due_soon([sub], {}, date.fromordinal(today.toordinal() + 1))
+    assert (item.kind, item.days_before) == ("billing", -1)
+    manual = await d.db.update_subscription(sub.id, manual_payment=True)
+    (item,) = due_soon([manual], {}, date.fromordinal(today.toordinal() + 1))
+    assert item.kind == "overdue"

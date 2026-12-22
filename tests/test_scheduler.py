@@ -101,7 +101,7 @@ async def test_scheduler_batches_reminders_and_is_idempotent(tmp_path: Path) -> 
 
         # On Dec 16 at 10:00 MSK (day-of reminder): fires again cleanly
         assert await sched.run_once(datetime(2026, 12, 16, 7, 0, tzinfo=UTC)) == 1
-        assert bot.sent[1]["text"].startswith("<b>Платежи сегодня</b>")
+        assert bot.sent[1]["text"].startswith("<b>Платежи сегодня, 16 декабря</b>")
 
         # On Dec 17 at 08:00 MSK: overdue Dec 16 subs auto-advance to Jan 16, 2027!
         await sched.run_once(datetime(2026, 12, 17, 5, 0, tzinfo=UTC))

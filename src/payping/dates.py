@@ -139,11 +139,20 @@ def format_day_ru(d: date, today: date) -> str:
     return f"{format_days_left_ru(days_until(d, today))}, {format_date_ru(d, today, full=True)}"
 
 
-def format_moment_ru(moment: datetime, today: date) -> str:
-    """«сегодня в 15:05» / «завтра в 10:00» for a local time."""
-    left = days_until(moment.date(), today)
-    day = format_days_left_ru(left) if left in (0, 1) else format_date_ru(moment.date(), today)
-    return f"{day} в {moment:%H:%M}"
+def format_moment_ru(moment: datetime, today: date | None = None) -> str:
+    """«в 15:05» for a local time of ``today``, «23 декабря в 10:00» for any other day."""
+    if today is None or moment.date() != today:
+        return f"{format_date_ru(moment.date(), today or moment.date(), full=True)} в {moment:%H:%M}"
+    return f"в {moment:%H:%M}"
+
+
+def date_examples_ru(today: date) -> str:
+    """How a date can be typed. The examples are ahead, so any of them is a good answer."""
+    day = next_occurrence_for_day_of_month(16, today)
+    return (
+        f"<code>16</code>, <code>{day:%d.%m}</code> или "
+        f"<code>{format_date_ru(day, today, full=True)}</code>"
+    )
 
 
 def format_remind_days_ru(days_list: list[int]) -> str:

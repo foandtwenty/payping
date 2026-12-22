@@ -18,6 +18,7 @@ from aiogram.exceptions import TelegramAPIError
 logger = logging.getLogger(__name__)
 
 DEFAULT_COOLDOWN = 60 * 60
+SEE_LOG = "Подробности в журнале payping.service."
 
 
 class OwnerAlerts:
@@ -52,8 +53,9 @@ class OwnerAlerts:
         return False
 
     async def error(self, where: str, exc: BaseException) -> bool:
+        """``where`` continues the word «Ошибка»: «в напоминаниях»."""
         kind = type(exc).__name__
-        return await self.send(f"error:{where}:{kind}", f"ошибка · {where}", f"{kind}. Подробности в журнале payping.service.")
+        return await self.send(f"error:{where}:{kind}", f"Ошибка {where}", f"{kind}. {SEE_LOG}")
 
 
 class RunMarker:

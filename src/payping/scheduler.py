@@ -128,7 +128,7 @@ class ReminderScheduler:
             except Exception as exc:
                 logger.exception("Unhandled error in reminder scheduler tick")
                 if self._alerts is not None:
-                    await self._alerts.error("напоминания", exc)
+                    await self._alerts.error("в напоминаниях", exc)
             try:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=self._interval)
             except TimeoutError:
@@ -157,7 +157,7 @@ class ReminderScheduler:
             except Exception as exc:
                 logger.exception("Error processing space chat_id=%s", space.chat_id)
                 if self._alerts is not None:
-                    await self._alerts.error("напоминания чата", exc)
+                    await self._alerts.error("в напоминаниях одного из чатов", exc)
                 await self._db.set_next_check(space.chat_id, now + RETRY_FAILED_SPACE, generation)
                 continue
             if outcome.sent:
@@ -552,6 +552,6 @@ class ReminderScheduler:
         if self._alerts is not None:
             await self._alerts.send(
                 f"reminder_delivery:{kind}",
-                "не удалось доставить напоминание",
-                f"Чат {chat_id}. Ошибка Telegram: {kind}. Повторю через несколько минут.",
+                "Напоминание не доставлено",
+                f"Чат {chat_id}, ошибка Telegram: {kind}. Повторю через несколько минут.",
             )

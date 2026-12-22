@@ -327,8 +327,9 @@ def due_soon(
         if sub.is_paused or sub.is_archived:
             continue
         left = days_until(sub.next_billing_date, today)
-        if sub.id not in snoozed and left <= SOON_DAYS and (left >= 0 or sub.requires_confirmation):
-            kind = "overdue" if left < 0 else "billing"
+        if sub.id not in snoozed and left <= SOON_DAYS:
+            # An automatic payment keeps its passed date for a day when its reminder is repeated.
+            kind = "overdue" if left < 0 and sub.requires_confirmation else "billing"
             items.append(DueReminderItem(sub=sub, days_before=left, kind=kind))
         if sub.promo_end_date is not None:
             left = days_until(sub.promo_end_date, today)
@@ -345,6 +346,7 @@ async def home_text(
     *,
     attention: Sequence[DueReminderItem] = (),
     postponed: Mapping[int, datetime] | None = None,
+    has_archive: bool = False,
     today: date | None = None,
 ) -> str:
     today = today or space_today(space)
@@ -366,6 +368,7 @@ async def home_text(
         approximate=any(cur != space.base_currency for cur in report.monthly_by_currency),
         month_end_approximate=month_end_approx,
         has_month_end_items=bool(scheduled),
+        has_archive=has_archive,
     )
 
 
@@ -382,6 +385,7 @@ async def home_screen(
     today = today or space_today(space)
     tz = space_zone(space.timezone)
     subs = await db.list_subscriptions(space.chat_id)
+    has_archive = await db.count_archived_subscriptions(space.chat_id) > 0
     snoozed = (await db.reminder_state(space.chat_id)).snoozed
     text = await home_text(
         space,
@@ -390,14 +394,14 @@ async def home_screen(
         fx_service,
         attention=due_soon(subs, snoozed, today),
         postponed={sub_id: at.astimezone(tz) for sub_id, at in snoozed.items()},
+        has_archive=has_archive,
         today=today,
     )
-    has_any = bool(subs) or await db.count_archived_subscriptions(space.chat_id) > 0
     kb = main_menu_kb(
         space,
         bot_username,
         topic,
         active_count=sum(1 for sub in subs if not sub.is_paused),
-        has_any=has_any,
+        has_any=bool(subs) or has_archive,
     )
     return text, kb
