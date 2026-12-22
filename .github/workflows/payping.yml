@@ -30,6 +30,8 @@ jobs:
         run: |
           uv export --locked --no-dev --no-emit-project > "$RUNNER_TEMP/payping-requirements.txt"
           uvx pip-audit==2.10.1 --require-hashes -r "$RUNNER_TEMP/payping-requirements.txt"
+      - name: Install age for the backup tests
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq age
       - run: uv run --locked pytest -v
       - run: uv run --locked ruff check src tests
 
