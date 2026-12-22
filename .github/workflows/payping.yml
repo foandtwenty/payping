@@ -29,7 +29,10 @@ jobs:
       - name: Audit production dependencies
         run: |
           uv export --locked --no-dev --no-emit-project > "$RUNNER_TEMP/payping-requirements.txt"
-          uvx pip-audit==2.10.1 --require-hashes -r "$RUNNER_TEMP/payping-requirements.txt"
+          # CVE-2026-137940 is in Pillow's ImageMath, which the bot never calls, and no release
+          # fixes it yet. Drop the exception once uv.lock has a Pillow newer than 13.0.0.
+          uvx pip-audit==2.10.1 --require-hashes -r "$RUNNER_TEMP/payping-requirements.txt" \
+            --ignore-vuln CVE-2026-137940
       - name: Install age for the backup tests
         run: sudo apt-get update -qq && sudo apt-get install -y -qq age
       - run: uv run --locked pytest -v
