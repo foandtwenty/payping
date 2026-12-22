@@ -1,14 +1,15 @@
 """The one message per chat or topic that shows the bot's current screen.
 
-Commands and buttons edit it in place. Handlers and the reminder scheduler share this code, so a
-reminder on the main screen looks exactly like the main screen opened by hand.
+Commands and buttons edit it in place. Handlers and the scheduler share this code, so a screen
+renewed at midnight looks exactly like one opened by hand.
 """
 
 from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
+from zlib import crc32
 
 from aiogram import Bot
 from aiogram.exceptions import (
@@ -27,7 +28,6 @@ from payping.keyboards import main_menu_kb, reminder_actions_kb
 from payping.models import (
     DueReminderItem,
     ReminderMessage,
-    ReminderState,
     Screen,
     Space,
     Subscription,
@@ -39,6 +39,9 @@ GROUP_SCREEN_MAX_GAP = 5
 
 # A screen somebody is using right now is not replaced under their fingers.
 SCREEN_IDLE = timedelta(minutes=30)
+
+# The main screen starts with the payments due within this many days.
+SOON_DAYS = 2
 
 # What stays of a message that is too old for Telegram to delete.
 MOVED_TEXT = "<i>Экран обновился и теперь ниже</i>"
@@ -185,13 +188,13 @@ async def render_screen(
         return shown.message_id
 
 
-# ── The separate reminder ───────────────────────────────────────────────
+# ── The reminder ────────────────────────────────────────────────────────
 
 
 async def retire_reminder(
     db: Database, bot: Bot, space: Space, reminder: ReminderMessage
 ) -> bool:
-    """Remove a separate reminder that is no longer needed. False: Telegram asked to try later."""
+    """Remove a reminder that is no longer needed. False: Telegram asked to try later."""
     if not await is_receipt(db, space, reminder):
         try:
             for message_id in (reminder.message_id, *json.loads(reminder.content)["extra"]):
@@ -218,17 +221,42 @@ async def is_receipt(db: Database, space: Space, reminder: ReminderMessage) -> b
 ReminderRow = Sequence[int | str | None]
 
 
+def reminder_content(
+    rows: Sequence[ReminderRow],
+    today: date,
+    text: str,
+    *,
+    extra: Sequence[int] = (),
+    keeps_handled: bool = False,
+) -> str:
+    """What to remember about a reminder: enough to notice that it no longer says the truth.
+
+    ``extra`` are the messages before the last one when the payments did not fit into it.
+    """
+    return json.dumps(
+        {
+            "day": today.isoformat(),
+            "items": [list(row) for row in rows],
+            "extra": list(extra),
+            "keeps_handled": keeps_handled,
+            "text": crc32(text.encode()),
+        }
+    )
+
+
 async def reminder_items(
     db: Database,
-    chat_id: int,
+    space: Space,
     rows: Sequence[ReminderRow],
     today: date,
     *,
     with_snoozed: bool = False,
 ) -> list[DueReminderItem]:
     """Payments of the reminder in the chat that are still worth showing today."""
-    subs = {sub.id: sub for sub in await db.list_subscriptions(chat_id)}
-    snoozed = (await db.reminder_state(chat_id)).snoozed
+    subs = {sub.id: sub for sub in await db.list_subscriptions(space.chat_id)}
+    snoozed = (await db.reminder_state(space.chat_id)).snoozed
+    midnight = datetime.combine(today, time.min, tzinfo=space_zone(space.timezone))
+    repeated = await db.snoozed_subscriptions(space.chat_id, midnight)
     items: list[DueReminderItem] = []
     for sub_id, due, kind in rows:
         sub = subs.get(sub_id)
@@ -238,27 +266,39 @@ async def reminder_items(
         if target is None or due not in {None, target.isoformat()}:
             continue
         left = days_until(target, today)
-        if left < 0 and (kind == "promo" or not sub.requires_confirmation):
+        waits = sub.requires_confirmation or sub_id in repeated
+        if left < 0 and (kind == "promo" or not waits):
             continue
         if kind != "promo":
-            kind = "overdue" if left < 0 else "billing"
+            kind = "overdue" if left < 0 and sub.requires_confirmation else "billing"
         items.append(DueReminderItem(sub=sub, days_before=left, kind=kind))
     return items
 
 
-async def handled_reminder(
-    db: Database, space: Space, rows: Sequence[ReminderRow], *, fresh: bool
+async def current_reminder(
+    db: Database,
+    space: Space,
+    rows: Sequence[ReminderRow],
+    today: date,
+    *,
+    keep_handled: bool = False,
+    choosing_time: bool = False,
+    fresh: bool = True,
 ) -> tuple[str, InlineKeyboardMarkup] | None:
-    """The reminder after a tap on it: what is still to pay, what was put off and what is paid."""
-    today = space_today(space)
-    subs = {sub.id: sub for sub in await db.list_subscriptions(space.chat_id)}
-    items = await reminder_items(db, space.chat_id, rows, today, with_snoozed=True)
-    paid: dict[int, date] = {}
-    for sub_id, due, kind in rows:
-        if kind != "promo" and due is not None and sub_id in subs:
-            day = date.fromisoformat(due)
-            if await db.was_paid(sub_id, day):
-                paid[sub_id] = day
+    """What a reminder about these payments says now, or None when nothing is left of it.
+
+    A payment that was paid or put off leaves the reminder, unless ``keep_handled`` is set: in a
+    group the others have to see what has been done.
+    """
+    items = await reminder_items(db, space, rows, today, with_snoozed=keep_handled)
+    paid: list[tuple[Subscription, date]] = []
+    if keep_handled:
+        subs = {sub.id: sub for sub in await db.list_subscriptions(space.chat_id)}
+        for sub_id, due, kind in rows:
+            if kind != "promo" and due is not None and sub_id in subs:
+                day = date.fromisoformat(due)
+                if await db.was_paid(sub_id, day):
+                    paid.append((subs[sub_id], day))
     if not items and not paid:
         return None
     tz = space_zone(space.timezone)
@@ -266,71 +306,35 @@ async def handled_reminder(
     text = format_handled_reminder(
         items,
         today,
-        paid=[(subs[sub_id], day) for sub_id, day in paid.items()],
+        paid=paid,
         postponed={sub_id: at.astimezone(tz) for sub_id, at in snoozed.items()},
         include_details=not space.is_group,
         fresh=fresh,
     )
-    shown = {item.sub.id for item in items} | set(paid)
-    markup = reminder_actions_kb(
-        [subs[sub_id] for sub_id in dict.fromkeys(row[0] for row in rows) if sub_id in shown],
-        {item.sub.id for item in items if item.kind != "promo"},
-        paid,
-    )
+    markup = reminder_actions_kb(items, [sub for sub, _ in paid], choosing_time=choosing_time)
     return text, markup
 
 
 # ── The main screen ─────────────────────────────────────────────────────
 
 
-def live_reminders(
-    subs: Sequence[Subscription], state: ReminderState, space: Space, today: date
+def due_soon(
+    subs: Sequence[Subscription], snoozed: Mapping[int, datetime], today: date
 ) -> list[DueReminderItem]:
-    """Payments the main screen puts first: unpaid ones and those already reminded about.
-
-    A reminder made a week ahead steps back after a day and returns two days before the payment.
-    """
+    """What the main screen starts with: unpaid payments and those of the nearest days."""
     items: list[DueReminderItem] = []
     for sub in subs:
-        if sub.is_paused or sub.is_archived or sub.id in state.snoozed:
+        if sub.is_paused or sub.is_archived:
             continue
         left = days_until(sub.next_billing_date, today)
-        if sub.requires_confirmation and left < 0:
-            items.append(DueReminderItem(sub=sub, days_before=left, kind="overdue"))
-        elif space.reminders_on_home and _reminded(state, sub, sub.next_billing_date, left, False):
-            items.append(DueReminderItem(sub=sub, days_before=left, kind="billing"))
-        if space.reminders_on_home and sub.promo_end_date is not None:
+        if sub.id not in snoozed and left <= SOON_DAYS and (left >= 0 or sub.requires_confirmation):
+            kind = "overdue" if left < 0 else "billing"
+            items.append(DueReminderItem(sub=sub, days_before=left, kind=kind))
+        if sub.promo_end_date is not None:
             left = days_until(sub.promo_end_date, today)
-            if _reminded(state, sub, sub.promo_end_date, left, True):
+            if 0 <= left <= SOON_DAYS:
                 items.append(DueReminderItem(sub=sub, days_before=left, kind="promo"))
     return items
-
-
-def _reminded(state: ReminderState, sub: Subscription, due: date, left: int, promo: bool) -> bool:
-    """Whether the chat got a reminder about this date that still matters ``left`` days before it.
-
-    After the date only a reminder put off until today still does.
-    """
-    return any(
-        sub_id == sub.id
-        and day == due.isoformat()
-        and (kind == "promo") == promo
-        and (days_before == left if left < 0 else left <= 2 or days_before - left <= 1)
-        for sub_id, day, days_before, kind in state.sent
-    )
-
-
-def merge_reminders(
-    first: Sequence[DueReminderItem], second: Sequence[DueReminderItem]
-) -> list[DueReminderItem]:
-    """Both lists without repeats; an item of ``first`` wins."""
-    known = {(item.sub.id, item.kind == "promo") for item in first}
-    return [*first, *(i for i in second if (i.sub.id, i.kind == "promo") not in known)]
-
-
-async def home_attention(db: Database, space: Space, today: date) -> list[DueReminderItem]:
-    subs = await db.list_subscriptions(space.chat_id)
-    return live_reminders(subs, await db.reminder_state(space.chat_id), space, today)
 
 
 async def home_text(
@@ -373,22 +377,19 @@ async def home_screen(
     bot_username: str | None,
     topic: int | None = None,
     *,
-    due: Sequence[DueReminderItem] = (),
     today: date | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
-    """The main screen. ``due`` are the payments a reminder is being sent about right now."""
     today = today or space_today(space)
     tz = space_zone(space.timezone)
     subs = await db.list_subscriptions(space.chat_id)
-    state = await db.reminder_state(space.chat_id)
-    attention = merge_reminders(due, live_reminders(subs, state, space, today))
+    snoozed = (await db.reminder_state(space.chat_id)).snoozed
     text = await home_text(
         space,
         subs,
         bot_name,
         fx_service,
-        attention=attention,
-        postponed={sub_id: at.astimezone(tz) for sub_id, at in state.snoozed.items()},
+        attention=due_soon(subs, snoozed, today),
+        postponed={sub_id: at.astimezone(tz) for sub_id, at in snoozed.items()},
         today=today,
     )
     has_any = bool(subs) or await db.count_archived_subscriptions(space.chat_id) > 0
@@ -398,6 +399,5 @@ async def home_screen(
         topic,
         active_count=sum(1 for sub in subs if not sub.is_paused),
         has_any=has_any,
-        attention=attention,
     )
     return text, kb

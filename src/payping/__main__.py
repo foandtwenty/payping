@@ -21,6 +21,7 @@ from payping.config import load_settings
 from payping.db import Database
 from payping.fsm_storage import SQLiteStorage
 from payping.handlers import register_routers
+from payping.layout import level_buttons
 from payping.monitoring import OwnerAlerts, RunMarker
 from payping.rates import FxRatesService
 from payping.scheduler import ReminderScheduler
@@ -82,6 +83,7 @@ async def main() -> None:
         default=DefaultBotProperties(parse_mode=ParseMode.HTML, link_preview_is_disabled=True),
     )
     bot.session.middleware(ignore_late_answers)
+    bot.session.middleware(level_buttons)
     fx_service = FxRatesService(db)
     alerts = OwnerAlerts(bot, settings.owner_chat_id)
     run_marker = RunMarker(settings.state_dir / "payping.running")

@@ -334,8 +334,8 @@ async def test_group_scope_and_admin_controls(dialog):
     assert (await d.db.get_space(d.group.id)).thread_id == 12
 
 
-async def test_group_reminder_snooze_and_paid_keep_other_buttons(dialog):
-    from payping.keyboards import reminder_actions_kb
+async def test_group_reminder_of_the_previous_release_keeps_working(dialog):
+    from datetime import timedelta
 
     d = dialog
     for name in ("А", "Б"):
@@ -345,13 +345,15 @@ async def test_group_reminder_snooze_and_paid_keep_other_buttons(dialog):
     sub = subs[0]
     due = sub.next_billing_date.isoformat()
     canonical_id = card.message_id
-    digest = d.message(d.group, d.me, "Напоминание").model_copy(
-        update={"reply_markup": reminder_actions_kb(subs)}
-    )
+    digest = d.message(d.group, d.me, "Напоминание", reply_markup=_keyboard(
+        *(
+            [(f"✓ {s.name}", f"sub:paid_rem:{s.id}:{due}"), ("Позже", f"sub:snz:{s.id}:1d:{due}")]
+            for s in subs
+        ),
+        [("Все платежи", "nav:list:0")],
+    ))
     await d.tap(digest, f"sub:snz:{sub.id}:3h:{due}")
     await d.tap(digest, f"sub:snz:{sub.id}:1d:{due}")
-    from datetime import timedelta
-
     assert len(await d.db.list_due_snoozes(datetime.now(UTC) + timedelta(days=2))) == 1
     marked = await d.tap(digest, f"sub:paid_rem:{sub.id}:{due}")
     assert marked.message_id == digest.message_id and marked.message_id != canonical_id
@@ -458,6 +460,40 @@ async def test_group_reply_in_different_topic_and_private_reply_to_any_message(d
     answered = await d.say("Spotify", reply=first)
     assert answered.message_id == current.message_id
     assert "<b>Spotify</b>" in answered.text and "Сколько стоит?" in answered.text
+
+
+async def _reminder(d, *subs, kind="billing", tracked=True):
+    """A reminder about these payments, exactly as the scheduler leaves it in the chat."""
+    from payping.formatting import format_reminder_digest
+    from payping.keyboards import reminder_actions_kb
+    from payping.models import DueReminderItem, ReminderMessage
+    from payping.screens import reminder_content, space_today
+
+    space = await d.db.get_space(subs[0].chat_id)
+    today = space_today(space)
+    items = [DueReminderItem(sub, 0, kind) for sub in subs]
+    for item in items:
+        item.days_before = (item.due - today).days
+    text = format_reminder_digest(items, today, include_details=not space.is_group)
+    message = d.message(
+        d.group if space.is_group else d.dm, d.me, text, reply_markup=reminder_actions_kb(items)
+    )
+    if tracked:
+        rows = [(item.sub.id, item.due.isoformat(), kind) for item in items]
+        content = reminder_content(rows, today, text)
+        await d.db.save_reminder_message(
+            ReminderMessage(space.chat_id, message.message_id, datetime.now(UTC), content)
+        )
+    return message
+
+
+def _keyboard(*rows):
+    """Buttons of a message sent by an earlier release: rows of (text, callback)."""
+    from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=text, callback_data=data) for text, data in row] for row in rows
+    ])
 
 
 def _buttons(message):
@@ -621,13 +657,13 @@ async def test_custom_reminder_time_and_plain_text_hint(dialog):
     hint = await d.say("когда платить за 2 квартиры?")
     assert "ChatGPT 20$ 16" in hint.text
     settings = await d.say("/settings")
-    time_panel = await d.tap(await d.tap(settings, "set:remind"), "set:time")
-    assert len(_buttons(time_panel)) == 11  # 9 presets + custom + back
+    time_panel = await d.tap(settings, "set:time")
+    assert len(_buttons(time_panel)) == 12  # 9 presets + off + custom + back
     prompt = await d.tap(time_panel, "set:time_custom")
     assert prompt.message_id == settings.message_id
     updated = await d.say("09:30")
     assert updated.message_id == settings.message_id
-    assert "Время · 09:30" in [b.text for row in updated.reply_markup.inline_keyboard for b in row]
+    assert "Время сохранено" in updated.text and "<b>в 09:30</b>" in updated.text
     space = await d.db.get_space(d.dm.id)
     assert (space.reminder_hour, space.reminder_minute) == (9, 30)
 
@@ -1190,30 +1226,30 @@ async def test_archive_restores_fresh_date_only_for_automatic_subscription(dialo
     assert not restored.is_archived and not restored.is_paused
 
 
-async def test_single_reminder_paid_and_undone_on_home(dialog):
-    from payping.keyboards import reminder_actions_kb
+async def test_paid_reminder_vanishes_and_the_main_screen_offers_to_undo(dialog):
+    from payping.dates import format_date_ru
+    from payping.screens import space_today
 
     d = dialog
-    panel = await d.say("/add Интернет 100₽ завтра")
-    card = await d.tap(panel, "add:save")
+    card = await d.tap(await d.say("/add Интернет 100₽ завтра"), "add:save")
     (sub,) = await d.db.list_subscriptions(d.dm.id)
-    reminder = d.message(d.dm, d.me, "Напоминание").model_copy(
-        update={"reply_markup": reminder_actions_kb([sub])}
-    )
-    receipt = await d.tap(reminder, f"sub:paid_rem:{sub.id}:{sub.next_billing_date}")
-    assert receipt.message_id == card.message_id
-    assert reminder.message_id in d.deleted
-    assert "Мои платежи" in receipt.text
+    reminder = await _reminder(d, sub)
+    assert _buttons(reminder) == [f"sub:paid_rem:{sub.id}:{sub.next_billing_date}", "rem:later"]
+    home = await d.tap(reminder, _buttons(reminder)[0])
+    assert home.message_id == card.message_id
+    assert d.deleted[-1] == reminder.message_id
+    assert await d.db.get_reminder_message(d.dm.id) is None
+    assert home.text.startswith("<b>Мои платежи</b>")
     assert "Интернет" in d.answers[-1].text and not d.answers[-1].show_alert
     updated = await d.db.get_subscription(sub.id)
-    from payping.dates import format_date_ru
-    from payping.handlers.helpers import space_today
-
     today = space_today(await d.db.get_space(d.dm.id))
-    assert format_date_ru(updated.next_billing_date, today) in receipt.text
-    undo = next(value for value in _buttons(receipt) if value.startswith("sub:undo_rem:"))
-    reverted = await d.tap(receipt, undo)
+    assert format_date_ru(updated.next_billing_date, today) in home.text
+    undo = home.reply_markup.inline_keyboard[-1]
+    assert [button.text for button in undo] == ["Отменить оплату · Интернет"]
+    reverted = await d.tap(home, undo[0].callback_data)
     assert reverted.message_id == card.message_id
+    assert reverted.text.startswith("<b>Завтра спишется</b>")
+    assert not any("undo" in key for key in _buttons(reverted))
     assert (await d.db.get_subscription(sub.id)).next_billing_date == sub.next_billing_date
 
 
@@ -1221,12 +1257,10 @@ async def test_single_reminder_paid_and_undone_on_home(dialog):
 async def test_reminder_payment_survives_expired_callback(dialog, with_draft):
     from aiogram.exceptions import TelegramBadRequest
 
-    from payping.keyboards import reminder_actions_kb
-
     d = dialog
     card = await d.tap(await d.say("/add Интернет 100₽ завтра"), "add:save")
     (sub,) = await d.db.list_subscriptions(d.dm.id)
-    reminder = d.message(d.dm, d.me, "Напоминание", reply_markup=reminder_actions_kb([sub]))
+    reminder = await _reminder(d, sub)
     if with_draft:
         draft = await d.say("/add Телефон 200₽ завтра")
 
@@ -1240,10 +1274,14 @@ async def test_reminder_payment_survives_expired_callback(dialog, with_draft):
     d.bot.session.side_effect = d.transport
     assert await d.db.was_paid(sub.id, sub.next_billing_date)
     if with_draft:
+        # The form keeps the screen, so the reminder itself becomes the receipt.
         assert result.message_id == reminder.message_id
-        undo = next(key for key in _buttons(result) if key.startswith("sub:undo_rem:"))
-        await d.tap(result, undo)
+        assert result.text.startswith("<b>Оплачено</b>")
+        (undo,) = _buttons(result)
+        unpaid = await d.tap(result, undo)
         assert not await d.db.was_paid(sub.id, sub.next_billing_date)
+        assert unpaid.message_id == reminder.message_id
+        assert (unpaid.text, _buttons(unpaid)) == (reminder.text, _buttons(reminder))
         await d.tap(draft, "add:save")
         assert {item.name for item in await d.db.list_subscriptions(d.dm.id)} == {"Интернет", "Телефон"}
     else:
@@ -1251,63 +1289,98 @@ async def test_reminder_payment_survives_expired_callback(dialog, with_draft):
         assert result.message_id == card.message_id
 
 
-@pytest.mark.parametrize("action", ["3h", "1d", "view", "archive"])
+@pytest.mark.parametrize("action", ["rem:3h", "rem:1d", "sub:view", "sub:archive"])
 async def test_private_reminder_dismissed_after_action(dialog, action):
-    from payping.keyboards import reminder_actions_kb
+    from datetime import date
 
     d = dialog
     card = await d.tap(await d.say("/add Интернет 100₽ завтра"), "add:save")
     (sub,) = await d.db.list_subscriptions(d.dm.id)
-    kb = reminder_actions_kb([sub], billing_ids=set() if action == "archive" else None)
-    reminder = d.message(d.dm, d.me, "Напоминание", reply_markup=kb)
-    if action in ("3h", "1d"):
-        key = f"sub:snz:{sub.id}:{action}:{sub.next_billing_date}"
-    elif action == "archive":
-        key = f"sub:archive:{sub.id}:1"
+    if action.startswith("rem:"):
+        reminder = await d.tap(await _reminder(d, sub), "rem:later")
     else:
-        key = f"sub:view:{sub.id}"
+        sub = await d.db.update_subscription(sub.id, promo_end_date=date(2099, 1, 1))
+        reminder = await _reminder(d, sub, kind="promo")
+        assert "Промо-цена заканчивается" in reminder.text
+    key = next(key for key in _buttons(reminder) if key.startswith(action))
     panel = await d.tap(reminder, key)
     assert panel.message_id == card.message_id
     assert reminder.message_id in d.deleted and card.message_id not in d.deleted
+    assert await d.db.get_reminder_message(d.dm.id) is None
     assert not d.answers[-1].show_alert
 
 
-async def test_snooze_preserves_open_draft(dialog):
-    from payping.keyboards import reminder_actions_kb
+async def test_later_offers_the_times_in_the_same_message(dialog):
+    d = dialog
+    for name in ("Интернет", "Телефон", "Аренда"):
+        await d.tap(await d.say(f"/add {name} 100₽ завтра"), "add:save")
+    subs = await d.db.list_subscriptions(d.dm.id)
+    pay = [f"sub:paid_rem:{sub.id}:{sub.next_billing_date}" for sub in subs]
+    reminder = await _reminder(d, *subs)
+    assert _buttons(reminder) == [*pay, "rem:later"]
+    choice = await d.tap(reminder, "rem:later")
+    assert (choice.message_id, choice.text) == (reminder.message_id, reminder.text)
+    assert _buttons(choice) == [*pay, "rem:3h", "rem:1d"]
 
+    home = await d.tap(choice, "rem:1d")
+    assert d.answers[-1].text == "Напомню завтра в это же время"
+    assert d.deleted[-1] == reminder.message_id
+    assert home.text.startswith("<b>Мои платежи</b>") and home.text.count("напомню завтра") == 3
+    assert set((await d.db.reminder_state(d.dm.id)).snoozed) == {sub.id for sub in subs}
+    # A reminder that has nothing left to put off says so and goes away.
+    leftover = await _reminder(d, subs[0], tracked=False)
+    await d.tap(leftover, "rem:later")
+    assert d.answers[-1].text.startswith("Платёж уже изменился")
+    assert d.deleted[-1] == leftover.message_id
+
+
+async def test_snooze_preserves_open_draft(dialog):
     d = dialog
     await d.tap(await d.say("/add Интернет 100₽ завтра"), "add:save")
     (sub,) = await d.db.list_subscriptions(d.dm.id)
-    reminder = d.message(d.dm, d.me, "Напоминание", reply_markup=reminder_actions_kb([sub]))
+    reminder = await _reminder(d, sub)
     draft = await d.say("/add Телефон 200₽ завтра")
-    await d.tap(reminder, f"sub:snz:{sub.id}:3h:{sub.next_billing_date}")
+    await d.tap(await d.tap(reminder, "rem:later"), "rem:3h")
+    assert d.deleted[-1] == reminder.message_id
     await d.tap(draft, "add:save")
     assert {s.name for s in await d.db.list_subscriptions(d.dm.id)} == {"Интернет", "Телефон"}
 
 
-async def test_private_digest_keeps_other_payments(dialog):
-    from payping.keyboards import reminder_actions_kb
+async def test_private_reminder_shrinks_to_what_is_left(dialog):
+    from payping.scheduler import ReminderScheduler
 
     d = dialog
     for name in ("Интернет", "Телефон"):
         await d.tap(await d.say(f"/add {name} 100₽ завтра"), "add:save")
     first, second = await d.db.list_subscriptions(d.dm.id)
-    kb = reminder_actions_kb([first, second])
-    digest = d.message(d.dm, d.me, "Напоминание", reply_markup=kb)
-    result = await d.tap(digest, f"sub:paid_rem:{first.id}:{first.next_billing_date}")
-    assert digest.message_id not in d.deleted
-    assert f"sub:paid_rem:{second.id}:{second.next_billing_date}" in _buttons(result)
+    reminder = await _reminder(d, first, second)
+    home = await d.tap(reminder, f"sub:paid_rem:{first.id}:{first.next_billing_date}")
+    left = d.messages[-2]
+    assert left.message_id == reminder.message_id and reminder.message_id not in d.deleted
+    assert left.text.startswith("<b>Завтра спишется</b>") and "Интернет" not in left.text
+    assert _buttons(left) == [f"sub:paid_rem:{second.id}:{second.next_billing_date}", "rem:later"]
+
+    # The scheduler follows the changes made anywhere else.
+    scheduler = ReminderScheduler(d.bot, d.db)
+    await d.tap(home, next(key for key in _buttons(home) if key.startswith("sub:undo_rem:")))
+    await scheduler.run_once()
+    back = d.messages[-1]
+    assert (back.message_id, back.text) == (reminder.message_id, reminder.text)
+    assert _buttons(back) == _buttons(reminder)
+    for sub in await d.db.list_subscriptions(d.dm.id):
+        await d.db.pay_subscription(sub, d.user.id)
+    await scheduler.run_once()
+    assert reminder.message_id in d.deleted
+    assert await d.db.get_reminder_message(d.dm.id) is None
 
 
 async def test_old_reminder_delete_failure_retires_buttons(dialog):
     from aiogram.exceptions import TelegramBadRequest
 
-    from payping.keyboards import reminder_actions_kb
-
     d = dialog
     await d.tap(await d.say("/add Интернет 100₽ завтра"), "add:save")
     (sub,) = await d.db.list_subscriptions(d.dm.id)
-    reminder = d.message(d.dm, d.me, "Напоминание", reply_markup=reminder_actions_kb([sub]))
+    reminder = await _reminder(d, sub)
 
     async def transport(bot, method, **kwargs):
         if isinstance(method, DeleteMessage):
@@ -1315,13 +1388,30 @@ async def test_old_reminder_delete_failure_retires_buttons(dialog):
         return await d.transport(bot, method, **kwargs)
 
     d.bot.session.side_effect = transport
-    closed = await d.tap(reminder, f"sub:paid_rem:{sub.id}:{sub.next_billing_date}")
-    assert closed.message_id == reminder.message_id
+    await d.tap(reminder, f"sub:paid_rem:{sub.id}:{sub.next_billing_date}")
+    closed = next(m for m in reversed(d.messages) if m.message_id == reminder.message_id)
     assert "оплачено" in closed.text and closed.reply_markup is None
     assert (await d.db.get_subscription(sub.id)).next_billing_date > sub.next_billing_date
 
 
-async def test_home_respects_base_currency_and_overdue_quick_button(dialog):
+@pytest.mark.parametrize("action", ["paid_rem", "snz", "view"])
+async def test_private_reminder_of_the_previous_release_keeps_working(dialog, action):
+    d = dialog
+    card = await d.tap(await d.say("/add Интернет 100₽ завтра"), "add:save")
+    (sub,) = await d.db.list_subscriptions(d.dm.id)
+    due = sub.next_billing_date
+    reminder = d.message(d.dm, d.me, "Завтра списание", reply_markup=_keyboard(
+        [("Оплачено", f"sub:paid_rem:{sub.id}:{due}")],
+        [("Через 3 часа", f"sub:snz:{sub.id}:3h:{due}"), ("Завтра", f"sub:snz:{sub.id}:1d:{due}")],
+        [("Открыть платёж", f"sub:view:{sub.id}")],
+    ))
+    panel = await d.tap(reminder, next(key for key in _buttons(reminder) if f":{action}:" in key))
+    assert panel.message_id == card.message_id and d.deleted[-1] == reminder.message_id
+    assert await d.db.was_paid(sub.id, due) == (action == "paid_rem")
+    assert bool((await d.db.reminder_state(d.dm.id)).snoozed) == (action == "snz")
+
+
+async def test_home_respects_base_currency_and_shows_an_overdue_payment(dialog):
     d = dialog
     await d.tap(await d.say("/add Интернет 1000₽ 18"), "add:save")
     (sub,) = await d.db.list_subscriptions(d.dm.id)
@@ -1332,9 +1422,12 @@ async def test_home_respects_base_currency_and_overdue_quick_button(dialog):
     home = await d.say("/start")
     assert "≈ 10\u00a0$" in home.text.split("<b>Мои платежи</b>")[1]
     assert home.text.startswith("<b>Не оплачено</b>")
-    assert home.reply_markup.inline_keyboard[0][0].style == "success"
+    assert _buttons(home) == ["add:start", "nav:list:0", "nav:total", "nav:settings"]
+    # The main screens of the previous release had buttons for these payments.
     overdue = await d.db.get_subscription(sub.id)
-    paid = await d.tap(home, f"sub:paid_rem:{sub.id}:{overdue.next_billing_date}")
+    pay = f"sub:paid_rem:{sub.id}:{overdue.next_billing_date}"
+    home = home.model_copy(update={"reply_markup": _keyboard([("Оплачено", pay)])}).as_(d.bot)
+    paid = await d.tap(home, pay)
     assert paid.message_id == home.message_id
     assert await d.db.was_paid(sub.id, overdue.next_billing_date)
 
@@ -1477,69 +1570,64 @@ async def test_erase_is_not_offered_in_groups(dialog):
     assert await d.db.get_space(d.group.id) is not None
 
 
-async def _reminded_payment(d, name="Интернет", days_before=1):
-    """A payment due tomorrow which the chat has already been reminded about."""
-    await d.tap(await d.say(f"/add {name} 100₽ завтра"), "add:save")
-    sub = next(s for s in await d.db.list_subscriptions(d.dm.id) if s.name == name)
-    await d.db.mark_reminders_sent([(sub.id, sub.next_billing_date, days_before, "billing")])
-    return sub
-
-
-async def test_reminded_payment_is_handled_on_the_main_screen(dialog):
+async def test_main_screen_starts_with_the_nearest_payments(dialog):
     d = dialog
-    sub = await _reminded_payment(d)
-    due = sub.next_billing_date
+    await d.tap(await d.say("/add Интернет 100₽ завтра"), "add:save")
     home = await d.say("/start")
     assert home.text.startswith("<b>Завтра спишется</b>") and home.text.count("Интернет") == 1
-
-    paid = await d.tap(home, f"sub:paid_rem:{sub.id}:{due}")
-    assert await d.db.was_paid(sub.id, due)
-    assert paid.message_id == home.message_id and paid.text.startswith("<b>Мои платежи</b>")
-    back = await d.tap(paid, next(key for key in _buttons(paid) if key.startswith("sub:undo_rem:")))
-    assert not await d.db.was_paid(sub.id, due)
-    assert back.text == home.text
-
-    choice = await d.tap(back, f"sub:later:{sub.id}:{due}")
-    assert choice.text.startswith("<b>Когда напомнить?</b>")
-    postponed = await d.tap(choice, f"sub:snz:{sub.id}:3h:{due}")
-    assert "<b>Отложено</b>" in postponed.text and "напомню" in postponed.text
+    assert _buttons(home) == ["add:start", "nav:list:0", "nav:total", "nav:settings"]
+    (sub,) = await d.db.list_subscriptions(d.dm.id)
+    postponed = await d.tap(await d.tap(await _reminder(d, sub), "rem:later"), "rem:3h")
     assert postponed.message_id == home.message_id
-    assert not any(key.startswith("sub:") for key in _buttons(postponed))
+    assert postponed.text.startswith("<b>Мои платежи</b>")
+    assert "<b>Отложено</b>" in postponed.text and postponed.text.count("Интернет") == 1
+    assert _buttons(postponed) == _buttons(home)
 
 
-async def test_reminders_can_come_separately_or_on_the_main_screen(dialog):
-    from payping.models import ReminderMessage
-
+@pytest.mark.parametrize("private", [True, False])
+async def test_reminders_can_be_switched_off_and_on(dialog, private):
     d = dialog
-    await _reminded_payment(d)
-    settings = await d.say("/settings")
-    assert "на главном экране" in settings.text
-    page = await d.tap(settings, "set:remind")
-    assert page.reply_markup.inline_keyboard[0][0].text.startswith("✓ ")
-    page = await d.tap(page, "set:remind:separate")
-    assert page.reply_markup.inline_keyboard[1][0].text.startswith("✓ ")
-    assert "отдельным сообщением" in (await d.tap(page, "nav:settings")).text
-    assert (await d.say("/start")).text.startswith("<b>Мои платежи</b>")
+    chat = d.dm if private else d.group
+    await d.tap(await d.say("/add Интернет 100₽ завтра", chat=chat), "add:save")
+    (sub,) = await d.db.list_subscriptions(chat.id)
+    settings = await d.say("/settings", chat=chat)
+    assert "Напоминания · <b>в 10:00</b>" in settings.text
+    page = await d.tap(settings, "set:time")
+    assert "✓ 10:00" in [b.text for row in page.reply_markup.inline_keyboard for b in row]
 
-    # Turning separate messages off removes the one that is still in the chat.
-    reminder = d.message(d.dm, d.me, "Напоминание")
-    await d.db.save_reminder_message(ReminderMessage(
-        d.dm.id, reminder.message_id, datetime.now(UTC), '{"day": "", "items": [], "extra": []}'
-    ))
-    page = await d.tap(await d.say("/settings"), "set:remind")
-    await d.tap(page, "set:remind:home")
+    reminder = await _reminder(d, sub)
+    await d.db.add_snooze(sub.id, chat.id, datetime.now(UTC), sub.next_billing_date)
+    settings = await d.tap(page, "set:remind:off")
+    assert "Напоминания · <b>выключены</b>" in settings.text
+    assert d.answers[-1].text == "Напоминания выключены"
     assert reminder.message_id in d.deleted
-    assert await d.db.get_reminder_message(d.dm.id) is None
-    assert (await d.say("/start")).text.startswith("<b>Завтра спишется</b>")
+    assert await d.db.get_reminder_message(chat.id) is None
+    assert not (await d.db.reminder_state(chat.id)).snoozed
+    card = await d.tap(await d.say("/list", chat=chat), f"sub:view:{sub.id}")
+    assert "Напоминания · выключены в настройках" in card.text
+    leftover = await _reminder(d, sub, tracked=False)
+    await d.tap(leftover, "rem:later")
+    assert d.answers[-1].show_alert and "выключены" in d.answers[-1].text
+
+    page = await d.tap(await d.say("/settings", chat=chat), "set:time")
+    assert page.text.startswith("<b>Напоминания выключены</b>")
+    assert "set:remind:off" not in _buttons(page)
+    assert not any("✓" in b.text for row in page.reply_markup.inline_keyboard for b in row)
+    settings = await d.tap(page, "set:hour:9")
+    assert settings.text.startswith("<b>Настройки") and "<b>в 09:00</b>" in settings.text
+    assert d.answers[-1].text == "Напоминания включены"
+    space = await d.db.get_space(chat.id)
+    assert (space.reminder_hour, space.reminders_off) == (9, False)
 
 
-async def test_group_reminder_settings_offer_only_the_time(dialog):
+async def test_only_admins_switch_group_reminders_off(dialog):
     d = dialog
     settings = await d.say("/settings", chat=d.group)
-    assert "set:time" in _buttons(settings) and "set:remind" not in _buttons(settings)
-    panel = await d.tap(settings, "set:time")
-    assert (await d.tap(panel, "set:hour:9")).text.startswith("<b>Настройки · ")
-    assert (await d.db.get_space(d.group.id)).reminder_hour == 9
+    page = await d.tap(settings, "set:time")
+    d.bot.get_chat_member.return_value = SimpleNamespace(status="member")
+    await d.tap(page, "set:remind:off")
+    assert d.answers[-1].show_alert
+    assert not (await d.db.get_space(d.group.id)).reminders_off
 
 
 async def test_start_always_answers_below_and_other_commands_reuse_the_screen(dialog):
@@ -1552,6 +1640,29 @@ async def test_start_always_answers_below_and_other_commands_reuse_the_screen(di
     # The command menu offers /menu, which does not leave old screens behind.
     home = await d.say("/menu")
     assert home.message_id == second.message_id and home.text == second.text
+
+
+async def test_screen_too_old_to_delete_keeps_its_place(dialog):
+    from aiogram.exceptions import TelegramBadRequest
+
+    from payping.screens import MOVED_TEXT
+
+    d = dialog
+    await d.tap(await d.say("/add Интернет 100₽ завтра"), "add:save")
+    home = await d.say("/start")
+
+    async def transport(bot, method, **kwargs):
+        if isinstance(method, DeleteMessage) and method.message_id == home.message_id:
+            raise TelegramBadRequest(method=method, message="message can't be deleted")
+        return await d.transport(bot, method, **kwargs)
+
+    d.bot.session.side_effect = transport
+    reminder = await _reminder(d, *await d.db.list_subscriptions(d.dm.id))
+    await d.say("/list")
+    left = next(m for m in reversed(d.messages) if m.message_id == home.message_id)
+    assert left.text == MOVED_TEXT and left.reply_markup is None
+    screen = await d.db.get_screen(d.dm.id, 0)
+    assert screen.message_id > reminder.message_id and screen.anchor_id == home.message_id
 
 
 async def test_screen_moves_below_a_reminder_that_stays(dialog):
@@ -1601,7 +1712,7 @@ async def test_several_payments_are_added_one_after_another(dialog):
 
     card = await d.say("Один 10 завтра\nДва 20 завтра")
     home = await d.tap(card, "add:cancel")
-    assert home.text.startswith("<b>Мои платежи</b>")
+    assert "<b>Мои платежи</b>" in home.text
     assert len(await d.db.list_subscriptions(d.dm.id)) == 2
 
 
@@ -1781,9 +1892,9 @@ async def test_answers_can_be_typed_on_screens_with_ready_choices(dialog):
     await d.tap(settings, "set:tz")
     settings = await d.say("самара")
     assert "Самара (UTC+4)" in settings.text
-    await d.tap(await d.tap(settings, "set:remind"), "set:time")
-    page = await d.say("9 вечера")
-    assert "<b>21:00</b>" in page.text
+    await d.tap(settings, "set:time")
+    settings = await d.say("9 вечера")
+    assert "<b>в 21:00</b>" in settings.text
     space = await d.db.get_space(d.dm.id)
     assert (space.timezone, space.reminder_hour) == ("Europe/Samara", 21)
 
@@ -1860,23 +1971,11 @@ async def test_dead_ends_have_a_way_out(dialog):
 
 
 async def _group_reminder(d, *names, tracked=True):
-    """A reminder in the group about payments due tomorrow, as the scheduler sends it."""
-    import json
-
-    from payping.keyboards import reminder_actions_kb
-    from payping.models import ReminderMessage
-
+    """A reminder in the group about payments due tomorrow."""
     for name in names:
         await d.tap(await d.say(f"/add {name} 100₽ завтра", chat=d.group), "add:save")
     subs = await d.db.list_subscriptions(d.group.id)
-    message = d.message(d.group, d.me, "Напоминание", reply_markup=reminder_actions_kb(subs))
-    if tracked:
-        rows = [[sub.id, sub.next_billing_date.isoformat(), "billing"] for sub in subs]
-        content = json.dumps({"day": "", "items": rows, "extra": []})
-        await d.db.save_reminder_message(
-            ReminderMessage(d.group.id, message.message_id, datetime.now(UTC), content)
-        )
-    return message, subs
+    return await _reminder(d, *subs, tracked=tracked), subs
 
 
 async def test_reminder_shows_what_is_paid_and_what_is_put_off(dialog):
@@ -1890,7 +1989,8 @@ async def test_reminder_shows_what_is_paid_and_what_is_put_off(dialog):
     assert todo.startswith("<b>Завтра спишется</b>") and "Свет" in todo and "Вода" not in todo
     assert "✓ <b>Вода</b>" in done and "завтра" not in done
 
-    later = await d.tap(paid, f"sub:snz:{power.id}:1d:{due}")
+    assert _buttons(paid)[:2] == [f"sub:paid_rem:{power.id}:{due}", "rem:later"]
+    later = await d.tap(await d.tap(paid, "rem:later"), "rem:1d")
     assert later.text.startswith("<b>Отложено</b>") and "напомню завтра" in later.text
     undone = await d.tap(later, next(b for b in _buttons(later) if b.startswith("sub:undo_rem:")))
     assert "Оплачено" not in undone.text and "<b>Отложено</b>" in undone.text
@@ -1929,14 +2029,17 @@ async def test_replaced_reminder_still_works_and_names_only_dates(dialog):
         assert part in paid.text
     assert paid.text.count(format_date_ru(due, due, full=True)) == 2
     paid = await d.tap(paid, f"sub:paid_rem:{power.id}:{due}")
-    undone = await d.tap(paid, next(b for b in _buttons(paid) if b.startswith("sub:undo_rem:")))
+    undo = next(b for b in _buttons(paid) if b.startswith(f"sub:undo_rem:{water.id}:"))
+    undone = await d.tap(paid, undo)
     assert undone.text.index("Не оплачено") < undone.text.index("Вода") < undone.text.index("Свет")
     assert "завтра" not in undone.text.lower()
 
 
 async def test_payment_opens_below_a_reminder_far_from_the_screen(dialog):
     d = dialog
-    reminder, (sub,) = await _group_reminder(d, "Вода")
+    _, (sub,) = await _group_reminder(d, "Вода")
+    sub = await d.db.update_subscription(sub.id, promo_end_date=sub.next_billing_date)
+    reminder = await _reminder(d, sub, kind="promo")
     ((_, screen),) = await d.db.list_screens(d.group.id)
     far = reminder.model_copy(update={"message_id": screen.message_id + 100}).as_(d.bot)
     d.ids = iter(range(far.message_id + 50, far.message_id + 10_000))

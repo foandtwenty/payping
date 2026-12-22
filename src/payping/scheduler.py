@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from time import monotonic
+from zlib import crc32
 
 from aiogram import Bot
 from aiogram.exceptions import (
@@ -30,13 +31,12 @@ from payping.screens import (
     OUTDATED_REMINDER,
     SCREEN_IDLE,
     TEMPORARY_ERRORS,
+    current_reminder,
     edit_message,
     get_bot_username,
-    home_attention,
     home_screen,
     is_receipt,
-    leave_place,
-    merge_reminders,
+    reminder_content,
     reminder_items,
     remove_message,
     retire_reminder,
@@ -65,6 +65,14 @@ def _is_time_to_return(screen: Screen, now_utc: datetime) -> bool:
     return screen.anchor_id is not None and (
         screen.sent_at is None or now_utc - screen.sent_at >= REMINDER_MAX_AGE
     )
+
+
+def _merge(
+    first: Sequence[DueReminderItem], second: Sequence[DueReminderItem]
+) -> list[DueReminderItem]:
+    """Both lists without repeats; an item of ``first`` wins."""
+    known = {(item.sub.id, item.kind == "promo") for item in first}
+    return [*first, *(i for i in second if (i.sub.id, i.kind == "promo") not in known)]
 
 
 @dataclass(slots=True)
@@ -205,12 +213,13 @@ class ReminderScheduler:
             for sub in subs.values():
                 # Avoid pinging about a payment created after today's reminder slot.
                 if datetime.fromisoformat(sub.created_at) < reminder_time:
-                    due = merge_reminders(
-                        due, self._due_today(sub, today, state.sent, sub.id in snoozed)
-                    )
+                    due = _merge(due, self._due_today(sub, today, state.sent, sub.id in snoozed))
+        if space.reminders_off:
+            due = []
 
         delivered = await self._deliver(space, due, today, now_utc, outcome) if due else []
         reached = {item.sub.id for item in delivered}
+        repeated = 0
         for snooze in put_off:
             alive = any(item.sub.id == snooze.subscription_id for item in due)
             if snooze.subscription_id in reached:
@@ -221,7 +230,11 @@ class ReminderScheduler:
                 await self._db.mark_snooze_fired(snooze.id)
             else:
                 continue
-            outcome.own_updates += 1
+            repeated += 1
+        if repeated:
+            # The main screen still says when the reminder is going to be repeated.
+            await self._db.outdate_screens(space.chat_id, now_utc - SCREEN_IDLE)
+            outcome.own_updates += repeated + 1
         if len(delivered) < len(due):
             outcome.next_check = now_utc
         return outcome
@@ -286,76 +299,33 @@ class ReminderScheduler:
         now_utc: datetime,
         outcome: SpaceOutcome,
     ) -> list[DueReminderItem]:
-        """Send the reminders; return those that reached the chat, recorded as sent."""
-        # An unfinished form keeps the screen, so the reminder comes separately.
-        if space.reminders_on_home and not await self._db.open_form_until(space.chat_id, now_utc):
-            delivered = due if await self._send_home(space, due, today, now_utc) else []
-            outcome.sent += bool(delivered)
-            await self._mark_sent(delivered)
-            return delivered
-        return await self._send_separately(space, due, today, now_utc, outcome)
+        """Send the reminders; return those that reached the chat, recorded as sent.
 
-    async def _mark_sent(self, items: Sequence[DueReminderItem]) -> None:
-        if items:
-            await self._db.mark_reminders_sent(
-                [(item.sub.id, item.due, item.days_before, item.kind) for item in items]
-            )
-
-    async def _send_home(
-        self, space: Space, due: list[DueReminderItem], today: date, now_utc: datetime
-    ) -> bool:
-        """Send the main screen again, starting with the payments, in place of the old one.
-
-        Editing the screen would not notify anybody, so it has to arrive as a new message.
+        The message replaces the previous reminder and repeats what still matters in it.
         """
-        async with self._db.screen_lock(space.chat_id, 0):
-            screen = await self._db.get_screen(space.chat_id, 0)
-            text, markup = await home_screen(
-                self._db, space, self._bot_name, self._fx_service, None, due=due, today=today
-            )
-            message_id = await self._send_safe(space, text, markup)
-            if message_id is None:
-                return False
-            shown = Screen(message_id=message_id, sent_at=now_utc, shown_at=now_utc)
-            if screen is not None:
-                shown.anchor_id = await leave_place(self._bot, space.chat_id, screen)
-            await self._db.save_screen(space.chat_id, 0, shown)
-            await self._db.forget_optional_questions(space.chat_id)
-        separate = await self._db.get_reminder_message(space.chat_id)
-        if separate is not None:
-            await retire_reminder(self._db, self._bot, space, separate)
-        return True
-
-    async def _send_separately(
-        self,
-        space: Space,
-        due: list[DueReminderItem],
-        today: date,
-        now_utc: datetime,
-        outcome: SpaceOutcome,
-    ) -> list[DueReminderItem]:
-        """Send a message of its own. It replaces the previous one and repeats what still matters."""
         current = await self._db.get_reminder_message(space.chat_id)
         rows = json.loads(current.content)["items"] if current else []
-        items = merge_reminders(due, await reminder_items(self._db, space.chat_id, rows, today))
-        delivered: list[DueReminderItem] = []
-        message_ids: list[int] = []
+        items = _merge(due, await reminder_items(self._db, space, rows, today))
+        shown: list[DueReminderItem] = []
+        messages: list[tuple[int, str]] = []
         for batch in self._batches(space, items, today):
-            message_id = await self._send_safe(
-                space,
-                format_reminder_digest(batch, today, include_details=not space.is_group),
-                self._reminder_kb(batch),
-            )
+            text = self._text(space, batch, today)
+            message_id = await self._send_safe(space, text, reminder_actions_kb(batch))
             if message_id is None:
                 break
             outcome.sent += 1
-            message_ids.append(message_id)
-            fresh = [item for item in batch if item in due]
-            await self._mark_sent(fresh)
-            delivered.extend(fresh)
-        if message_ids:
-            await self._track_reminder(space, message_ids, items, today, now_utc)
-        return delivered
+            messages.append((message_id, text))
+            shown.extend(batch)
+            fresh = [
+                (item.sub.id, item.due, item.days_before, item.kind)
+                for item in batch
+                if item in due
+            ]
+            if fresh:
+                await self._db.mark_reminders_sent(fresh)
+        if messages:
+            await self._track_reminder(space, messages, shown, today, now_utc)
+        return [item for item in shown if item in due]
 
     # ── The main screen ─────────────────────────────────────────────────
 
@@ -422,12 +392,9 @@ class ReminderScheduler:
             )
             await self._db.forget_optional_questions(chat_id)
             shown = replace(screen, owner_id=None, shown_at=now_utc)
-            # The copy sent for a notification has done its job: go back to the usual place
-            # while Telegram still lets the bot delete the copy.
-            if screen.anchor_id is not None and (
-                _is_time_to_return(screen, now_utc)
-                or not await home_attention(self._db, space, today)
-            ):
+            # The copy sent below a reminder has done its job: go back to the usual place while
+            # Telegram still lets the bot delete the copy.
+            if screen.anchor_id is not None:
                 shown.anchor_id = None
                 if (
                     screen.sent_at is not None
@@ -443,12 +410,12 @@ class ReminderScheduler:
             else:
                 await self._db.forget_screen(chat_id, topic, screen.message_id)
 
-    # ── The separate reminder ───────────────────────────────────────────
+    # ── The reminder in the chat ────────────────────────────────────────
 
     async def _track_reminder(
         self,
         space: Space,
-        message_ids: list[int],
+        messages: list[tuple[int, str]],
         items: list[DueReminderItem],
         today: date,
         now_utc: datetime,
@@ -456,7 +423,8 @@ class ReminderScheduler:
         """Remember the reminder just sent and take the previous one out of the chat."""
         if await self._db.get_space(space.chat_id) is None:
             return  # The group has just moved to another chat id.
-        *extra, message_id = message_ids
+        message_id, text = messages[-1]
+        extra = [message_id for message_id, _ in messages[:-1]]
         previous = await self._db.get_reminder_message(space.chat_id)
         if previous is not None and not await retire_reminder(
             self._db, self._bot, space, previous
@@ -467,81 +435,77 @@ class ReminderScheduler:
                 chat_id=space.chat_id,
                 message_id=message_id,
                 sent_at=now_utc,
-                content=self._content(items, today, extra),
+                content=reminder_content(self._rows(items), today, text, extra=extra),
             )
         )
-
-    @staticmethod
-    def _content(items: list[DueReminderItem], today: date, extra: list[int]) -> str:
-        rows = [[item.sub.id, item.due.isoformat(), item.kind] for item in items]
-        return json.dumps({"day": today.isoformat(), "items": rows, "extra": extra})
 
     async def _refresh_reminder(self, space: Space, now_utc: datetime) -> datetime | None:
         """Keep the reminder in the chat true: yesterday's «послезавтра» is «завтра» today.
 
+        It also follows a payment changed elsewhere, for example marked as paid on its own page.
         Returns when to try again if Telegram asked to wait.
         """
         message = await self._db.get_reminder_message(space.chat_id)
         if message is None:
             return None
         content = json.loads(message.content)
+        rows = content["items"]
+        keep_handled = space.is_group or content.get("keeps_handled", False)
         today = now_utc.astimezone(space_zone(space.timezone)).date()
-        if content["day"] == today.isoformat():
+        needed = not space.reminders_off
+        if content["day"] != today.isoformat():
+            items = await reminder_items(self._db, space, rows, today)
+            if not items and await is_receipt(self._db, space, message):
+                return None  # It has only exact dates, so it never gets outdated.
+            rows, keep_handled = self._rows(items), space.is_group
+            if content["extra"] or now_utc - message.sent_at >= REMINDER_MAX_AGE:
+                needed = False
+        elif content["extra"] and needed:
             return None
-        items = await reminder_items(self._db, space.chat_id, content["items"], today)
-        if not items and await is_receipt(self._db, space, message):
-            return None  # It has only exact dates, so it never gets outdated.
+        view = None
+        if needed:
+            view = await current_reminder(self._db, space, rows, today, keep_handled=keep_handled)
         retry_at = now_utc + RETRY_FAILED_SPACE
-        # The main screen takes over unless an unfinished form still occupies it.
-        on_home = space.reminders_on_home and not await self._db.open_form_until(
-            space.chat_id, now_utc
-        )
-        if (
-            not items
-            or content["extra"]
-            or on_home
-            or now_utc - message.sent_at >= REMINDER_MAX_AGE
-        ):
+        if view is None:
             retired = await retire_reminder(self._db, self._bot, space, message)
             return None if retired else retry_at
-        try:
-            edited = await edit_message(
-                self._bot,
-                message.chat_id,
-                message.message_id,
-                format_reminder_digest(items, today, include_details=not space.is_group),
-                self._reminder_kb(items),
-            )
-        except TEMPORARY_ERRORS:
-            return retry_at
-        except TelegramAPIError:
-            edited = False
-        if edited:
-            await self._db.save_reminder_message(
-                replace(message, content=self._content(items, today, []))
-            )
-        else:
-            await self._db.forget_reminder_message(message.chat_id, message.message_id)
+        text, markup = view
+        if crc32(text.encode()) != content.get("text"):
+            try:
+                edited = await edit_message(
+                    self._bot, message.chat_id, message.message_id, text, markup
+                )
+            except TEMPORARY_ERRORS:
+                return retry_at
+            except TelegramAPIError:
+                edited = False
+            if not edited:
+                await self._db.forget_reminder_message(message.chat_id, message.message_id)
+                return None
+        renewed = reminder_content(rows, today, text, keeps_handled=keep_handled)
+        await self._db.save_reminder_message(replace(message, content=renewed))
         return None
 
     @staticmethod
+    def _rows(items: list[DueReminderItem]) -> list[tuple[int, str, str]]:
+        return [(item.sub.id, item.due.isoformat(), item.kind) for item in items]
+
+    @staticmethod
+    def _text(space: Space, items: list[DueReminderItem], today: date) -> str:
+        return format_reminder_digest(items, today, include_details=not space.is_group)
+
+    @classmethod
     def _batches(
-        space: Space, items: list[DueReminderItem], today: date
+        cls, space: Space, items: list[DueReminderItem], today: date
     ) -> list[list[DueReminderItem]]:
         batches: list[list[DueReminderItem]] = [[]]
         for item in items:
             batch = batches[-1]
-            text = format_reminder_digest([*batch, item], today, include_details=not space.is_group)
+            text = cls._text(space, [*batch, item], today)
             if batch and (len(batch) >= 20 or len(text.encode("utf-16-le")) > 8192):
                 batches.append([])
             batches[-1].append(item)
         return batches
-
-    @staticmethod
-    def _reminder_kb(items: list[DueReminderItem]) -> InlineKeyboardMarkup:
-        subs = {item.sub.id: item.sub for item in items}
-        billing_ids = {item.sub.id for item in items if item.kind in {"billing", "overdue"}}
-        return reminder_actions_kb(list(subs.values()), billing_ids)
 
     async def _send_safe(self, space: Space, text: str, reply_markup: InlineKeyboardMarkup) -> int | None:
         """The id of the message, or None when it was not delivered."""

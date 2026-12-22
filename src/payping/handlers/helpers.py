@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import date
 from hashlib import blake2s
 from time import time
 
@@ -9,17 +10,12 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message, User
 
 from payping.db import Database
-from payping.keyboards import home_payment_row
+from payping.formatting import format_subscription_card
+from payping.keyboards import undo_reminded_payment_button
 from payping.models import Space, Subscription
 from payping.parsing import parse_payment_method
 from payping.rates import FxRatesService
-from payping.screens import (
-    get_bot_username,
-    home_screen,
-    render_screen,
-    retire_reminder,
-    space_today,
-)
+from payping.screens import get_bot_username, home_screen, render_screen, space_today
 
 __all__ = [
     "ONLY_TEXT",
@@ -29,8 +25,8 @@ __all__ = [
     "ensure_chat_space",
     "get_bot_username",
     "input_prompt",
-    "is_digest",
     "on_screen",
+    "payment_card",
     "payment_method_token",
     "render_panel",
     "render_screen",
@@ -96,6 +92,12 @@ async def ensure_chat_space(db: Database, message: Message) -> Space:
     return await db.ensure_space(chat_id=chat.id, chat_type=chat.type, title=chat.title or "")
 
 
+def payment_card(space: Space, sub: Subscription, today: date, banner: str = "") -> str:
+    """The page of a payment. ``banner`` tells what has just been done to it."""
+    card = format_subscription_card(sub, today, reminders_off=space.reminders_off)
+    return f"<i>{banner}</i>\n\n{card}" if banner else card
+
+
 async def try_delete_user_message(message: Message) -> None:
     """Keep private chats spotless by deleting intermediate user input once applied to a card."""
     if message.chat.type != "private":
@@ -111,22 +113,9 @@ def topic_id(message: Message) -> int:
 
 
 async def on_screen(db: Database, message: Message) -> bool:
-    """Whether the message is the chat's current screen rather than a separate reminder."""
+    """Whether the message is the chat's current screen rather than a reminder."""
     screen = await db.get_screen(message.chat.id, topic_id(message))
     return screen is not None and screen.message_id == message.message_id
-
-
-def is_digest(message: Message) -> bool:
-    """A separate reminder about several payments. The main screen has the same button."""
-    return bool(message.reply_markup) and any(
-        button.callback_data == "nav:list:0"
-        for row in message.reply_markup.inline_keyboard
-        for button in row
-    )
-
-
-def _from_bot(message: Message) -> bool:
-    return bool(message.from_user and message.from_user.is_bot)
 
 
 def _starts_over(message: Message) -> bool:
@@ -135,7 +124,7 @@ def _starts_over(message: Message) -> bool:
 
 async def _is_out_of_sight(db: Database, message: Message) -> bool:
     """Whether a change to the private screen would go unnoticed where the screen is now."""
-    if message.chat.type != "private":
+    if message.chat.type != "private" or (message.from_user and message.from_user.is_bot):
         return False
     if _starts_over(message):
         # The history may have been cleared: the bot still finds its screen, the owner does not.
@@ -143,9 +132,6 @@ async def _is_out_of_sight(db: Database, message: Message) -> bool:
     screen = await db.get_screen(message.chat.id, 0)
     if screen is None:
         return False
-    if _from_bot(message):
-        # Buttons of a long reminder, which stays in the chat under the screen.
-        return is_digest(message) and screen.message_id < message.message_id
     reminder = await db.get_reminder_message(message.chat.id)
     return reminder is not None and screen.message_id < reminder.message_id
 
@@ -199,7 +185,7 @@ async def show_home(
     notice: str = "",
     paid: Subscription | None = None,
 ) -> None:
-    """Open the main screen. ``paid`` is a payment just marked: its row offers to undo that."""
+    """Open the main screen. ``paid`` is a payment just marked: a button offers to undo that."""
     message = target.message if isinstance(target, CallbackQuery) else target
     if not isinstance(message, Message):
         return
@@ -210,13 +196,8 @@ async def show_home(
         db, space, bot_name, fx_service, username, topic_id(message) or None
     )
     if paid is not None:
-        markup.inline_keyboard.append(home_payment_row(paid))
+        markup.inline_keyboard.append([undo_reminded_payment_button(paid)])
     await render_panel(db, message, panel_id, notice + text, markup)
-    if space.reminders_on_home:
-        reminder = await db.get_reminder_message(space.chat_id)
-        # A reminder that came during an unfinished form: the main screen now says the same.
-        if reminder is not None and reminder.message_id != message.message_id:
-            await retire_reminder(db, message.bot, space, reminder)
 
 
 async def input_prompt(

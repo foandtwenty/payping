@@ -27,7 +27,6 @@ from payping.formatting import (
     esc,
     format_draft_card,
     format_misread,
-    format_subscription_card,
 )
 from payping.handlers.answers import parse_answer, period_changes
 from payping.handlers.helpers import (
@@ -36,6 +35,7 @@ from payping.handlers.helpers import (
     display_user_name,
     ensure_chat_space,
     get_bot_username,
+    payment_card,
     render_panel,
     render_screen,
     safe_edit_or_send,
@@ -146,7 +146,7 @@ async def _similar_payment(
 
 
 def _saved_banner(space: Space, *, first: bool) -> str:
-    if not first or space.is_group:
+    if not first or space.is_group or space.reminders_off:
         return "<i>✓ Сохранено</i>"
     return (
         "<i>✓ Сохранено. Напоминания приходят в "
@@ -243,7 +243,8 @@ async def _render_card(
     shown = draft
     if draft.get("next_billing_date"):
         shown = {**draft, "next_billing_date": _due_date(draft, today).isoformat()}
-    text = (f"{banner}\n\n" if banner else "") + format_draft_card(shown, today)
+    card = format_draft_card(shown, today, reminders_off=space.reminders_off)
+    text = f"{banner}\n\n{card}" if banner else card
     if draft.get("from_photo"):
         text += "\n\n<i>Заполнено по скриншоту — проверь перед сохранением.</i>"
     if notice:
@@ -535,7 +536,7 @@ async def cb_card_action(
             db,
             call.message,
             data["panel_id"],
-            format_subscription_card(sub, today),
+            payment_card(add_space, sub, today),
             InlineKeyboardMarkup(inline_keyboard=rows),
             owner_id=state.key.user_id,
         )
@@ -793,7 +794,7 @@ async def msg_private_quick_or_hint(message: Message, state: FSMContext, db: Dat
             db,
             message,
             None,
-            format_subscription_card(sub, today),
+            payment_card(space, sub, today),
             reply_markup=subscription_card_kb(sub, today=today),
         )
         await try_delete_user_message(message)
@@ -885,7 +886,7 @@ async def cb_add_save(
         await safe_edit_or_send(
             db,
             call,
-            f"{_saved_banner(add_space, first=first)}\n\n{format_subscription_card(sub, today)}",
+            f"{_saved_banner(add_space, first=first)}\n\n{payment_card(add_space, sub, today)}",
             reply_markup=saved_payment_kb(sub),
         )
 

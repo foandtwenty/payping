@@ -206,6 +206,10 @@ ADDED_COLUMNS = (
 )
 
 
+# Raise it when the screens already in the chats have to be redrawn after an update.
+SCREENS_VERSION = 1
+
+
 def _now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
@@ -307,6 +311,15 @@ class Database:
             )
             for statement in SCHEDULE_STATEMENTS:
                 await conn.execute(statement)
+            async with conn.execute("PRAGMA user_version") as cursor:
+                (version,) = await cursor.fetchone()
+            if version < SCREENS_VERSION:
+                # Have the scheduler renew the screens left by the previous release.
+                await conn.execute("UPDATE screens SET shown_at_utc = NULL")
+                await conn.execute(
+                    "UPDATE spaces SET next_check_utc = NULL, check_gen = check_gen + 1"
+                )
+                await conn.execute(f"PRAGMA user_version = {SCREENS_VERSION}")
             await conn.execute("""
                 CREATE TRIGGER IF NOT EXISTS clear_archived_snoozes
                 AFTER UPDATE OF is_archived ON subscriptions WHEN NEW.is_archived = 1
@@ -582,6 +595,20 @@ class Database:
         cols = ", ".join(f"{k} = ?" for k in updates)
         params = list(updates.values()) + [chat_id]
         await self.conn.execute(f"UPDATE spaces SET {cols} WHERE chat_id = ?", params)
+        return await self.get_space(chat_id)
+
+    async def turn_reminders_off(self, chat_id: int) -> Space | None:
+        async with self._transaction() as conn:
+            await conn.execute(
+                """UPDATE spaces SET reminder_mode = 'off', updated_at = ?,
+                       next_check_utc = NULL, check_gen = check_gen + 1
+                   WHERE chat_id = ?""",
+                (_now_iso(), chat_id),
+            )
+            # Nothing is going to be repeated either.
+            await conn.execute(
+                "DELETE FROM snoozed_reminders WHERE chat_id = ? AND fired = 0", (chat_id,)
+            )
         return await self.get_space(chat_id)
 
     async def migrate_chat(self, old_chat_id: int, new_chat_id: int) -> None:

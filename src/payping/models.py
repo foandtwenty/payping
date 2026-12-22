@@ -223,7 +223,7 @@ class Space:
     invite_token: str
     created_at: str
     updated_at: str
-    # "home", "separate" or None while the chat keeps the default.
+    # "off" when the chat gets no reminders. An earlier release also stored "home" and "separate".
     reminder_mode: str | None = None
 
     @property
@@ -231,13 +231,8 @@ class Space:
         return self.chat_type in {"group", "supergroup"}
 
     @property
-    def reminders_on_home(self) -> bool:
-        """Reminders bring the main screen back instead of adding a message of their own.
-
-        A group's screen is shared and gets buried in the conversation, so groups always
-        receive a separate message.
-        """
-        return not self.is_group and self.reminder_mode != "separate"
+    def reminders_off(self) -> bool:
+        return self.reminder_mode == "off"
 
 
 @dataclass(slots=True)
@@ -291,7 +286,7 @@ class Screen:
 
     message_id: int
     owner_id: int | None = None
-    # The usual place of the screen while a copy sent below, with a notification, is in use.
+    # The usual place of the screen while a copy sent below, closer to the reader, is in use.
     anchor_id: int | None = None
     # Has no relative dates, so it is never refreshed in the background.
     is_static: bool = False
@@ -302,12 +297,12 @@ class Screen:
 
 @dataclass(slots=True)
 class ReminderMessage:
-    """The current separate reminder of a chat. There is at most one."""
+    """The current reminder of a chat. There is at most one."""
 
     chat_id: int
     message_id: int
     sent_at: datetime
-    # JSON: the day it was written for, its payments and other messages to remove with it.
+    # JSON made by ``reminder_content``: what the message says and which others to remove with it.
     content: str
 
 

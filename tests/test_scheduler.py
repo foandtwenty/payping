@@ -45,7 +45,6 @@ async def test_scheduler_batches_reminders_and_is_idempotent(tmp_path: Path) -> 
     await db.connect()
     try:
         space = await db.ensure_space(42, "private", "Kirill")
-        await db.update_space(space.chat_id, reminder_mode="separate")
         # Create two subs due on 2026-12-16 with remind_days=[2, 0]
         s1 = await db.create_subscription(
             chat_id=space.chat_id,
@@ -200,7 +199,6 @@ async def test_parallel_schedulers_split_large_batches_and_retry(db):
     import asyncio
 
     space = await db.ensure_space(42, "private")
-    await db.update_space(space.chat_id, reminder_mode="separate")
     for idx in range(14):
         await db.create_subscription(
             chat_id=space.chat_id,
@@ -268,7 +266,6 @@ async def test_rate_limit_does_not_block_other_spaces_and_promo_has_no_payment_b
     now = datetime(2027, 3, 10, 9, tzinfo=UTC)
     for chat_id in (1, 2):
         await db.ensure_space(chat_id, "private")
-        await db.update_space(chat_id, reminder_mode="separate")
         await db.create_subscription(
             chat_id=chat_id,
             created_by_user_id=chat_id,
@@ -500,7 +497,6 @@ async def _manual_sub(db, chat_id=42, *, due=date(2027, 1, 10), period="monthly"
 
 async def test_unpaid_manual_payment_is_reminded_again_after_due_date(db):
     sub = await _manual_sub(db)
-    await db.update_space(42, reminder_mode="separate")
     bot = FakeBot()
     scheduler = ReminderScheduler(bot, db)
     # 10:00 MSK on each day from the due date to two weeks later.
@@ -513,10 +509,9 @@ async def test_unpaid_manual_payment_is_reminded_again_after_due_date(db):
     assert sent_on == [10, 11, 13, 17]
     overdue = bot.sent[1]
     assert overdue["text"].startswith("<b>Не оплачено</b>")
-    assert "Вчера, 10 января" in overdue["text"]
+    assert "вчера, 10 января" in overdue["text"]
     buttons = [b.callback_data for row in overdue["reply_markup"].inline_keyboard for b in row]
-    assert f"sub:paid_rem:{sub.id}:2027-01-10" in buttons
-    assert f"sub:snz:{sub.id}:1d:2027-01-10" in buttons
+    assert buttons == [f"sub:paid_rem:{sub.id}:2027-01-10", "rem:later"]
     # The payment was never moved forward without confirmation.
     assert (await db.get_subscription(sub.id)).next_billing_date == date(2027, 1, 10)
 
@@ -537,7 +532,6 @@ async def test_paid_or_snoozed_overdue_payment_is_not_reminded(db):
 async def test_overdue_and_upcoming_share_one_digest(db):
     await _manual_sub(db, name="Аренда", due=date(2027, 1, 10))
     await _manual_sub(db, name="Интернет", due=date(2027, 1, 11))
-    await db.update_space(42, reminder_mode="separate")
     bot = FakeBot()
     scheduler = ReminderScheduler(bot, db)
     assert await scheduler.run_once(datetime(2027, 1, 11, 7, 0, tzinfo=UTC)) == 1
@@ -640,7 +634,6 @@ async def _payment(db, chat_id: int, name: str, due: date, **fields):
 async def test_reminder_in_chat_follows_the_calendar(db):
     """«Послезавтра» must not stay in the chat once it is «завтра»."""
     await db.ensure_space(1, "private")
-    await db.update_space(1, reminder_mode="separate")
     await _payment(db, 1, "Netflix", date(2026, 12, 18))
     bot = FakeBot()
     scheduler = ReminderScheduler(bot, db)
@@ -666,7 +659,6 @@ async def test_reminder_in_chat_follows_the_calendar(db):
 
 async def test_new_reminder_replaces_the_previous_one_and_keeps_its_payments(db):
     await db.ensure_space(1, "private")
-    await db.update_space(1, reminder_mode="separate")
     await _payment(db, 1, "Netflix", date(2026, 12, 18))
     await _payment(db, 1, "Spotify", date(2026, 12, 19))
     bot = FakeBot()
@@ -682,7 +674,6 @@ async def test_new_reminder_replaces_the_previous_one_and_keeps_its_payments(db)
 async def test_paid_group_reminder_stays_as_a_receipt(db):
     await db.ensure_space(-1, "group")
     await db.ensure_space(1, "private")
-    await db.update_space(1, reminder_mode="separate")
     bot = FakeBot()
     scheduler = ReminderScheduler(bot, db)
     for chat_id in (-1, 1):
@@ -703,28 +694,27 @@ async def test_paid_group_reminder_stays_as_a_receipt(db):
     assert bot.deleted == [private]
 
 
-@pytest.mark.parametrize("mode", ["home", "separate"])
-async def test_temporary_telegram_error_postpones_the_refresh(db, mode):
-    await db.ensure_space(1, "private")
-    await db.update_space(1, reminder_mode=mode)
-    await _payment(db, 1, "Netflix", date(2026, 12, 18))
+async def test_temporary_telegram_error_postpones_the_refresh(db):
+    from aiogram.exceptions import TelegramRetryAfter
+
+    await _chat_with_screen(db)
     bot = FakeBot()
     scheduler = ReminderScheduler(bot, db)
     await scheduler.run_once(datetime(2026, 12, 16, 7, 0, tzinfo=UTC))
-    from aiogram.exceptions import TelegramRetryAfter
-
-    edit = bot.edit_message_text
+    edit, seen = bot.edit_message_text, len(bot.edited)
     bot.edit_message_text = AsyncMock(side_effect=TelegramRetryAfter(
         method=SendMessage(chat_id=1, text="x"), message="Too Many Requests", retry_after=5
     ))
     await scheduler.run_once(datetime(2026, 12, 16, 21, 0, tzinfo=UTC))
     bot.edit_message_text = edit
     await scheduler.run_once(datetime(2026, 12, 16, 21, 6, tzinfo=UTC))
-    assert len(bot.edited) == 1 and "Завтра" in bot.edited[0]["text"]
+    later = bot.edited[seen:]
+    assert {message["message_id"] for message in later} == {1, 500}
+    assert all(message["text"].startswith("<b>Завтра") for message in later)
 
 
-async def _home_chat(db, name="Netflix", due=date(2026, 12, 18), **fields):
-    """A private chat with reminders on the main screen, which is the default."""
+async def _chat_with_screen(db, name="Netflix", due=date(2026, 12, 18), **fields):
+    """A private chat whose main screen was last used on 15 December."""
     from payping.models import Screen
 
     await db.ensure_space(1, "private")
@@ -734,65 +724,56 @@ async def _home_chat(db, name="Netflix", due=date(2026, 12, 18), **fields):
     return sub
 
 
-async def test_reminder_brings_the_main_screen_back(db):
-    await _home_chat(db)
+async def test_reminder_is_separate_and_the_main_screen_stays_in_place(db):
+    await _chat_with_screen(db)
     await _payment(db, 1, "Spotify", date(2026, 12, 25))
     bot = FakeBot()
     scheduler = ReminderScheduler(bot, db)
 
+    def screen():
+        return [e["text"] for e in bot.edited if e["message_id"] == 500]
+
     assert await scheduler.run_once(datetime(2026, 12, 16, 7, 0, tzinfo=UTC)) == 1
-    text = bot.sent[0]["text"]
-    assert text.startswith("<b>Послезавтра спишется</b>")
-    assert text.index("Netflix") < text.index("Мои платежи") < text.index("Spotify")
-    # The old screen is gone, so the chat still has one message.
-    assert bot.deleted == [500] and (await db.get_screen(1, 0)).message_id == 1
-    assert await db.get_reminder_message(1) is None
+    (reminder,) = bot.sent
+    assert reminder["text"].startswith("<b>Послезавтра спишется</b>")
+    assert "Мои платежи" not in reminder["text"] and "Spotify" not in reminder["text"]
+    # The main screen says the same, with no buttons for it.
+    (home,) = screen()
+    assert home.startswith("<b>Послезавтра спишется</b>")
+    assert home.index("Netflix") < home.index("Мои платежи") < home.index("Spotify")
+    buttons = [b.callback_data for row in bot.edited[0]["reply_markup"].inline_keyboard for b in row]
+    assert buttons == ["add:start", "nav:list:0", "nav:total", "nav:settings"]
     assert await scheduler.run_once(datetime(2026, 12, 16, 7, 1, tzinfo=UTC)) == 0
 
     await scheduler.run_once(datetime(2026, 12, 16, 21, 0, tzinfo=UTC))  # Midnight, 17 December
     await scheduler.run_once(datetime(2026, 12, 17, 21, 0, tzinfo=UTC))  # Midnight, 18 December
-    assert [edit["text"].split("</b>")[0] for edit in bot.edited] == [
+    assert [text.split("</b>")[0] for text in screen()[1:]] == [
         "<b>Завтра спишется", "<b>Сегодня спишется",
     ]
-    assert {edit["message_id"] for edit in bot.edited} == {1} and len(bot.sent) == 1
-
     assert await scheduler.run_once(datetime(2026, 12, 18, 7, 0, tzinfo=UTC)) == 1
-    assert bot.deleted == [500, 1]
     await scheduler.run_once(datetime(2026, 12, 18, 21, 0, tzinfo=UTC))  # Charged
-    assert bot.edited[-1]["message_id"] == 2
-    assert bot.edited[-1]["text"].startswith("<b>Мои платежи</b>")
+    assert screen()[-1].startswith("<b>Мои платежи</b>")
+    # Only the reminders come and go.
+    assert bot.deleted == [1, 2] and len(bot.sent) == 2
+    assert (await db.get_screen(1, 0)).message_id == 500
 
 
-async def test_screen_too_old_to_delete_gets_its_place_back(db):
-    from aiogram.exceptions import TelegramBadRequest
+async def test_screen_moved_below_a_reminder_goes_back_at_midnight(db):
+    from payping.models import Screen
 
-    from payping.screens import MOVED_TEXT
-
-    class OldScreenBot(FakeBot):
-        async def delete_message(self, *, chat_id, message_id):
-            if message_id == 500:
-                raise TelegramBadRequest(
-                    method=SendMessage(chat_id=1, text="x"), message="message can't be deleted"
-                )
-            await super().delete_message(chat_id=chat_id, message_id=message_id)
-
-    await _home_chat(db, due=date(2026, 12, 16))
-    bot = OldScreenBot()
-    scheduler = ReminderScheduler(bot, db)
-    await scheduler.run_once(datetime(2026, 12, 16, 7, 0, tzinfo=UTC))
-    assert [(e["message_id"], e["text"]) for e in bot.edited] == [(500, MOVED_TEXT)]
-    screen = await db.get_screen(1, 0)
-    assert (screen.message_id, screen.anchor_id) == (1, 500)
-
-    await scheduler.run_once(datetime(2026, 12, 16, 21, 0, tzinfo=UTC))
+    await _chat_with_screen(db)
+    moved = datetime(2026, 12, 15, 13, 0, tzinfo=UTC)
+    await db.save_screen(1, 0, Screen(message_id=600, anchor_id=500, sent_at=moved, shown_at=moved))
+    bot = FakeBot()
+    await ReminderScheduler(bot, db).run_once(datetime(2026, 12, 15, 21, 0, tzinfo=UTC))
+    assert [e["message_id"] for e in bot.edited] == [500] and "Мои платежи" in bot.edited[0]["text"]
+    assert bot.deleted == [600]
     screen = await db.get_screen(1, 0)
     assert (screen.message_id, screen.anchor_id) == (500, None)
-    assert bot.edited[-1]["message_id"] == 500 and "Мои платежи" in bot.edited[-1]["text"]
-    assert bot.deleted == [1]
 
 
-async def test_unfinished_form_is_not_replaced_by_a_reminder(db):
-    await _home_chat(db, manual_payment=True)
+async def test_unfinished_form_is_not_replaced_by_the_main_screen(db):
+    await _chat_with_screen(db, manual_payment=True)
     now = datetime(2026, 12, 16, 7, 0, tzinfo=UTC)
     await db.conn.execute(
         "INSERT INTO dialogs(storage_key, state, data, expires_at) VALUES (?,?,?,?)",
@@ -802,8 +783,7 @@ async def test_unfinished_form_is_not_replaced_by_a_reminder(db):
     scheduler = ReminderScheduler(bot, db)
     await scheduler.run_once(now)
     assert bot.sent[0]["text"].startswith("<b>Послезавтра нужно оплатить</b>")
-    assert "Мои платежи" not in bot.sent[0]["text"] and not bot.deleted
-    assert (await db.get_screen(1, 0)).message_id == 500
+    assert not bot.edited and not bot.deleted
 
     # The form is still open at midnight: the reminder stays true, the form stays in place.
     await scheduler.run_once(datetime(2026, 12, 16, 21, 0, tzinfo=UTC))
@@ -817,8 +797,8 @@ async def test_unfinished_form_is_not_replaced_by_a_reminder(db):
 
 
 async def test_ready_choices_do_not_hold_the_screen(db):
-    """A list of buttons waits for no answer, so the reminder takes the main screen as usual."""
-    await _home_chat(db)
+    """A list of buttons waits for no answer, so the main screen is renewed as usual."""
+    await _chat_with_screen(db)
     now = datetime(2026, 12, 16, 7, 0, tzinfo=UTC)
     await db.conn.execute(
         "INSERT INTO dialogs(storage_key, state, data, expires_at) VALUES (?,?,?,?)",
@@ -831,10 +811,114 @@ async def test_ready_choices_do_not_hold_the_screen(db):
     )
     bot = FakeBot()
     await ReminderScheduler(bot, db).run_once(now)
-    assert "Мои платежи" in bot.sent[0]["text"] and bot.deleted == [500]
+    assert [e["message_id"] for e in bot.edited] == [500] and "Мои платежи" in bot.edited[0]["text"]
     # The question is gone from the screen, so the next message is not its answer.
     async with db.conn.execute("SELECT COUNT(*) FROM dialogs") as cur:
         assert (await cur.fetchone())[0] == 0
+
+
+async def test_switched_off_reminders_are_not_sent(db):
+    sub = await _chat_with_screen(db)
+    await _payment(db, 1, "Spotify", date(2026, 12, 19))
+    bot = FakeBot()
+    scheduler = ReminderScheduler(bot, db)
+    await scheduler.run_once(datetime(2026, 12, 16, 7, 0, tzinfo=UTC))
+    await db.add_snooze(sub.id, 1, datetime(2026, 12, 16, 10, 0, tzinfo=UTC), sub.next_billing_date)
+    await db.turn_reminders_off(1)
+    await scheduler.run_once(datetime(2026, 12, 16, 7, 1, tzinfo=UTC))
+    assert bot.deleted == [1] and await db.get_reminder_message(1) is None
+
+    for day in (16, 17, 18, 19):
+        for hour in (7, 10, 21):
+            assert await scheduler.run_once(datetime(2026, 12, day, hour, tzinfo=UTC)) == 0
+    # The main screen is still renewed and the passed payment still moves to the next month.
+    assert len(bot.sent) == 1
+    assert (await db.get_subscription(sub.id)).next_billing_date == date(2027, 1, 18)
+    assert {e["message_id"] for e in bot.edited} == {500} and len(bot.edited) == 5
+
+    # Choosing a time turns them on again.
+    await db.update_space(1, reminder_hour=12, reminder_minute=0, reminder_mode=None)
+    await _payment(db, 1, "Кино", date(2026, 12, 20))
+    assert await scheduler.run_once(datetime(2026, 12, 20, 9, 0, tzinfo=UTC)) == 1
+    assert "Кино" in bot.sent[-1]["text"]
+
+
+async def test_main_screen_is_renewed_when_a_postponed_reminder_comes_back(db):
+    from dataclasses import replace
+
+    sub = await _chat_with_screen(db)
+    postponed = datetime(2026, 12, 16, 8, 0, tzinfo=UTC)
+    await db.mark_reminders_sent([(sub.id, sub.next_billing_date, 2, "billing")])
+    await db.add_snooze(sub.id, 1, postponed + timedelta(hours=3), sub.next_billing_date)
+    await db.save_screen(1, 0, replace(await db.get_screen(1, 0), shown_at=postponed))
+    bot = FakeBot()
+    scheduler = ReminderScheduler(bot, db)
+    assert await scheduler.run_once(postponed + timedelta(hours=2)) == 0 and not bot.edited
+    repeated = postponed + timedelta(hours=3)
+    assert await scheduler.run_once(repeated) == 1
+    (home,) = bot.edited
+    assert home["message_id"] == 500 and "Отложено" not in home["text"]
+    assert home["text"].startswith("<b>Послезавтра спишется</b>")
+    # The chat waits for the next midnight again.
+    assert await db.list_due_spaces(repeated + timedelta(minutes=1)) == []
+
+
+async def test_long_reminder_is_removed_whole_when_switched_off(db):
+    from payping.models import ReminderMessage
+
+    sub = await _chat_with_screen(db)
+    now = datetime(2026, 12, 16, 7, 0, tzinfo=UTC)
+    rows = f'[[{sub.id}, "2026-12-18", "billing"]]'
+    content = f'{{"day": "2026-12-16", "items": {rows}, "extra": [7, 8]}}'
+    await db.save_reminder_message(ReminderMessage(1, 9, now, content))
+    await db.turn_reminders_off(1)
+    bot = FakeBot()
+    await ReminderScheduler(bot, db).run_once(now)
+    assert sorted(bot.deleted) == [7, 8, 9] and not bot.sent
+
+
+async def test_reminder_of_the_previous_release_gets_the_new_buttons(db):
+    from payping.models import ReminderMessage
+
+    sub = await _chat_with_screen(db)
+    now = datetime(2026, 12, 16, 8, 0, tzinfo=UTC)
+    await db.mark_reminders_sent([(sub.id, sub.next_billing_date, 2, "billing")])
+    rows = f'[[{sub.id}, "2026-12-18", "billing"]]'
+    content = f'{{"day": "2026-12-16", "items": {rows}, "extra": []}}'
+    await db.save_reminder_message(ReminderMessage(1, 9, now, content))
+    bot = FakeBot()
+    scheduler = ReminderScheduler(bot, db)
+    assert await scheduler.run_once(now) == 0
+    (edit,) = [e for e in bot.edited if e["message_id"] == 9]
+    buttons = [b.callback_data for row in edit["reply_markup"].inline_keyboard for b in row]
+    assert buttons == [f"sub:paid_rem:{sub.id}:2026-12-18", "rem:later"]
+
+
+async def test_update_redraws_the_screens_once(tmp_path):
+    from payping.models import Screen
+
+    now = datetime(2026, 12, 16, 7, 0, tzinfo=UTC)
+
+    async def start(*, previous_release=False):
+        """What a start of the bot finds: when the screen was shown and how many chats are due."""
+        db = Database(tmp_path / "payping.db")
+        await db.connect()
+        try:
+            await db.ensure_space(1, "private")
+            screen = await db.get_screen(1, 0)
+            found = screen and screen.shown_at, len(await db.list_due_spaces(now))
+            await db.save_screen(1, 0, Screen(message_id=500, sent_at=now, shown_at=now))
+            for space, generation in await db.list_due_spaces(now):
+                await db.set_next_check(space.chat_id, now + timedelta(hours=5), generation)
+            if previous_release:
+                await db.conn.execute("PRAGMA user_version = 0")
+            return found
+        finally:
+            await db.close()
+
+    await start(previous_release=True)
+    assert await start() == (None, 1)
+    assert await start() == (now, 0)
 
 
 async def test_abandoned_form_gives_way_to_the_main_screen_without_payments(db):
@@ -856,16 +940,15 @@ async def test_abandoned_form_gives_way_to_the_main_screen_without_payments(db):
 async def test_screen_in_use_at_midnight_is_refreshed_later(db):
     from dataclasses import replace
 
-    await _home_chat(db)
+    await _chat_with_screen(db)
     used = datetime(2026, 12, 16, 20, 50, tzinfo=UTC)  # Ten minutes before midnight in Moscow
+    await db.save_screen(1, 0, replace(await db.get_screen(1, 0), shown_at=used))
     bot = FakeBot()
     scheduler = ReminderScheduler(bot, db)
-    await scheduler.run_once(datetime(2026, 12, 16, 7, 0, tzinfo=UTC))
-    await db.save_screen(1, 0, replace(await db.get_screen(1, 0), shown_at=used))
     await scheduler.run_once(datetime(2026, 12, 16, 21, 0, tzinfo=UTC))
     assert not bot.edited
     await scheduler.run_once(datetime(2026, 12, 16, 21, 21, tzinfo=UTC))
-    assert len(bot.edited) == 1
+    assert [e["message_id"] for e in bot.edited] == [500]
 
 
 async def test_group_announcement_is_not_refreshed(db):

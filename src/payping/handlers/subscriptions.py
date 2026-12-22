@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from contextlib import suppress
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
@@ -19,8 +20,6 @@ from payping.formatting import (
     esc,
     format_edit_question,
     format_list_text,
-    format_postpone_text,
-    format_subscription_card,
     format_subscription_menu,
 )
 from payping.handlers.answers import parse_answer
@@ -30,8 +29,8 @@ from payping.handlers.helpers import (
     ensure_chat_space,
     get_bot_username,
     input_prompt,
-    is_digest,
     on_screen,
+    payment_card,
     render_panel,
     safe_edit_or_send,
     saved_payment_methods,
@@ -45,19 +44,25 @@ from payping.keyboards import (
     payment_methods_kb,
     payment_receipt_kb,
     period_kb,
-    postpone_kb,
     remind_days_kb,
-    reminder_actions_kb,
     subscription_card_kb,
     subscription_manage_kb,
     subscriptions_list_kb,
     way_out_kb,
 )
-from payping.models import Space, Subscription, format_money
+from payping.models import ReminderMessage, Space, Subscription, format_money
 from payping.parsing import PERIOD_INPUT_HINT, REMIND_QUESTION, parse_period_input
 from payping.permissions import can_edit_space
 from payping.rates import FxRatesService, compute_totals, convert_minor, yearly_equivalent_minor
-from payping.screens import SCREEN_IDLE, ReminderRow, edit_message, handled_reminder
+from payping.screens import (
+    OUTDATED_REMINDER,
+    SCREEN_IDLE,
+    ReminderRow,
+    current_reminder,
+    edit_message,
+    reminder_content,
+    reminder_items,
+)
 
 router = Router(name="subscriptions")
 PAGE_SIZE = 6
@@ -244,15 +249,15 @@ async def cb_view_sub(call: CallbackQuery, state: FSMContext, db: Database) -> N
         return
     today = space_today(space)
     if action in {"manage", "details", "actions"} and not sub.is_archived:
-        text = format_subscription_menu(sub, today, action)
+        text = format_subscription_menu(sub, today, action, reminders_off=space.reminders_off)
         markup = subscription_manage_kb(sub, action, back_cb=f"sub:view:{':'.join([sub_id_s, *args])}")
     else:
-        text = format_subscription_card(sub, today)
+        text = payment_card(space, sub, today)
         markup = subscription_card_kb(sub, page, today=today, sort_by=sort_by)
     await safe_edit_or_send(db, call, text, reply_markup=markup)
     await call.answer()
     if action == "view":
-        await _dismiss_reminder(db, call.message, "Платёж открыт")
+        await _dismiss_opened_reminder(db, call.message, "Платёж открыт")
 
 
 @router.callback_query(F.data.startswith("sub:history:"))
@@ -303,20 +308,7 @@ async def cb_payment_history(call: CallbackQuery, db: Database) -> None:
 
 
 async def _dismiss_reminder(db: Database, message: Message, fallback: str) -> None:
-    """Take a separate reminder about one payment out of a private chat once it is handled."""
-    if message.chat.type != "private" or not message.reply_markup or is_digest(message):
-        return
-    buttons = [b.callback_data or "" for row in message.reply_markup.inline_keyboard for b in row]
-    # Promo reminders have only Open and Archive, also on older keyboards.
-    promo = (
-        len(buttons) == 2
-        and buttons[0].startswith("sub:view:")
-        and buttons[1].startswith("sub:archive:")
-    )
-    if not promo and not any(b.startswith(("sub:paid_rem:", "sub:undo_rem:")) for b in buttons):
-        return
-    if await on_screen(db, message):
-        return
+    """Take a handled reminder out of a private chat."""
     try:
         await message.delete()
     except TelegramAPIError:
@@ -324,6 +316,20 @@ async def _dismiss_reminder(db: Database, message: Message, fallback: str) -> No
         with suppress(TelegramAPIError):
             await message.edit_text(esc(fallback), reply_markup=None)
     await db.forget_reminder_message(message.chat.id, message.message_id)
+
+
+async def _dismiss_opened_reminder(db: Database, message: Message, fallback: str) -> None:
+    """The same after the only payment of a reminder was opened or archived."""
+    if message.chat.type != "private" or not message.reply_markup or await on_screen(db, message):
+        return
+    buttons = [b.callback_data or "" for row in message.reply_markup.inline_keyboard for b in row]
+    payments = {data.split(":")[2] for data in buttons if data.startswith("sub:")}
+    # Reminders about a promo price have only these two buttons.
+    promo = [data.split(":")[1] for data in buttons] == ["view", "archive"]
+    if len(payments) == 1 and (
+        promo or any(data.startswith(("sub:paid_rem:", "sub:undo_rem:")) for data in buttons)
+    ):
+        await _dismiss_reminder(db, message, fallback)
 
 
 async def _rows_from_buttons(db: Database, message: Message) -> list[ReminderRow]:
@@ -343,36 +349,88 @@ async def _rows_from_buttons(db: Database, message: Message) -> list[ReminderRow
     return list(rows.values())
 
 
-async def _update_reminder(
-    call: CallbackQuery, db: Database, space: Space, sub: Subscription
-) -> None:
-    """Show on a separate reminder what has just been done with its payment ``sub``."""
+async def _reminder_rows(
+    db: Database, message: Message
+) -> tuple[list[ReminderRow], ReminderMessage | None, bool]:
+    """Payments of a tapped reminder, its record and whether it will be renewed at midnight."""
+    reminder = await db.get_reminder_message(message.chat.id)
+    if reminder is not None:
+        content = json.loads(reminder.content)
+        if reminder.message_id == message.message_id and not content["extra"]:
+            return content["items"], reminder, True
+        fresh = message.message_id in {reminder.message_id, *content["extra"]}
+        return await _rows_from_buttons(db, message), None, fresh
+    return await _rows_from_buttons(db, message), None, False
+
+
+async def _renew_reminder(
+    call: CallbackQuery,
+    db: Database,
+    space: Space,
+    fallback: str,
+    *,
+    keep_handled: bool = False,
+    choosing_time: bool = False,
+) -> bool:
+    """Show on the tapped reminder what is left to do and return whether anything is.
+
+    ``fallback`` replaces a finished reminder that Telegram doesn't let the bot delete.
+    """
     message = call.message
     assert isinstance(message, Message) and message.bot is not None
     # Several people may handle payments of one reminder at the same time.
     async with db.screen_lock(space.chat_id, -1):
-        reminder = await db.get_reminder_message(space.chat_id)
-        content = json.loads(reminder.content) if reminder else {"items": [], "extra": []}
-        current = reminder is not None and reminder.message_id == message.message_id
-        view = await handled_reminder(
+        rows, reminder, fresh = await _reminder_rows(db, message)
+        keep_handled = (
+            keep_handled
+            or space.is_group
+            or (reminder is not None and json.loads(reminder.content).get("keeps_handled", False))
+        )
+        today = space_today(space)
+        view = await current_reminder(
             db,
             space,
-            content["items"]
-            if current and not content["extra"]
-            else await _rows_from_buttons(db, message),
-            fresh=current or message.message_id in content["extra"],
+            rows,
+            today,
+            keep_handled=keep_handled,
+            choosing_time=choosing_time,
+            fresh=fresh,
         )
-        if view is None:
-            text = f"<b>{esc(sub.name)}</b>\n<i>Дата уже прошла, следующая — в платеже.</i>"
-            view = text, reminder_actions_kb([sub], billing_ids=set())
-        shown = await edit_message(message.bot, message.chat.id, message.message_id, *view)
-    if not shown:
-        await safe_edit_or_send(db, call, *view)
-        return
-    # The main screen above the reminder lists the same payment.
-    await db.outdate_screens(
-        space.chat_id, datetime.now(UTC) - (SCREEN_IDLE if space.is_group else timedelta(0))
-    )
+        if view is None and not space.is_group:
+            await _dismiss_reminder(db, message, fallback)
+            return False
+        text, markup = view or (OUTDATED_REMINDER, None)
+        if not await edit_message(message.bot, message.chat.id, message.message_id, text, markup):
+            await safe_edit_or_send(db, call, text, markup)
+        elif reminder is not None:
+            content = reminder_content(rows, today, text, keeps_handled=keep_handled)
+            await db.save_reminder_message(replace(reminder, content=content))
+        return view is not None
+
+
+async def _after_reminder(
+    call: CallbackQuery,
+    db: Database,
+    state: FSMContext,
+    settings: Settings,
+    fx_service: FxRatesService,
+    space: Space,
+    done: str,
+    *,
+    paid: Subscription | None = None,
+) -> None:
+    """Show what a button of a reminder has ``done``: on the reminder and on the main screen."""
+    assert isinstance(call.message, Message)
+    if not await on_screen(db, call.message):
+        # An unfinished form keeps the screen, so only the reminder can offer to undo a payment.
+        form_open = not space.is_group and await state.get_state() is not None
+        await _renew_reminder(call, db, space, done, keep_handled=form_open and paid is not None)
+        if space.is_group:
+            # The main screen above lists the same payment.
+            await db.outdate_screens(space.chat_id, datetime.now(UTC) - SCREEN_IDLE)
+        if space.is_group or form_open:
+            return
+    await show_home(db, call, settings.bot_display_name, fx_service, paid=paid)
 
 
 async def _answer_after_commit(call: CallbackQuery, text: str) -> None:
@@ -402,32 +460,18 @@ async def cb_mark_paid(
         await call.answer(CHANGED, show_alert=True)
         return
     today = space_today(space)
-    on_home = action == "paid_rem" and await on_screen(db, call.message)
-    if on_home or (
-        action == "paid_rem" and call.message.chat.type == "private" and not is_digest(call.message)
-    ):
-        confirmation = f"✓ {updated.name[:40]} · оплачено"
-        if updated.is_recurring and not updated.is_archived:
-            confirmation += f" · далее {format_date_ru(updated.next_billing_date, today)}"
-        await _answer_after_commit(call, confirmation)
-        if not on_home and await state.get_state():
-            # Keep the draft screen and its buttons intact.
-            await call.message.edit_text(
-                esc(confirmation), reply_markup=payment_receipt_kb(updated, from_reminder=True)
-            )
-            return
-        await show_home(db, call, settings.bot_display_name, fx_service, paid=updated)
-        await _dismiss_reminder(db, call.message, confirmation)
-        return
     if action == "paid_rem":
-        await _answer_after_commit(call, "Оплата отмечена")
-        await _update_reminder(call, db, space, updated)
+        done = f"✓ {updated.name[:40]} · оплачено"
+        if updated.is_recurring and not updated.is_archived:
+            done += f" · далее {format_date_ru(updated.next_billing_date, today)}"
+        await _answer_after_commit(call, done)
+        await _after_reminder(call, db, state, settings, fx_service, space, done, paid=updated)
         return
     receipt_date = format_date_ru(sub.next_billing_date, today, full=True)
     banner = f"✓ Оплата за {receipt_date} отмечена"
     if updated.is_recurring and not updated.is_archived:
         banner += f". Следующая — {format_date_ru(updated.next_billing_date, today, full=True)}"
-    text = f"<i>{banner}</i>\n\n" + format_subscription_card(updated, today)
+    text = payment_card(space, updated, today, banner)
     await safe_edit_or_send(db, call, text, reply_markup=payment_receipt_kb(updated))
     await call.answer("Оплата отмечена")
 
@@ -460,87 +504,77 @@ async def cb_undo_payment(
         )
         return
     if action == "undo_rem":
-        await _answer_after_commit(call, "Отметка снята")
-        if await on_screen(db, call.message):
-            await show_home(db, call, settings.bot_display_name, fx_service)
-        elif call.message.chat.type != "private" or is_digest(call.message):
-            await _update_reminder(call, db, space, updated)
-        else:
-            if not await state.get_state():
-                await show_home(db, call, settings.bot_display_name, fx_service)
-            await _dismiss_reminder(db, call.message, "Отметка снята")
+        done = "Отметка снята"
+        await _answer_after_commit(call, done)
+        await _after_reminder(call, db, state, settings, fx_service, space, done)
         return
     today = space_today(space)
     await safe_edit_or_send(
         db,
         call,
-        "<i>Отметка об оплате снята</i>\n\n" + format_subscription_card(updated, today),
+        payment_card(space, updated, today, "Отметка об оплате снята"),
         reply_markup=subscription_card_kb(updated, today=today),
     )
     await call.answer("Отметка снята")
 
 
-async def _payment_to_postpone(
-    call: CallbackQuery, db: Database, bot: Bot
-) -> tuple[Space, Subscription] | None:
-    """The payment of the tapped button, or None after telling why it cannot be put off."""
-    assert isinstance(call.message, Message) and call.data
-    _, _, sub_id, *_, due = call.data.split(":")
-    space = await _editable_space(call, db, bot, "Нет прав менять напоминания в этом чате")
-    if space is None:
+async def _space_to_postpone(call: CallbackQuery, db: Database, bot: Bot) -> Space | None:
+    """The chat whose reminder may be put off, or None after telling why it can't be."""
+    space = await _editable_space(call, db, bot, "Нет прав менять напоминания этого чата.")
+    if space is not None and space.reminders_off:
+        await call.answer("Напоминания выключены. Включить их можно в настройках.", show_alert=True)
         return None
-    sub = await _load_owned_sub(db, space.chat_id, int(sub_id))
-    if (
-        sub is None
-        or sub.is_archived
-        or sub.is_paused
-        or sub.next_billing_date.isoformat() != due
-    ):
-        await call.answer(CHANGED, show_alert=True)
-        return None
-    return space, sub
+    return space
 
 
-@router.callback_query(F.data.startswith("sub:later:"))
+@router.callback_query(F.data == "rem:later")
 async def cb_later(call: CallbackQuery, db: Database, bot: Bot) -> None:
-    """Ask when to remind again about a payment on the main screen."""
-    found = await _payment_to_postpone(call, db, bot)
-    if found is None:
-        return
-    space, sub = found
-    await safe_edit_or_send(
-        db, call, format_postpone_text(sub, space_today(space)), reply_markup=postpone_kb(sub)
-    )
-    await call.answer()
+    """Offer the times in place of «Позже»."""
+    space = await _space_to_postpone(call, db, bot)
+    if space is not None:
+        left = await _renew_reminder(call, db, space, CHANGED, choosing_time=True)
+        await call.answer(None if left else CHANGED)
 
 
+@router.callback_query(F.data.in_({"rem:3h", "rem:1d"}))
 @router.callback_query(F.data.startswith("sub:snz:"))
 async def cb_snooze(
-    call: CallbackQuery, db: Database, bot: Bot, settings: Settings, fx_service: FxRatesService
+    call: CallbackQuery,
+    db: Database,
+    bot: Bot,
+    state: FSMContext,
+    settings: Settings,
+    fx_service: FxRatesService,
 ) -> None:
-    found = await _payment_to_postpone(call, db, bot)
-    if found is None:
-        return
+    """Put off the whole reminder. In earlier releases each payment had its own button."""
     assert isinstance(call.message, Message) and call.data
-    space, sub = found
+    space = await _space_to_postpone(call, db, bot)
+    if space is None:
+        return
+    rows: list[ReminderRow]
+    if call.data.startswith("sub:snz:"):
+        _, _, sub_id, delay, due = call.data.split(":")
+        rows = [(int(sub_id), due, "billing")]
+    else:
+        delay = call.data.removeprefix("rem:")
+        rows, _, _ = await _reminder_rows(db, call.message)
     now_utc = datetime.now(UTC)
-    if call.data.split(":")[3] == "3h":
-        fire_at = now_utc + timedelta(hours=3)
-        label = "через 3 часа"
+    if delay == "3h":
+        fire_at, label = now_utc + timedelta(hours=3), "через 3 часа"
     else:
         fire_at = now_utc.astimezone(space_zone(space.timezone)) + timedelta(days=1)
         label = "завтра в это же время"
-    if not await db.add_snooze(sub.id, space.chat_id, fire_at, sub.next_billing_date):
+    put_off = [
+        await db.add_snooze(item.sub.id, space.chat_id, fire_at, item.due)
+        for item in await reminder_items(db, space, rows, space_today(space), with_snoozed=True)
+        if item.kind != "promo"
+    ]
+    if not any(put_off):
         await call.answer(CHANGED, show_alert=True)
         return
-    confirmation = f"Напомню {label}"
-    await _answer_after_commit(call, confirmation)
-    if await on_screen(db, call.message):
-        await show_home(db, call, settings.bot_display_name, fx_service)
-    elif call.message.chat.type != "private" or is_digest(call.message):
-        await _update_reminder(call, db, space, sub)
-    else:
-        await _dismiss_reminder(db, call.message, confirmation)
+    done = f"Напомню {label}"
+    await _answer_after_commit(call, done)
+    await _after_reminder(call, db, state, settings, fx_service, space, done)
 
 
 @router.callback_query(F.data.startswith("sub:pause:"))
@@ -586,14 +620,14 @@ async def cb_pause(call: CallbackQuery, db: Database, bot: Bot, state: FSMContex
         return
     today = space_today(space)
     banner = (
-        "<i>Платёж на паузе — напоминаний не будет, в расходах он не считается.</i>"
+        "Платёж на паузе — напоминаний не будет, в расходах он не считается."
         if updated.is_paused
-        else "<i>✓ Платёж снова активен</i>"
+        else "✓ Платёж снова активен"
     )
     await safe_edit_or_send(
         db,
         call,
-        banner + "\n\n" + format_subscription_card(updated, today),
+        payment_card(space, updated, today, banner),
         reply_markup=subscription_card_kb(updated, today=today),
     )
     await call.answer("На паузе" if updated.is_paused else "Возобновлено")
@@ -645,12 +679,12 @@ async def cb_subscription_preference(call: CallbackQuery, db: Database, bot: Bot
     await safe_edit_or_send(
         db,
         call,
-        f"<i>{banner}</i>\n\n" + format_subscription_card(updated, today),
+        payment_card(space, updated, today, banner),
         reply_markup=subscription_card_kb(updated, today=today),
     )
     await call.answer(toast)
     if action == "archive" and enabled:
-        await _dismiss_reminder(db, call.message, toast)
+        await _dismiss_opened_reminder(db, call.message, toast)
 
 
 @router.callback_query(F.data.startswith("sub:del:"))
@@ -801,7 +835,9 @@ async def _ask_reminders(
         space,
         sub,
         EditSubStates.remind_custom,
-        format_edit_question(sub, "remind", space_today(space)),
+        format_edit_question(
+            sub, "remind", space_today(space), reminders_off=space.reminders_off
+        ),
         remind_days_kb(
             sub.remind_days,
             toggle_prefix=f"sub:erem:{sub.id}",
@@ -818,7 +854,7 @@ async def _show_saved(
     await safe_edit_or_send(
         db,
         call,
-        f"<i>{banner}</i>\n\n{format_subscription_card(sub, today)}",
+        payment_card(space, sub, today, banner),
         reply_markup=subscription_card_kb(sub, today=today),
     )
 
@@ -1091,8 +1127,9 @@ async def _finish_edit(
     if updated is None:
         text, markup = f"<b>{CHANGED}</b>", way_out_kb()
     else:
-        today = space_today(await ensure_chat_space(db, message))
-        text = f"<i>✓ Сохранено</i>\n\n{format_subscription_card(updated, today)}"
+        space = await ensure_chat_space(db, message)
+        today = space_today(space)
+        text = payment_card(space, updated, today, "✓ Сохранено")
         markup = subscription_card_kb(updated, today=today)
     await render_panel(db, message, panel_id, text, reply_markup=markup)
     await try_delete_user_message(message)

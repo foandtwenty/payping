@@ -53,7 +53,7 @@ def valid_callback(value: str) -> bool:
         args = parts[3:]
         if action in {"undo", "undo_rem"}:
             return len(args) == 1 and len(args[0]) == 20 and args[0].isdecimal()
-        if action in {"paid", "paid_rem", "later"}:
+        if action in {"paid", "paid_rem"}:
             return len(args) == 1 and _occurrence(args[0])
         if action == "snz":
             return len(args) == 2 and args[0] in {"3h", "1d"} and _occurrence(args[1])
@@ -163,9 +163,7 @@ def valid_callback(value: str) -> bool:
         "nav:total",
         "set:tz",
         "set:tz_custom",
-        "set:remind",
-        "set:remind:home",
-        "set:remind:separate",
+        "set:remind:off",
         "set:time",
         "set:time_custom",
         "set:cur",
@@ -186,6 +184,9 @@ def valid_callback(value: str) -> bool:
         "add:date:tomorrow",
         "add:date:d1",
         "add:date:d15",
+        "rem:later",
+        "rem:3h",
+        "rem:1d",
     }
 
 
@@ -275,8 +276,8 @@ async def guard_callback(handler: Handler, call: CallbackQuery, data: dict[str, 
                 await _close_form(call, data, "Нет доступа к этому чату.")
                 return None
             data["add_space"] = target
-    elif value.startswith(("sub:snz:", "sub:paid_rem:", "sub:undo_rem:")):
-        # Actions on a separate reminder leave the current form in place.
+    elif value.startswith(("rem:", "sub:snz:", "sub:paid_rem:", "sub:undo_rem:")):
+        # Actions on a reminder leave the current form in place.
         pass
     elif value.startswith(("nav:", "set:", "sub:", "add:start")):
         data["suggested_name"] = (await state.get_data()).get("suggested_name", "")

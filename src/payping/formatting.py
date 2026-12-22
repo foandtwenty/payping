@@ -42,8 +42,10 @@ def format_misread(raw: str, hint: str, problem: str = "") -> str:
     return f"<b>{problem}</b> {hint}".rstrip()
 
 
-def _reminders(days: list[int], separator: str = " · ") -> str:
+def _reminders(days: list[int], separator: str = " · ", *, off: bool = False) -> str:
     """«Напомню · за 2 дня и в день оплаты» or «Напоминания · выключены»."""
+    if off:
+        return f"Напоминания{separator}выключены в настройках"
     title = "Напомню" if days else "Напоминания"
     return f"{title}{separator}{format_remind_days_ru(days)}"
 
@@ -130,8 +132,7 @@ def format_home_text(
         return _format_welcome(space, bot_name)
     lines: list[str] = []
     if attention:
-        details = len(attention) == 1 and not space.is_group
-        digest = format_reminder_digest(attention, today, include_details=details, max_rows=5)
+        digest = format_reminder_digest(attention, today, include_details=False, max_rows=5)
         lines.extend([digest, ""])
     lines.append(
         f"<b>Общие платежи · {esc(space.title or 'Группа')}</b>"
@@ -266,6 +267,7 @@ def format_subscription_card(
     today: date,
     *,
     space_title: str | None = None,
+    reminders_off: bool = False,
 ) -> str:
     period_label = format_period_label(sub.billing_period).lower()
     header = f"<b>{esc(sub.name)}</b>"
@@ -300,7 +302,7 @@ def format_subscription_card(
             else "Списывается автоматически"
         )
     if not sub.is_paused and not sub.is_archived:
-        details.append(_reminders(sub.remind_days))
+        details.append(_reminders(sub.remind_days, off=reminders_off))
 
     method = parse_payment_method(sub.payment_method)
     if method:
@@ -323,7 +325,9 @@ def format_subscription_card(
     return "\n".join(lines)
 
 
-def format_subscription_menu(sub: Subscription, today: date, section: str = "manage") -> str:
+def format_subscription_menu(
+    sub: Subscription, today: date, section: str = "manage", *, reminders_off: bool = False
+) -> str:
     del section  # Kept for signature compatibility; editing now lives on one flat screen.
     period = esc(format_period_label(sub.billing_period).lower())
     money = _money_html(sub.amount_on(sub.next_billing_date), sub.currency)
@@ -331,7 +335,7 @@ def format_subscription_menu(sub: Subscription, today: date, section: str = "man
     return (
         f"<b>Изменить · {esc(sub.name)}</b>\n"
         f"{money} · {period} · {next_payment}\n"
-        f"{_reminders(sub.remind_days, ' ')}\n\n"
+        f"{_reminders(sub.remind_days, ' ', off=reminders_off)}\n\n"
         "<i>Выбери, что поменять</i>"
     )
 
@@ -340,7 +344,12 @@ _DATE_EXAMPLES = "<code>16</code>, <code>16.12</code> или <code>16 декаб
 
 
 def format_edit_question(
-    sub: Subscription, field: str, today: date, *, has_choices: bool = False
+    sub: Subscription,
+    field: str,
+    today: date,
+    *,
+    has_choices: bool = False,
+    reminders_off: bool = False,
 ) -> str:
     """What to type to change ``field`` and what is there now."""
     amount = _money_html(sub.amount_on(sub.next_billing_date), sub.currency)
@@ -361,7 +370,11 @@ def format_edit_question(
             esc(format_period_label(sub.billing_period).lower()),
             "Как часто списывается?" if sub.is_recurring else "Как часто платить?",
         ),
-        "remind": ("напоминания", "", "За сколько дней напомнить? Можно выбрать несколько."),
+        "remind": (
+            "напоминания",
+            "выключены в настройках" if reminders_off else "",
+            "За сколько дней напомнить? Можно выбрать несколько.",
+        ),
         "method": (
             "способ оплаты",
             esc(sub.payment_method),
@@ -386,7 +399,9 @@ def format_edit_question(
     return f"<b>{esc(sub.name)} · {title}</b>\n{now}{question}"
 
 
-def format_draft_card(draft: dict[str, Any], today: date) -> str:
+def format_draft_card(
+    draft: dict[str, Any], today: date, *, reminders_off: bool = False
+) -> str:
     next_dt = draft.get("next_billing_date")
     date_label = "…"
     if next_dt:
@@ -417,7 +432,7 @@ def format_draft_card(draft: dict[str, Any], today: date) -> str:
         label = _due_label(draft["billing_period"] != BillingPeriod.ONCE)
         card_rows.append(f"{label} · {date_label}")
     if next_dt or draft["mode"] in {"options", "reminders", "remind_text"}:
-        card_rows.append(_reminders(draft["remind_days"]))
+        card_rows.append(_reminders(draft["remind_days"], off=reminders_off))
     if draft.get("payment_method"):
         card_rows.append(f"Способ оплаты · {esc(draft['payment_method'])}")
     if draft.get("promo_end_date"):
@@ -683,13 +698,8 @@ def format_settings_text(space: Space) -> str:
         if space.is_group
         else "<b>Настройки</b>"
     )
-    reminders = f"в {space.reminder_hour:02d}:{space.reminder_minute:02d}"
-    if not space.is_group:
-        reminders += (
-            ", на главном экране" if space.reminders_on_home else ", отдельным сообщением"
-        )
     rows = [
-        f"Напоминания · <b>{reminders}</b>",
+        f"Напоминания · <b>{'выключены' if space.reminders_off else f'в {reminder_time(space)}'}</b>",
         f"Часовой пояс · <b>{esc(timezone_label(space.timezone))}</b>",
         (f"Валюта итогов · <b>{esc(space.base_currency)} "
         f"({esc(currency_symbol(space.base_currency))})</b>"),
@@ -699,20 +709,24 @@ def format_settings_text(space: Space) -> str:
             "все участники" if space.group_edit_policy == "all" else "только администраторы"
         )
         rows.append(f"Менять платежи могут · <b>{policy_txt}</b>")
-        if space.thread_id is not None:
+        if space.thread_id is not None and not space.reminders_off:
             rows.append("Напоминания приходят · <b>в выбранную тему</b>")
     return "\n".join([title, "", _quote(rows)])
 
 
+def reminder_time(space: Space) -> str:
+    return f"{space.reminder_hour:02d}:{space.reminder_minute:02d}"
+
+
 def format_reminder_settings_text(space: Space) -> str:
-    rows = [
-        "<b>На главном экране</b> — срочный платёж встаёт в нём первым, в чате одно сообщение",
-        "<b>Отдельным сообщением</b> — под главным экраном",
-    ]
-    when = f"<b>{space.reminder_hour:02d}:{space.reminder_minute:02d}</b>"
+    if space.reminders_off:
+        return (
+            "<b>Напоминания выключены</b>\nБлижайшие платежи видно на главном экране. "
+            "Чтобы снова получать напоминания, выбери время."
+        )
     return (
-        f"<b>Напоминания</b>\nПриходят в {when} с уведомлением, когда подходит срок. "
-        f"Где их показывать?\n\n{_quote(rows)}"
+        f"<b>Напоминания</b>\nПриходят в <b>{reminder_time(space)}</b>, часовой пояс — "
+        f"{esc(timezone_label(space.timezone))}. Когда удобнее?"
     )
 
 
@@ -763,10 +777,10 @@ def format_help_text(bot_name: str, *, is_group: bool) -> str:
         "/settings — напоминания, часовой пояс, экспорт",
         "/cancel — отменить ввод",
     ]
-    reminders = "<b>Напоминания</b> приходят заранее и в день оплаты. " + (
-        "За сколько дней — выбирается в самом платеже, время — в настройках."
-        if is_group
-        else "За сколько дней — выбирается в самом платеже, время и вид — в настройках."
+    reminders = (
+        "<b>Напоминания</b> приходят заранее и в день оплаты. "
+        "За сколько дней — выбирается в самом платеже, время — в настройках, "
+        "там же их можно выключить."
     )
     extra = (
         "В группе выбирай команды из меню, а когда бот что-то спрашивает — "
@@ -794,13 +808,6 @@ def format_help_text(bot_name: str, *, is_group: bool) -> str:
             extra,
         ]
     )
-
-
-def format_postpone_text(sub: Subscription, today: date) -> str:
-    amount = _money_html(sub.amount_on(sub.next_billing_date), sub.currency)
-    when = _due_phrase(sub.next_billing_date, today)
-    rows = [f"<b>{esc(sub.name)}</b> · <b>{amount}</b>", when[0].upper() + when[1:]]
-    return f"<b>Когда напомнить?</b>\n{_quote(rows)}"
 
 
 def _reminder_details(sub: Subscription, include_details: bool) -> list[str]:
@@ -860,29 +867,20 @@ def format_reminder_digest(
     max_rows: int | None = None,
 ) -> str:
     """Payments that need attention, grouped by kind. ``max_rows`` limits every group."""
-    if len(items) == 1:
-        item = items[0]
-        amount, when = _reminder_facts(item, today, alone=True)
-        rows = [
-            f"<b>{esc(item.sub.name)}</b> · <b>{amount}</b>",
-            when[0].upper() + when[1:],
-            *(_reminder_details(item.sub, include_details) if item.kind != "promo" else []),
-        ]
-        return f"<b>{_reminder_title([item])}</b>\n{_quote(rows)}"
-
     sections: list[str] = []
     for kind in ("billing", "overdue", "promo"):
         group = sorted((item for item in items if item.kind == kind), key=lambda i: i.order)
         if not group:
             continue
+        alone = len(group) == 1
         rows = []
         for item in group[:max_rows]:
-            amount, when = _reminder_facts(item, today, alone=len(group) == 1)
-            marker = "●" if kind == "billing" and item.days_before == 0 else "·"
-            row = f"{marker} <b>{esc(item.sub.name)}</b> · {amount} · {when}"
+            amount, when = _reminder_facts(item, today, alone=alone)
+            marker = "● " if kind == "billing" and item.days_before == 0 else "· "
+            row = f"{'' if alone else marker}<b>{esc(item.sub.name)}</b> · {amount} · {when}"
             details = _reminder_details(item.sub, include_details) if kind != "promo" else []
             if details:
-                row += "\n   " + " · ".join(details)
+                row += ("\n" if alone else "\n   ") + " · ".join(details)
             rows.append(row)
         if len(group) > len(rows):
             rows.append(f"<i>И ещё {len(group) - len(rows)} — в разделе «Платежи»</i>")
@@ -899,7 +897,7 @@ def format_handled_reminder(
     include_details: bool,
     fresh: bool,
 ) -> str:
-    """A separate reminder after somebody has paid or put off some of its payments.
+    """A reminder after somebody has paid or put off some of its payments.
 
     Unless it is ``fresh``, nobody will update it tomorrow, so «завтра» must not appear in it.
     """
@@ -918,11 +916,13 @@ def format_handled_reminder(
     put_off = [item for item in items if item not in waiting]
     if put_off:
         rows = []
+        marker, indent = ("", "") if len(put_off) == 1 else ("· ", "   ")
         for item in put_off:
             amount, when = _reminder_facts(item, today, alone=False)
             again = format_moment_ru(postponed[item.sub.id], today)
             rows.append(
-                f"· <b>{esc(item.sub.name)}</b> · {amount} · {when}\n   <i>напомню {again}</i>"
+                f"{marker}<b>{esc(item.sub.name)}</b> · {amount} · {when}\n"
+                f"{indent}<i>напомню {again}</i>"
             )
         sections.append(f"<b>Отложено</b>\n{_quote(rows)}")
     if paid:

@@ -49,7 +49,6 @@ from payping.keyboards import (
     erase_confirm_kb,
     export_kb,
     reminder_hour_kb,
-    reminder_settings_kb,
     settings_kb,
     timezone_kb,
 )
@@ -87,28 +86,6 @@ async def _show_settings(
     )
 
 
-async def _show_reminder_settings(
-    db: Database,
-    bot: Bot,
-    message: Message,
-    space: Space,
-    *,
-    panel_id: int | None = None,
-    notice: str = "",
-) -> None:
-    if space.is_group:
-        # A group has nothing to choose here except the time.
-        await _show_settings(db, bot, message, space, panel_id=panel_id, notice=notice)
-        return
-    await render_panel(
-        db,
-        message,
-        panel_id,
-        notice + format_reminder_settings_text(space),
-        reply_markup=reminder_settings_kb(space),
-    )
-
-
 @router.message(Command("settings"))
 @router.message(Words("настройки", "параметры"))
 async def cmd_settings(message: Message, db: Database, bot: Bot) -> None:
@@ -123,29 +100,20 @@ async def cb_settings(call: CallbackQuery, state: FSMContext, db: Database, bot:
     await call.answer()
 
 
-@router.callback_query(F.data == "set:remind")
-@router.callback_query(F.data.in_({"set:remind:home", "set:remind:separate"}))
-async def cb_reminder_settings(call: CallbackQuery, db: Database, bot: Bot) -> None:
+@router.callback_query(F.data == "set:remind:off")
+async def cb_reminders_off(call: CallbackQuery, db: Database, bot: Bot) -> None:
     if not isinstance(call.message, Message):
         await call.answer()
         return
     space = await ensure_chat_space(db, call.message)
-    if space.is_group or not await can_manage_settings(bot, space, call.from_user.id):
-        await call.answer("Эта настройка есть только в личном чате.", show_alert=True)
+    if not await can_manage_settings(bot, space, call.from_user.id):
+        await call.answer("Нет прав менять настройки этого чата.", show_alert=True)
         return
-    mode = (call.data or "").removeprefix("set:remind").removeprefix(":")
-    toast = None
-    if mode:
-        space = await db.update_space(space.chat_id, reminder_mode=mode) or space
-        toast = (
-            "Напоминания — на главном экране"
-            if space.reminders_on_home
-            else "Напоминания — отдельным сообщением"
-        )
-    await _show_reminder_settings(db, bot, call.message, space)
-    await call.answer(toast)
+    space = await db.turn_reminders_off(space.chat_id) or space
+    await _show_settings(db, bot, call.message, space)
+    await call.answer("Напоминания выключены")
     reminder = await db.get_reminder_message(space.chat_id)
-    if space.reminders_on_home and reminder is not None:
+    if reminder is not None:
         await retire_reminder(db, bot, space, reminder)
 
 
@@ -620,14 +588,8 @@ async def cb_time_menu(call: CallbackQuery, state: FSMContext, db: Database, bot
         state,
         space,
         SettingsStates.custom_time,
-        f"<b>Время напоминаний</b>\nСейчас "
-        f"<b>{space.reminder_hour:02d}:{space.reminder_minute:02d}</b>, часовой пояс — "
-        f"{esc(timezone_label(space.timezone))}. Когда удобнее?",
-        reminder_hour_kb(
-            space.reminder_hour,
-            space.reminder_minute,
-            back_cb="nav:settings" if space.is_group else "set:remind",
-        ),
+        format_reminder_settings_text(space),
+        reminder_hour_kb(space),
     )
     await call.answer()
 
@@ -670,9 +632,11 @@ async def msg_time_custom(
     await state.clear()
     await try_delete_user_message(message)
     space = await ensure_chat_space(db, message)
-    updated = await db.update_space(space.chat_id, reminder_hour=hour, reminder_minute=minute)
+    updated = await db.update_space(
+        space.chat_id, reminder_hour=hour, reminder_minute=minute, reminder_mode=None
+    )
     if updated:
-        await _show_reminder_settings(
+        await _show_settings(
             db, bot, message, updated, panel_id=panel_id, notice="<i>✓ Время сохранено</i>\n\n"
         )
 
@@ -690,10 +654,12 @@ async def cb_time_pick(call: CallbackQuery, db: Database, bot: Bot) -> None:
     if not await can_manage_settings(bot, space, call.from_user.id):
         await call.answer("Настройки группы меняют администраторы.", show_alert=True)
         return
-    updated = await db.update_space(space.chat_id, reminder_hour=int(h_str), reminder_minute=0)
+    updated = await db.update_space(
+        space.chat_id, reminder_hour=int(h_str), reminder_minute=0, reminder_mode=None
+    )
     if updated:
-        await _show_reminder_settings(db, bot, call.message, updated)
-    await call.answer("Время сохранено")
+        await _show_settings(db, bot, call.message, updated)
+    await call.answer("Напоминания включены" if space.reminders_off else "Время сохранено")
 
 
 @router.callback_query(F.data.startswith("set:cur:total:"))

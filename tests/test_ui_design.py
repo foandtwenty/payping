@@ -3,8 +3,6 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import UTC, date, datetime
 
-from aiogram.types import InlineKeyboardMarkup
-
 from payping.formatting import (
     ERASED_TEXT,
     DueReminderItem,
@@ -14,7 +12,6 @@ from payping.formatting import (
     format_home_text,
     format_list_text,
     format_payment_method_card,
-    format_postpone_text,
     format_reminder_digest,
     format_reminder_settings_text,
     format_settings_text,
@@ -35,13 +32,10 @@ from payping.keyboards import (
     payment_methods_kb,
     payment_receipt_kb,
     period_kb,
-    postpone_kb,
     quick_hint_kb,
     remind_days_kb,
     reminder_actions_kb,
     reminder_hour_kb,
-    reminder_payment_row,
-    reminder_settings_kb,
     saved_payment_kb,
     settings_kb,
     subscription_card_kb,
@@ -128,6 +122,24 @@ def _sample_sub(sub_id: int = 1, name: str = "ChatGPT") -> Subscription:
     )
 
 
+def _reminders(
+    auto: Subscription, other: Subscription, overdue: Subscription
+) -> list[tuple[list[DueReminderItem], list[Subscription]]]:
+    """Payments still to handle and payments already marked, as a reminder may list them."""
+    today, late = DueReminderItem(auto, 0, "billing"), DueReminderItem(overdue, -3, "overdue")
+    soon, promo = DueReminderItem(other, 1, "billing"), DueReminderItem(auto, 3, "promo")
+    return [
+        ([today], []),
+        ([late], []),
+        ([promo], []),
+        ([today, soon], []),
+        ([today, soon, late, promo], []),
+        ([soon], [auto]),
+        ([], [auto]),
+        ([], [auto, other]),
+    ]
+
+
 def test_all_keyboards_have_no_colored_emojis_and_safe_button_widths() -> None:
     today = date(2026, 12, 5)
     dm = _sample_space("private")
@@ -139,19 +151,7 @@ def test_all_keyboards_have_no_colored_emojis_and_safe_button_widths() -> None:
     )
     keyboards = [
         main_menu_kb(dm, "pay_ping_bot", active_count=0, has_any=False),
-        main_menu_kb(
-            dm, active_count=6, attention=[DueReminderItem(overdue_sub, -3, "overdue")]
-        ),
-        main_menu_kb(
-            dm,
-            active_count=6,
-            attention=[
-                DueReminderItem(overdue_sub, -3, "overdue"),
-                DueReminderItem(sub2, 2, "billing"),
-                DueReminderItem(sub1, 3, "promo"),
-            ],
-        ),
-        postpone_kb(sub1),
+        main_menu_kb(dm, active_count=60),
         main_menu_kb(grp, "pay_ping_bot", active_count=3),
         quick_hint_kb(),
         quick_hint_kb("Домашний интернет"),
@@ -201,23 +201,23 @@ def test_all_keyboards_have_no_colored_emojis_and_safe_button_widths() -> None:
         subscription_manage_kb(replace(sub1, manual_payment=True)),
         subscription_manage_kb(replace(sub1, billing_period=BillingPeriod.ONCE)),
         delete_confirm_kb(1),
-        reminder_actions_kb([sub1]),
-        reminder_actions_kb([sub1], billing_ids=set()),
-        reminder_actions_kb([sub1, sub2]),
-        InlineKeyboardMarkup(inline_keyboard=[reminder_payment_row(sub2, paid=True)]),
+        *(
+            reminder_actions_kb(items, paid, choosing_time=choosing)
+            for items, paid in _reminders(sub1, sub2, overdue_sub)
+            for choosing in (False, True)
+        ),
         totals_kb(0, 2),
         totals_kb(0, 1),
         totals_kb(1, 3),
         settings_kb(dm, "pay_ping_bot"),
-        reminder_settings_kb(dm),
-        reminder_settings_kb(replace(dm, reminder_mode="separate")),
         settings_kb(grp, "pay_ping_bot", is_forum=True),
         settings_kb(replace(grp, group_edit_policy="admins"), "pay_ping_bot", is_forum=False),
         export_kb(),
         erase_confirm_kb(),
         timezone_kb("Europe/Moscow"),
         timezone_kb("Europe/Belgrade"),
-        reminder_hour_kb(10, 0),
+        reminder_hour_kb(dm),
+        reminder_hour_kb(replace(dm, reminder_mode="off")),
         base_currency_kb("RUB"),
         base_currency_kb("USD", expense_page=1),
     ]
@@ -299,14 +299,15 @@ def test_all_screens_are_monochrome_and_balanced_html() -> None:
             month_end_approximate=True,
         ),
         format_settings_text(dm),
+        format_settings_text(replace(grp, reminder_mode="off")),
         format_reminder_settings_text(dm),
+        format_reminder_settings_text(replace(dm, reminder_mode="off")),
         format_settings_text(grp),
         format_help_text("PayPing", is_group=False),
         format_help_text("PayPing", is_group=True),
         format_reminder_digest(
             [DueReminderItem(sub, 0, "billing"), DueReminderItem(sub, 3, "promo")], today
         ),
-        format_postpone_text(sub, today),
         format_reminder_digest([DueReminderItem(overdue_sub, -3, "overdue")], today),
         format_reminder_digest(
             [
